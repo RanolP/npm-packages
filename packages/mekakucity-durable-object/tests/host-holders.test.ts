@@ -114,7 +114,7 @@ describe("ActorHost holder protocol", () => {
     expect(await runtime.run(() => child.ping())).toBe("alive");
   });
 
-  // Regression (review F2): an invoke that committed while its host's outbox was mid-pass replied before its
+  // Regression: an invoke that committed while its host's outbox was mid-pass replied before its
   // hold(tx) reached the spawned child; the caller's release arrived first, the late hold re-added a holder
   // nobody releases, and the child lived forever.
   test("an invoke replies only after its commit's holder ops left a busy outbox", async () => {
@@ -138,7 +138,41 @@ describe("ActorHost holder protocol", () => {
     await expect(runtime.run(() => child.ping())).rejects.toBeInstanceOf(ActorKilledError);
   }, 30_000);
 
-  // Regression (review F4): a sender that lost deliverMessage's ack redelivers the row after the action already
+  // Regression: a storage error inside the outbox drain (SQLite-backed kv: "database is locked" from kv.delete) was swallowed
+  // by the unawaited flush, so the invoke waiting on delivery hung until the handler's 300s budget.
+  test("a drain that hits a throwing kv.delete rejects the waiting invoke instead of hanging", async () => {
+    @actor("host-holders/DrainFailureSpawner")
+    class DrainFailureSpawner extends Actor<DrainFailureSpawner, {}> {
+      @action async makeChild(): Promise<ActorRef<Probe>> { return Actor.spawn(Probe, {}); }
+    }
+    const runtime = newRuntime();
+    const spawner = await runtime.run(() => Actor.ofNamed(DrainFailureSpawner, "drain-failure").orSpawn(() => ({})));
+    await runInDurableObject(stubOf(spawner), (instance, state) => {
+      const through = (target: any, prop: PropertyKey, override?: unknown) => { if (override !== undefined) return override; const v = Reflect.get(target, prop); return typeof v === "function" ? v.bind(target) : v; };
+      const kv = new Proxy(state.storage.kv, {
+        get: (target, prop) =>
+          through(
+            target,
+            prop,
+            prop === "delete"
+              ? (key: string) => {
+                  if (key.startsWith("outbox:")) throw new Error("storage.delete: database is locked");
+                  return target.delete(key);
+                }
+              : undefined,
+          ),
+      });
+      const storage = new Proxy(state.storage, { get: (target, prop) => through(target, prop, prop === "kv" ? kv : undefined) });
+      const ctx = new Proxy(state, { get: (target, prop) => through(target, prop, prop === "storage" ? storage : undefined) });
+      Object.defineProperty(instance, "ctx", { value: ctx });
+    });
+
+    const started = Date.now();
+    await expect(runtime.run(() => spawner.makeChild())).rejects.toThrow(/database is locked/);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, 15_000);
+
+  // Regression: a sender that lost deliverMessage's ack redelivers the row after the action already
   // ran and its inbox key was deleted; without the sender watermark the detached action ran twice.
   test("a redelivered detached message whose action already ran is acked without running again", async () => {
     @actor("host-holders/Counter")
