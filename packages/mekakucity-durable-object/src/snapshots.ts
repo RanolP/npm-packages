@@ -58,3 +58,22 @@ class SnapshotCache {
 }
 
 export const snapshots = new SnapshotCache();
+
+/** Durable copy of the views one Stateful Actor has seen, so a fresh heap still reads them. Newest version wins. */
+export interface ViewStore {
+  get(id: string): { version: number; data: Readonly<StateData> } | undefined;
+  put(id: string, version: number, data: Readonly<StateData>): void;
+}
+
+/** The newer of the in-memory entry and the stored view. */
+export const newestView = (
+  id: string,
+  store: ViewStore | undefined,
+): { version: number; data: Readonly<StateData> } | undefined => {
+  const memory = snapshots.get(id);
+  const live = memory?.data ? { version: memory.version, data: memory.data } : undefined;
+  const stored = store?.get(id);
+  if (!stored) return live;
+  if (!live || stored.version > live.version) return stored;
+  return live;
+};

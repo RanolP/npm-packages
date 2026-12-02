@@ -53,7 +53,7 @@ import {
   type PendingOutboxMessage,
 } from "./protocol.js";
 import { isKnownType, lookupType, typeNameOf } from "./registry.js";
-import { snapshots } from "./snapshots.js";
+import { newestView, snapshots, type ViewStore } from "./snapshots.js";
 
 export type StateData = Record<string, unknown>;
 
@@ -189,8 +189,16 @@ export class RuntimeCore {
     return cloneOrThrow(value, (cause) => new ActorResultSerializationError(actorId, actionName, cause));
   }
 
+  /** Set by an ActorHost under katsudou: persists views so the next invocation's heap still has them. */
+  viewStore: ViewStore | undefined;
+
   cacheView(view: ActorView): void {
     snapshots.install(view.id, view.version, view.snapshot);
+    this.viewStore?.put(view.id, view.version, view.snapshot);
+  }
+
+  lookupView(id: string): { version: number; data: Readonly<Record<string, unknown>> } | undefined {
+    return newestView(id, this.viewStore);
   }
 
   // ---- holder ops sent by a client-side root -------------------------------
@@ -396,8 +404,8 @@ export class RuntimeCore {
 
   readSnapshotValue(ref: ActorDescriptor, key: string): unknown {
     this.current(`Read actor ref ${ref.id}`);
-    const entry = snapshots.get(ref.id);
-    if (!entry?.data) throw new ActorSnapshotUnavailableError(ref.id);
+    const entry = this.lookupView(ref.id);
+    if (!entry) throw new ActorSnapshotUnavailableError(ref.id);
     return deepFreeze(this.hydrate(structuredClone(entry.data[key])));
   }
 }
@@ -481,8 +489,7 @@ export class DurableObjectActorRuntime extends ActorRuntime {
   }
 
   #observeRef(ref: ActorDescriptor, key: string): void {
-    const snapshot = snapshots.get(ref.id);
-    this.observeRead(ref, snapshot?.data ? snapshot.version : undefined, key);
+    this.observeRead(ref, this.#core.lookupView(ref.id)?.version, key);
   }
 }
 

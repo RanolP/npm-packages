@@ -31,8 +31,10 @@ import {
   type HolderOp,
 } from "@mekakucity/actors/runtime";
 import { capture } from "./errors.js";
+import { isShared, LockSpace } from "./lock.js";
 import { Outbox } from "./outbox.js";
 import { lookupType } from "./registry.js";
+import type { ViewStore } from "./snapshots.js";
 import {
   stubOf,
   type ActorHostRpc,
@@ -58,6 +60,11 @@ import {
 // Storage keys. Outbox rows live under `outbox:` (outbox.ts); detached
 // messages waiting to run here live under `inbox:`.
 const META = "meta";
+/** Katsudou only: when an undelivered outbox row is retried if its flush died with its heap. */
+const OUTBOX_BACKSTOP_AT = "outbox-backstop-at";
+const OUTBOX_BACKSTOP_ATTEMPT = "outbox-backstop-attempt";
+const VIEW_PREFIX = "view:";
+const MAX_STORED_VIEWS = 256;
 const SNAPSHOT = "snapshot";
 const VERSION = "version";
 const HOLDERS = "holders";
@@ -91,7 +98,7 @@ interface HostedActor {
   readonly meta: ActorMeta;
   readonly core: RuntimeCore;
   readonly instance: object;
-  readonly holders: Set<string>;
+  holders: Set<string>;
   heldRefs: Set<string>;
   version: number;
   snapshot: Readonly<StateData>;
@@ -164,12 +171,15 @@ interface Env {
 export class ActorHost extends DurableObject<Env> {
   #actor: HostedActor | undefined;
   #killed = false;
-  #mailbox: Promise<void> = Promise.resolve();
+  /** Orders invocations of this actor: katsudou's keyed lock when present, else an in-memory chain. */
+  readonly #locks = new LockSpace();
   #flushing: Promise<void> | undefined;
   #deliveryFailure: { seq: number; error: unknown } | undefined;
   /** Key of the outbox row the drain is working on, for the error log when storage itself fails. */
   #drainingRow: string | undefined;
   #dispatching = false;
+  /** Set when an inbox run was refused the mailbox this heap holds; the holder re-dispatches on release. */
+  #redispatch = false;
   /** Callers waiting until every outbox row through `seq` was acked (#awaitDelivered). */
   #deliveryWaiters: { seq: number; resolve: () => void; reject: (error: unknown) => void }[] = [];
 
@@ -214,6 +224,7 @@ export class ActorHost extends DurableObject<Env> {
         this.actorContextProvider,
         this.actorCommitListener,
       );
+      core.viewStore = this.#viewStore();
       const Type = lookupType(request.type);
       const meta: ActorMeta = { scope: request.scope, type: request.type, named: request.named, input: request.input };
       const actor: HostedActor = {
@@ -268,14 +279,19 @@ export class ActorHost extends DurableObject<Env> {
       const actor = this.#loadForWork();
       if (!actor) throw new ActorKilledError(this.#id);
       if (request.context.chain.includes(actor.id)) throw new ActorReentrancyError(actor.id);
-      const root = actor.core.newRoot(false, request.context.rootId, request.context.callId);
       const chain = new Set([...request.context.chain, actor.id]);
+      let root: ReturnType<typeof actor.core.newRoot> | undefined;
       let result: InvokeResult & { written: number };
       try {
         result = await this.#withMailbox(async () => {
+          // Re-resolved under the lock: another heap may have committed while this one waited.
+          const live = this.#load();
+          if (!live) throw new ActorKilledError(this.#id);
+          const tx = live.core.newRoot(false, request.context.rootId, request.context.callId);
+          root = tx;
           const { value, spawnedIds } = await this.#runTop(
-            actor,
-            root,
+            live,
+            tx,
             chain,
             request.context.parentFrameId,
             request.action,
@@ -283,10 +299,10 @@ export class ActorHost extends DurableObject<Env> {
             request.context.carried,
             request.context.origin,
           );
-          return { ...viewOf(actor), value, owned: [...root.owned.values()], spawnedIds, written: this.#outbox.append([]) };
+          return { ...viewOf(live), value, owned: [...tx.owned.values()], spawnedIds, written: this.#outbox.append([]) };
         });
       } catch (error) {
-        await this.#emit(txReleaseOps(root.owned.values()));
+        await this.#emit(txReleaseOps(root?.owned.values() ?? []));
         throw error;
       }
       // The caller releases these holds directly once its root ends, so this commit's hold(tx) rows must
@@ -302,7 +318,7 @@ export class ActorHost extends DurableObject<Env> {
         const { parentFrameId } = request.context;
         const handedUp = parentFrameId === undefined ? [] : reply.spawnedIds.map((target): HolderOp =>
           ({ kind: "release", target, holder: frameHolder(parentFrameId) }));
-        this.ctx.storage.transactionSync(() => this.#outbox.append([...txReleaseOps(root.owned.values()), ...handedUp]));
+        this.ctx.storage.transactionSync(() => this.#outbox.append([...txReleaseOps(reply.owned), ...handedUp]));
         void this.#flush();
         throw error;
       }
@@ -314,7 +330,10 @@ export class ActorHost extends DurableObject<Env> {
   async applyHolderOps(ops: HolderOp[]): Promise<void> {
     this.#loadForWork();
     this.#applyOps(ops);
-    await this.#flush();
+    // A flush that waits on this actor's "flush" lock while that pass delivers back here would loop; heaps
+    // that die at the end of their invocation fire it and let the outbox backstop finish the job.
+    if (isShared()) void this.#flush();
+    else await this.#flush();
   }
 
   /**
@@ -355,6 +374,7 @@ export class ActorHost extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     this.#advanceInboxBackstops(Date.now());
+    this.#advanceOutboxBackstop(Date.now());
     if (this.#kv.get(COLLECTED)) {
       this.#kv.delete(COLLECTED_RETRY_AT);
       this.#deliveryFailure = undefined;
@@ -379,7 +399,11 @@ export class ActorHost extends DurableObject<Env> {
 
   #load(): HostedActor | undefined {
     if (this.#killed) return undefined;
-    if (this.#actor) return this.#actor;
+    if (this.#actor) {
+      // Another heap of this actor may have committed or collected it since this one loaded.
+      if (!isShared() || this.#kv.get<number>(VERSION) === this.#actor.version && !this.#kv.get(COLLECTED)) return this.#actor;
+      this.#actor = undefined;
+    }
     const meta = this.#kv.get<ActorMeta>(META);
     if (!meta) return undefined;
     if (this.#kv.get(COLLECTED)) {
@@ -388,6 +412,7 @@ export class ActorHost extends DurableObject<Env> {
     }
     for (const [, value] of this.#kv.list<unknown>({ prefix: INBOX_PREFIX })) readStoredInboxMessage(value);
     const core = createHostRuntimeCore(this.#binding(), meta.scope, this.actorContextProvider, this.actorCommitListener);
+    core.viewStore = this.#viewStore();
     const Type = lookupType(meta.type);
     const snapshot = this.#kv.get<StateData>(SNAPSHOT) ?? {};
     const actor: HostedActor = {
@@ -405,6 +430,30 @@ export class ActorHost extends DurableObject<Env> {
     return actor;
   }
 
+  /** Katsudou only: views this actor has seen persist, so a fresh heap still reads them. Newer versions win; the oldest go past the cap. */
+  #viewStore(): ViewStore | undefined {
+    if (!isShared()) return undefined;
+    const kv = this.#kv;
+    return {
+      get: (id) => {
+        const stored = kv.get<{ version: number; data: Readonly<StateData> }>(VIEW_PREFIX + id);
+        return stored ? { version: stored.version, data: stored.data } : undefined;
+      },
+      put: (id, version, data) => {
+        const key = VIEW_PREFIX + id;
+        const stored = kv.get<{ version: number }>(key);
+        if (stored && stored.version >= version) return;
+        this.ctx.storage.transactionSync(() => {
+          kv.put(key, { version, data, at: Date.now() });
+          const rows = [...kv.list<{ at: number }>({ prefix: VIEW_PREFIX })];
+          if (rows.length <= MAX_STORED_VIEWS) return;
+          rows.sort((a, b) => a[1].at - b[1].at);
+          for (const [oldKey] of rows.slice(0, rows.length - MAX_STORED_VIEWS)) kv.delete(oldKey);
+        });
+      },
+    };
+  }
+
   #attach(actor: HostedActor): void {
     this.#actor = actor;
     actor.core.local = {
@@ -417,18 +466,16 @@ export class ActorHost extends DurableObject<Env> {
   }
 
   #withMailbox<T>(work: () => Promise<T>): Promise<T> {
-    const previous = this.#mailbox;
-    const { promise: lock, resolve: unlock } = Promise.withResolvers<void>();
-    this.#mailbox = previous.then(() => lock, () => lock);
-    return (async () => {
-      await previous;
-      try {
-        if (this.#killed) throw new ActorKilledError(this.#id);
-        return await work();
-      } finally {
-        unlock();
+    return this.#locks.with("mailbox", async () => {
+      if (this.#killed || (isShared() && this.#kv.get(COLLECTED))) throw new ActorKilledError(this.#id);
+      return await work();
+    }).finally(() => {
+      // A self-send refused the mailbox while this heap held it; run it now that it is free.
+      if (this.#redispatch) {
+        this.#redispatch = false;
+        void this.#dispatchInbox();
       }
-    })();
+    });
   }
 
   // ---- frames --------------------------------------------------------------
@@ -596,6 +643,7 @@ export class ActorHost extends DurableObject<Env> {
     const ops = [...(options.before ?? []), ...frame.pendingOps.splice(0), ...diff, ...(options.after ?? [])];
     const committedAt = Date.now();
     this.ctx.storage.transactionSync(() => {
+      this.#assertNotCollected();
       const messages = options.messages?.map((message) => resolveActorMessage(message, committedAt));
       if (bump) {
         this.#kv.put(SNAPSHOT, next.data);
@@ -614,6 +662,15 @@ export class ActorHost extends DurableObject<Env> {
     await this.#afterWrite();
   }
 
+  /** Katsudou only: another heap collected this actor (flagged, or its rows already deleted) since it loaded. */
+  #isCollected(): boolean {
+    return isShared() && (this.#kv.get(COLLECTED) !== undefined || this.#kv.get(META) === undefined);
+  }
+
+  #assertNotCollected(): void {
+    if (this.#isCollected()) throw new ActorKilledError(this.#id);
+  }
+
   async #rollback(actor: HostedActor, frame: ActionFrame, extra: HolderOp[]): Promise<void> {
     frame.pendingOps.length = 0;
     restoreState(actor, frame.initialState, (value) => actor.core.hydrate(value));
@@ -627,12 +684,19 @@ export class ActorHost extends DurableObject<Env> {
     const data = cloneOrThrow(restored.data, (cause) => new ActorStateSerializationError(actor.id, cause));
     const heldRefs = this.#stateRefs(actor, restored.state);
     const diff = diffHeldRefs(actor.id, actor.heldRefs, heldRefs);
+    let gone = false;
     this.ctx.storage.transactionSync(() => {
+      // Another heap may have collected the actor while this action ran; a write now would be an orphan row.
+      if (this.#isCollected()) {
+        gone = true;
+        return;
+      }
       this.#kv.put(SNAPSHOT, data);
       this.#kv.put(VERSION, version);
       this.#kv.put(HELD_REFS, [...heldRefs]);
       this.#outbox.append([...diff, ...extra]);
     });
+    if (gone) return;
     actor.snapshot = data;
     actor.version = version;
     actor.heldRefs = heldRefs;
@@ -643,7 +707,11 @@ export class ActorHost extends DurableObject<Env> {
 
   async #emit(ops: HolderOp[]): Promise<void> {
     if (ops.length === 0) return;
-    this.ctx.storage.transactionSync(() => this.#outbox.append(ops));
+    this.ctx.storage.transactionSync(() => {
+      // Another heap may have collected this actor; rows appended to its emptied store would be orphans.
+      this.#assertNotCollected();
+      this.#outbox.append(ops);
+    });
     await this.#afterWrite();
   }
 
@@ -653,6 +721,9 @@ export class ActorHost extends DurableObject<Env> {
     const actor = this.#load();
     // A dead or never-created actor ignores ops: writing anything would resurrect its storage.
     if (!actor) return;
+    // Another heap may have changed these sets since this one loaded; storage is the truth.
+    actor.holders = new Set(this.#kv.get<string[]>(HOLDERS) ?? []);
+    actor.heldRefs = new Set(this.#kv.get<string[]>(HELD_REFS) ?? []);
     let collect = false;
     for (const op of ops) {
       if (op.target !== actor.id) continue;
@@ -687,13 +758,51 @@ export class ActorHost extends DurableObject<Env> {
     const now = Date.now();
     const inboxDueAt = this.#earliestInboxAlarmAt(now);
     const retryAt = this.#kv.get(COLLECTED) ? this.#kv.get<number>(COLLECTED_RETRY_AT) : undefined;
-    const dueAt = inboxDueAt === undefined
-      ? retryAt
-      : retryAt === undefined ? inboxDueAt : Math.min(inboxDueAt, retryAt);
+    const backstopAt = this.#outboxBackstopAt();
+    const dueAt = [inboxDueAt, retryAt, backstopAt].reduce<number | undefined>(
+      (earliest, at) => at === undefined ? earliest : earliest === undefined ? at : Math.min(earliest, at),
+      undefined,
+    );
     const alarm = dueAt !== undefined
       ? this.ctx.storage.setAlarm(Math.max(now, dueAt))
       : this.ctx.storage.deleteAlarm();
     void alarm.catch((error) => console.error(`ActorHost ${this.#id}: failed to update alarm`, error));
+  }
+
+  /** Katsudou only: a flush dies with its heap, so a pending outbox row needs an alarm to be retried. */
+  #outboxBackstopAt(): number | undefined {
+    if (!isShared() || this.#kv.get(COLLECTED)) return undefined;
+    if (!this.#outbox.first()) return undefined;
+    return this.#kv.get<number>(OUTBOX_BACKSTOP_AT);
+  }
+
+  #armOutboxBackstop(): void {
+    if (!isShared() || this.#kv.get(COLLECTED)) return;
+    if (!this.#outbox.first()) {
+      if (this.#kv.get(OUTBOX_BACKSTOP_AT) !== undefined || this.#kv.get(OUTBOX_BACKSTOP_ATTEMPT) !== undefined) {
+        this.ctx.storage.transactionSync(() => {
+          this.#kv.delete(OUTBOX_BACKSTOP_AT);
+          this.#kv.delete(OUTBOX_BACKSTOP_ATTEMPT);
+        });
+      }
+      return;
+    }
+    if (this.#kv.get<number>(OUTBOX_BACKSTOP_AT) !== undefined) return;
+    const delay = RETRY_DELAYS_MS[this.#kv.get<number>(OUTBOX_BACKSTOP_ATTEMPT) ?? 0];
+    if (delay !== undefined) this.#kv.put(OUTBOX_BACKSTOP_AT, Date.now() + delay);
+  }
+
+  /** A due backstop moves to the next attempt; after the last one the rows stay until the next write. */
+  #advanceOutboxBackstop(now: number): void {
+    if (!isShared()) return;
+    const at = this.#kv.get<number>(OUTBOX_BACKSTOP_AT);
+    if (at === undefined || at > now) return;
+    const attempt = (this.#kv.get<number>(OUTBOX_BACKSTOP_ATTEMPT) ?? 0) + 1;
+    this.ctx.storage.transactionSync(() => {
+      this.#kv.put(OUTBOX_BACKSTOP_ATTEMPT, attempt);
+      this.#kv.delete(OUTBOX_BACKSTOP_AT);
+    });
+    this.#armOutboxBackstop();
   }
 
   #earliestInboxAlarmAt(now: number): number | undefined {
@@ -759,7 +868,12 @@ export class ActorHost extends DurableObject<Env> {
     this.#flushing = pass;
     void (async () => {
       try {
-        await this.#drainOutbox();
+        // Inside the boundary: a storage failure here must still settle the pass. The alarm is armed with the
+        // backstop row, since a recipient ack can stay outstanding past this heap's life.
+        this.#armOutboxBackstop();
+        this.#scheduleAlarm();
+        // Another heap may be draining the same outbox; its lock keeps rows from going out twice at once.
+        await this.#locks.whenShared("flush", () => this.#drainOutbox());
       } catch (error) {
         // A storage failure (not a delivery failure) would otherwise die in this unawaited IIFE and leave every
         // #awaitDelivered caller waiting until the handler's budget runs out.
@@ -772,6 +886,7 @@ export class ActorHost extends DurableObject<Env> {
         this.#drainingRow = undefined;
         this.#flushing = undefined;
         try {
+          this.#armOutboxBackstop();
           this.#settleWaiters();
           this.#scheduleAlarm();
         } catch (error) {
@@ -947,27 +1062,50 @@ export class ActorHost extends DurableObject<Env> {
             || (candidate.dueAt === entry[1].dueAt && candidate.sequence < entry[1].sequence)) entry = [key, candidate];
         }
         if (!entry) return;
-        const [key, { message }] = entry;
+        const [key, current] = entry;
         this.#scheduleAlarm();
-        // Derived from the message, so a run repeated after an eviction releases the same tx: holder.
-        const root = actor.core.newRoot(true, `inbox_${message.id}`);
-        const inbox: InboxEntry = { key, message };
-        try {
-          // Nobody receives a detached action's result, so it is not held for the root.
-          await this.#withMailbox(() => this.#runTop(
-            actor, root, new Set([actor.id]), undefined, message.action, [...message.args],
-            undefined,
-            message.target,
-            { holdResult: false, settleInbox: inbox },
-          ));
-        } catch {
-          // A failed detached action has no caller to report to; its frame already rolled back.
-        }
-        // A successful run settled the inbox inside its top commit; a failed one settles it here.
-        if (this.#kv.get(key) !== undefined) {
-          this.ctx.storage.transactionSync(() => this.#settleInbox(inbox, root));
-          await this.#afterWrite();
-        }
+        // One heap per row: another heap may be running or may already have settled it.
+        let stop = false;
+        await this.#locks.whenShared(`inbox:${key}`, async () => {
+          if (this.#kv.get(key) === undefined) return;
+          const { message } = current;
+          const inbox: InboxEntry = { key, message };
+          let started = false;
+          let root: RootTransaction | undefined;
+          try {
+            // Nobody receives a detached action's result, so it is not held for the root.
+            await this.#withMailbox(() => {
+              started = true;
+              // Re-resolved under the mailbox: another heap may have committed while this one waited.
+              const live = this.#load();
+              if (!live) return Promise.resolve();
+              // Derived from the message, so a run repeated after an eviction releases the same tx: holder.
+              root = live.core.newRoot(true, `inbox_${message.id}`);
+              return this.#runTop(
+                live, root, new Set([live.id]), undefined, message.action, [...message.args],
+                undefined,
+                message.target,
+                { holdResult: false, settleInbox: inbox },
+              );
+            });
+          } catch (error) {
+            if (!started && !(error instanceof ActorKilledError)) {
+              // The mailbox was refused (this heap already holds it, as a self-send from an action does):
+              // the action never began, so keep the row and retry once the holder releases.
+              this.#redispatch = true;
+              stop = true;
+              return;
+            }
+            // A failed detached action has no caller to report to; its frame already rolled back.
+          }
+          if (!root) return;
+          // A successful run settled the inbox inside its top commit; a failed one settles it here.
+          if (this.#kv.get(key) !== undefined) {
+            this.ctx.storage.transactionSync(() => this.#settleInbox(inbox, root));
+            await this.#afterWrite();
+          }
+        });
+        if (stop) return;
       }
     } finally {
       this.#dispatching = false;
