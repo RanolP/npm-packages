@@ -34,10 +34,10 @@ export class Outbox {
   }
 
   first(): { key: string; seq: number; row: OutboxRow } | undefined {
-    for (const [key, row] of this.kv.list<OutboxRow>({ prefix: ROW_PREFIX, limit: 1 })) {
-      return { key, seq: Number(key.slice(ROW_PREFIX.length)), row };
-    }
-    return undefined;
+    // Drained, not returned from inside a for-of: an abandoned cursor keeps the sqlite statement open and
+    // the next write fails with "database is locked".
+    const [entry] = [...this.kv.list<OutboxRow>({ prefix: ROW_PREFIX, limit: 1 })];
+    return entry ? { key: entry[0], seq: Number(entry[0].slice(ROW_PREFIX.length)), row: entry[1] } : undefined;
   }
 
   remove(key: string): void {
