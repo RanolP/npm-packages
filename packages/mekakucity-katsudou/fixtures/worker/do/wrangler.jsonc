@@ -1,0 +1,8 @@
+{
+  "name": "do-fixture",
+  "main": "index.js",
+  "durable_objects": { "bindings": [
+    { "name": "ACTOR_HOST", "class_name": "ActorHost" },
+    { "name": "LIVE_HUB", "class_name": "LiveHub" }
+  ] }
+}

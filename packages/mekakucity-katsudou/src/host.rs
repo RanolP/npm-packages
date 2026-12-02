@@ -36,6 +36,8 @@ pub(crate) struct Host {
     pub(crate) modules: HashMap<String, PathBuf>,
     /// Directories child processes may run from and see on PATH, from --path-allow.
     pub(crate) path_allow: Vec<PathBuf>,
+    /// Cloudflare Worker apps, from --worker APP_ID=DIR.
+    pub(crate) web: HashMap<String, crate::worker::WorkerApp>,
 }
 
 fn stored_response(invocation: &Invocation) -> (StatusCode, Value) {
@@ -79,6 +81,7 @@ impl Host {
             env: HashMap::new(),
             modules: HashMap::new(),
             path_allow: Vec::new(),
+            web: HashMap::new(),
         })
     }
 
@@ -436,7 +439,7 @@ mod tests {
     // idempotency key answers instead of polling a pending row forever.
     #[tokio::test(flavor = "current_thread")]
     async fn failed_submission_leaves_no_pending_row() {
-        let dir = std::env::temp_dir().join(format!("katsudou-host-submit-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("katsudou-host-failed-submission-{}", std::process::id()));
         let host = Arc::new(Host::new(HashMap::new(), dir.clone(), Duration::from_secs(30)).unwrap());
         let (invocation, _) = host
             .create("ghost", "Counter", "a", "go", &json!([]), Some("key-1".to_owned()))

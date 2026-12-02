@@ -1,0 +1,5 @@
+{
+  "name": "broken-class",
+  "main": "index.js",
+  "durable_objects": { "bindings": [ { "name": "BROKEN", "class_name": "Missing" } ] }
+}

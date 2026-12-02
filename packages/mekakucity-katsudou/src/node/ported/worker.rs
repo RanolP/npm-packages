@@ -235,7 +235,8 @@ async fn wfetch_head(
   id: u32,
 ) -> Result<FetchHead, JsErrorBox> {
   let manual_redirect = redirect == "manual";
-  let _ = &state;
+  // Output gate: commit DO storage before the request leaves the isolate.
+  crate::durable::commit_before_egress(&state.borrow())?;
   let client = CLIENT.with(|cell| cell.borrow_mut().get_or_insert_with(crate::invocation::new_client).clone());
   let mut method = hyper::Method::from_bytes(method.as_bytes()).map_err(|e| JsErrorBox::type_error(e.to_string()))?;
   let mut current = url::Url::parse(&url).map_err(|e| JsErrorBox::type_error(format!("invalid url {url}: {e}")))?;
