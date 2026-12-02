@@ -245,3 +245,117 @@ fn stop(mut child: Child, data: &PathBuf) -> String {
     let _ = std::fs::remove_dir_all(data);
     log
 }
+
+fn stamps(name: &str) -> (Vec<String>, String) {
+    let (child, address, data) = start_fixture(name);
+    let first = get_until_ok(address, "/apps/app/stamp").body;
+    std::thread::sleep(Duration::from_millis(30));
+    let second = get_until_ok(address, "/apps/app/stamp").body;
+    (vec![first, second], stop(child, &data))
+}
+
+// Regression: a module-level Date.now() / crypto.randomUUID() is evaluated again by every invocation, as in a fresh node process.
+// The snapshot used to bake the builder's values into every restored heap.
+#[test]
+fn module_level_clock_and_random_differ_per_invocation_on_the_snapshot_path() {
+    let (replies, log) = stamps("worker-stamp");
+    assert!(!log.contains("snapshot unavailable"), "this bundle must take the snapshot path: {log}");
+    assert_ne!(replies[0], replies[1], "both invocations saw the same module-level values");
+    let a: serde_json::Value = serde_json::from_str(&replies[0]).unwrap();
+    let b: serde_json::Value = serde_json::from_str(&replies[1]).unwrap();
+    for key in ["startedAt", "id", "topRandom", "handlerRandom", "origin"] {
+        assert_ne!(a[key], b[key], "{key} is the same in two invocations: {a} {b}");
+    }
+    // performance.now() restarts from the heap's own origin, so it stays small instead of carrying the builder's age.
+    for v in [&a, &b] {
+        assert!(v["topPerf"].as_f64().unwrap() < 2000.0, "{v}");
+        assert!(v["handlerPerf"].as_f64().unwrap() < 2000.0, "{v}");
+        // hrtime restarts from zero in every heap (a baked value would be the snapshot builder's, far larger).
+        for key in ["topHr", "handlerHr"] {
+            assert_eq!(v[key][0].as_u64(), Some(0), "{key} is not heap-relative: {v}");
+        }
+    }
+}
+
+// Regression: a snapshot build that never finishes holds no lock and no bundle for longer than the deadline. The child is
+// killed at the deadline, the reason is logged once, both bundles are then served cold, and no later request waits again.
+#[test]
+fn slow_snapshot_build_is_killed_at_the_deadline_and_blocks_nobody_after_it() {
+    let (mut child, address, data) = {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/worker-stamp");
+        let data = std::env::temp_dir().join(format!("katsudou-slow-{}", std::process::id()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let child = Command::new(env!("CARGO_BIN_EXE_katsudou"))
+            .args(["--listen", &address.to_string(), "--data-dir"])
+            .arg(&data)
+            .arg("--worker")
+            .arg(format!("app={}", dir.display()))
+            .arg("--worker")
+            .arg(format!("other={}", PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/worker").display()))
+            .env("KATSUDOU_SNAPSHOT_DELAY_MS", "60000")
+            .env("KATSUDOU_SNAPSHOT_DEADLINE_MS", "2500")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        (child, address, data)
+    };
+    let started = Instant::now();
+    get_until_ok(address, "/apps/app/stamp");
+    get_until_ok(address, "/apps/other/url");
+    let served = started.elapsed();
+    assert!(served < Duration::from_millis(9000), "requests waited past the deadline for the snapshot build: {served:?}");
+    let again = Instant::now();
+    assert_eq!(get_until_ok(address, "/apps/other/url").status, 200);
+    assert_eq!(get_until_ok(address, "/apps/app/stamp").status, 200);
+    assert!(again.elapsed() < Duration::from_millis(2000), "a later request waited for another build: {:?}", again.elapsed());
+    let _ = child.try_wait();
+    let log = stop(child, &data);
+    assert_eq!(log.matches("snapshot unavailable").count(), 1, "{log}");
+    assert!(log.contains("timed out after 2500 ms") && log.contains("was killed"), "{log}");
+}
+
+// Control: the cold path (a bundle V8 cannot snapshot before the fix) already evaluates the module per invocation.
+#[test]
+fn module_level_clock_and_random_differ_per_invocation_on_the_cold_path() {
+    let (replies, _log) = stamps("worker-stamp-cold");
+    assert_ne!(replies[0], replies[1]);
+}
+
+// Stress: V8 aborts a process that restores a snapshot into a read-only heap it does not match. 50 concurrent fresh heaps from
+// two client threads across two bundles must all be served by one process.
+#[test]
+fn fifty_concurrent_fresh_heaps_across_two_threads_do_not_abort() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let data = std::env::temp_dir().join(format!("katsudou-stress-{}", std::process::id()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_katsudou"))
+        .args(["--listen", &address.to_string(), "--data-dir"])
+        .arg(&data)
+        .arg("--worker")
+        .arg(format!("app={}", dir.join("worker-stamp").display()))
+        .arg("--worker")
+        .arg(format!("other={}", dir.join("worker").display()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    get_until_ok(address, "/apps/app/stamp");
+    let threads: Vec<_> = ["/apps/app/stamp", "/apps/other/url"]
+        .into_iter()
+        .map(|path| std::thread::spawn(move || {
+            let inner: Vec<_> = (0..25).map(|_| std::thread::spawn(move || get_until_ok(address, path).status)).collect();
+            inner.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        }))
+        .collect();
+    for t in threads {
+        assert!(t.join().unwrap().iter().all(|s| *s == 200));
+    }
+    assert!(child.try_wait().unwrap().is_none(), "katsudou aborted under concurrent fresh heaps");
+    let log = stop(child, &data);
+    assert!(!log.contains("snapshot unavailable"), "{log}");
+}

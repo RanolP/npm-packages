@@ -2,6 +2,8 @@ mod actor;
 mod describe;
 mod durable;
 mod external;
+#[cfg(test)]
+mod fresh_heap_bench;
 mod heap;
 mod host;
 mod http;
