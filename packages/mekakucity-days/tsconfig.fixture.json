@@ -7,5 +7,5 @@
     "declaration": false,
     "sourceMap": false
   },
-  "include": ["src/**/*.ts", "fixtures/counter/**/*.ts", "fixtures/node/**/*.ts", "fixtures/external/**/*.ts"]
+  "include": ["src/**/*.ts", "fixtures/counter/**/*.ts", "fixtures/actors/**/*.ts", "fixtures/node/**/*.ts", "fixtures/external/**/*.ts"]
 }

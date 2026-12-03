@@ -124,6 +124,24 @@ impl IntentDb {
              );
              CREATE UNIQUE INDEX IF NOT EXISTS invocations_idempotency_key
                  ON invocations (idempotency_key) WHERE idempotency_key IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS names (
+                 type TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL,
+                 PRIMARY KEY(type, key)
+             );
+             CREATE TABLE IF NOT EXISTS detached (
+                 seq INTEGER NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL,
+                 action TEXT NOT NULL, args BLOB NOT NULL, due_ms REAL NOT NULL, after_ms REAL,
+                 sender_invocation TEXT NOT NULL, state TEXT NOT NULL,
+                 PRIMARY KEY(sender_invocation, seq)
+             );
+             CREATE TABLE IF NOT EXISTS actor_records (
+                 app TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL,
+                 input BLOB NOT NULL, sender_invocation TEXT, alive INTEGER NOT NULL,
+                 PRIMARY KEY(app, type, id)
+             );
+             CREATE TABLE IF NOT EXISTS actor_chains (
+                 invocation_id TEXT PRIMARY KEY, chain TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS journal (
                  invocation_id TEXT NOT NULL,
                  seq INTEGER NOT NULL,
@@ -275,7 +293,124 @@ impl IntentDb {
                 params![id, code as i64, body],
             )?;
         }
+        if status == "completed" {
+            transaction.execute("UPDATE detached SET state = ?2, due_ms = CASE WHEN after_ms IS NULL THEN due_ms ELSE ?4 + after_ms END WHERE sender_invocation = ?1 AND state = ?3", params![id, "ready", "staged", now_ms()])?;
+        } else {
+            transaction.execute("DELETE FROM detached WHERE sender_invocation = ?1 AND state = ?2", params![id, "staged"])?;
+            transaction.execute("UPDATE actor_records SET alive = ?2 WHERE sender_invocation = ?1", params![id, 0])?;
+        }
         transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn bind_name(&self, actor_type: &str, key: &str, id: &str) -> Result<(), AnyError> {
+        self.connection.execute("INSERT INTO names(type,key,id) VALUES (?1,?2,?3) ON CONFLICT(type,key) DO UPDATE SET id = ?3", params![actor_type,key,id])?;
+        Ok(())
+    }
+
+    pub(crate) fn resolve_name(
+        &self,
+        actor_type: &str,
+        key: &str,
+    ) -> Result<Option<String>, AnyError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id FROM names WHERE type = ?1 AND key = ?2",
+                params![actor_type, key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn register_actor(
+        &self,
+        app: &str,
+        actor_type: &str,
+        id: &str,
+        input: &[u8],
+        sender: Option<&str>,
+    ) -> Result<(), AnyError> {
+        self.connection.execute("INSERT OR IGNORE INTO actor_records(app,type,id,input,sender_invocation,alive) VALUES (?1,?2,?3,?4,?5,?6)", params![app,actor_type,id,input,sender,1])?;
+        Ok(())
+    }
+
+    pub(crate) fn actor_input(
+        &self,
+        app: &str,
+        actor_type: &str,
+        id: &str,
+    ) -> Result<Option<(Vec<u8>, bool)>, AnyError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT input,alive FROM actor_records WHERE app = ?1 AND type = ?2 AND id = ?3",
+                params![app, actor_type, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn chain(&self, id: &str) -> Result<Vec<(String, String)>, AnyError> {
+        let text: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT chain FROM actor_chains WHERE invocation_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match text {
+            Some(text) => serde_json::from_str(&text)?,
+            None => Vec::new(),
+        })
+    }
+
+    pub(crate) fn set_chain(&self, id: &str, chain: &[(String, String)]) -> Result<(), AnyError> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO actor_chains(invocation_id,chain) VALUES (?1,?2)",
+            params![id, serde_json::to_string(chain)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn stage_detached(
+        &self,
+        sender: &str,
+        seq: u64,
+        actor_type: &str,
+        id: &str,
+        action: &str,
+        args: &[u8],
+        due: f64,
+        after_ms: Option<f64>,
+    ) -> Result<(), AnyError> {
+        self.connection.execute("INSERT OR IGNORE INTO detached(seq,type,id,action,args,due_ms,sender_invocation,state,after_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![seq as i64,actor_type,id,action,args,due,sender,"staged",after_ms])?;
+        Ok(())
+    }
+
+    pub(crate) fn ready_detached(&self) -> Result<Vec<Detached>, AnyError> {
+        let mut statement = self.connection.prepare("SELECT d.seq,d.type,d.id,d.action,d.args,d.due_ms,d.sender_invocation,i.app FROM detached d JOIN invocations i ON i.id = d.sender_invocation WHERE d.state = ?1 AND NOT EXISTS (SELECT 1 FROM detached earlier JOIN invocations owner ON owner.id = earlier.sender_invocation WHERE owner.app = i.app AND earlier.type = d.type AND earlier.id = d.id AND earlier.state = ?1 AND earlier.rowid < d.rowid) ORDER BY d.rowid")?;
+        let rows = statement.query_map(["ready"], |row| {
+            Ok(Detached {
+                seq: row.get::<_, i64>(0)? as u64,
+                actor_type: row.get(1)?,
+                id: row.get(2)?,
+                action: row.get(3)?,
+                args: row.get(4)?,
+                due: row.get(5)?,
+                sender: row.get(6)?,
+                app: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn finish_detached(&self, sender: &str, seq: u64) -> Result<(), AnyError> {
+        self.connection.execute(
+            "UPDATE detached SET state = ?3 WHERE sender_invocation = ?1 AND seq = ?2",
+            params![sender, seq as i64, "done"],
+        )?;
         Ok(())
     }
 
@@ -291,4 +426,15 @@ pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+pub(crate) struct Detached {
+    pub(crate) seq: u64,
+    pub(crate) actor_type: String,
+    pub(crate) id: String,
+    pub(crate) action: String,
+    pub(crate) args: Vec<u8>,
+    pub(crate) due: f64,
+    pub(crate) sender: String,
+    pub(crate) app: String,
 }
