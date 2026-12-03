@@ -1,5 +1,8 @@
 use crate::AnyError;
+use crate::external::External;
 use crate::isolate::Isolate;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::thread;
 use tokio::sync::{mpsc, oneshot};
 
@@ -17,7 +20,7 @@ pub(crate) struct DescribeWorker {
 }
 
 impl DescribeWorker {
-    pub(crate) fn spawn(app_id: String, bundle: String) -> Result<Self, AnyError> {
+    pub(crate) fn spawn(app_id: String, bundle: String, env: HashMap<String, String>, external: External) -> Result<Self, AnyError> {
         let (sender, receiver) = mpsc::unbounded_channel();
         thread::Builder::new()
             .name(format!("katsudou-describe-{app_id}"))
@@ -32,7 +35,7 @@ impl DescribeWorker {
                         return;
                     }
                 };
-                runtime.block_on(run_describe_worker(bundle, receiver));
+                runtime.block_on(run_describe_worker(bundle, env, external, receiver));
             })?;
         Ok(Self { sender })
     }
@@ -58,9 +61,15 @@ impl DescribeWorker {
 
 pub(crate) async fn run_describe_worker(
     bundle: String,
+    env: HashMap<String, String>,
+    external: External,
     mut receiver: mpsc::UnboundedReceiver<DescribeCommand>,
 ) {
-    let mut isolate = Isolate::load(&bundle).map_err(|error| error.to_string());
+    // Describing needs no actor state, so the overlay lives in a throwaway in-memory db.
+    let mut isolate = match open_scratch() {
+        Ok(connection) => Isolate::load(&bundle, connection, env, external).await.map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
     while let Some(command) = receiver.recv().await {
         let result = match &mut isolate {
             Ok(isolate) => isolate
@@ -70,4 +79,10 @@ pub(crate) async fn run_describe_worker(
         };
         let _ = command.reply.send(result);
     }
+}
+
+fn open_scratch() -> Result<Rc<rusqlite::Connection>, AnyError> {
+    let connection = rusqlite::Connection::open_in_memory()?;
+    connection.execute_batch(crate::node::overlay::SCHEMA)?;
+    Ok(Rc::new(connection))
 }

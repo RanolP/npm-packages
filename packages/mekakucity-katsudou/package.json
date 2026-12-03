@@ -14,7 +14,7 @@
     }
   },
   "scripts": {
-    "build": "rm -rf .fixture-build && tsc -p tsconfig.fixture.json && tsdown && rm -rf .fixture-build",
+    "build": "pnpm run fetch-deno && rm -rf .fixture-build && tsc -p tsconfig.fixture.json && tsdown && rm -rf .fixture-build",
     "test": "sh -c 'pnpm build && cargo test -- --test-threads=2' --",
     "e2e": "sh -c 'pnpm build && cargo test --test node_compat --test durability --test replay --test external -- --nocapture --test-threads=1' --",
     "vendor": "pnpm run fetch-deno",
