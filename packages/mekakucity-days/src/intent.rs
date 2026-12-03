@@ -131,7 +131,7 @@ impl IntentDb {
              CREATE TABLE IF NOT EXISTS detached (
                  seq INTEGER NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL,
                  action TEXT NOT NULL, args BLOB NOT NULL, due_ms REAL NOT NULL, after_ms REAL,
-                 sender_invocation TEXT NOT NULL, state TEXT NOT NULL,
+                 sender_invocation TEXT NOT NULL, state TEXT NOT NULL, app TEXT NOT NULL,
                  PRIMARY KEY(sender_invocation, seq)
              );
              CREATE TABLE IF NOT EXISTS actor_records (
@@ -303,6 +303,20 @@ impl IntentDb {
         Ok(())
     }
 
+    /// Ends a days-style root transaction (a worker request). A root has no invocations row: success
+    /// releases its staged detached sends, failure drops them and discards its keyless spawns.
+    pub(crate) fn finish_root(&self, root: &str, ok: bool) -> Result<(), AnyError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        if ok {
+            transaction.execute("UPDATE detached SET state = ?2, due_ms = CASE WHEN after_ms IS NULL THEN due_ms ELSE ?4 + after_ms END WHERE sender_invocation = ?1 AND state = ?3", params![root, "ready", "staged", now_ms()])?;
+        } else {
+            transaction.execute("DELETE FROM detached WHERE sender_invocation = ?1 AND state = ?2", params![root, "staged"])?;
+            transaction.execute("UPDATE actor_records SET alive = ?2 WHERE sender_invocation = ?1", params![root, 0])?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn bind_name(&self, actor_type: &str, key: &str, id: &str) -> Result<(), AnyError> {
         self.connection.execute("INSERT INTO names(type,key,id) VALUES (?1,?2,?3) ON CONFLICT(type,key) DO UPDATE SET id = ?3", params![actor_type,key,id])?;
         Ok(())
@@ -384,13 +398,14 @@ impl IntentDb {
         args: &[u8],
         due: f64,
         after_ms: Option<f64>,
+        app: &str,
     ) -> Result<(), AnyError> {
-        self.connection.execute("INSERT OR IGNORE INTO detached(seq,type,id,action,args,due_ms,sender_invocation,state,after_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![seq as i64,actor_type,id,action,args,due,sender,"staged",after_ms])?;
+        self.connection.execute("INSERT OR IGNORE INTO detached(seq,type,id,action,args,due_ms,sender_invocation,state,after_ms,app) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![seq as i64,actor_type,id,action,args,due,sender,"staged",after_ms,app])?;
         Ok(())
     }
 
     pub(crate) fn ready_detached(&self) -> Result<Vec<Detached>, AnyError> {
-        let mut statement = self.connection.prepare("SELECT d.seq,d.type,d.id,d.action,d.args,d.due_ms,d.sender_invocation,i.app FROM detached d JOIN invocations i ON i.id = d.sender_invocation WHERE d.state = ?1 AND NOT EXISTS (SELECT 1 FROM detached earlier JOIN invocations owner ON owner.id = earlier.sender_invocation WHERE owner.app = i.app AND earlier.type = d.type AND earlier.id = d.id AND earlier.state = ?1 AND earlier.rowid < d.rowid) ORDER BY d.rowid")?;
+        let mut statement = self.connection.prepare("SELECT d.seq,d.type,d.id,d.action,d.args,d.due_ms,d.sender_invocation,d.app FROM detached d WHERE d.state = ?1 AND NOT EXISTS (SELECT 1 FROM detached earlier WHERE earlier.app = d.app AND earlier.type = d.type AND earlier.id = d.id AND earlier.state = ?1 AND earlier.rowid < d.rowid) ORDER BY d.rowid")?;
         let rows = statement.query_map(["ready"], |row| {
             Ok(Detached {
                 seq: row.get::<_, i64>(0)? as u64,
