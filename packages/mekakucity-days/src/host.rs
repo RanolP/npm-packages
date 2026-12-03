@@ -20,6 +20,8 @@ type WorkerResult<T> = Result<T, String>;
 pub(crate) type JsonResponse = (StatusCode, Json<Value>, Option<String>);
 
 pub(crate) struct Host {
+    detached_wake: tokio::sync::Notify,
+    scheduler_started: std::sync::atomic::AtomicBool,
     pub(crate) apps: HashMap<String, String>,
     /// sha256 of each app's bundle; every invocation pins its app's digest.
     pub(crate) digests: HashMap<String, String>,
@@ -71,6 +73,8 @@ impl Host {
             .map(|(app, bundle)| (app.clone(), bundle_digest(bundle)))
             .collect();
         Ok(Self {
+            detached_wake: tokio::sync::Notify::new(),
+            scheduler_started: std::sync::atomic::AtomicBool::new(false),
             apps,
             digests,
             data_dir,
@@ -135,6 +139,217 @@ impl Host {
             workers.insert(key.clone(), worker);
         }
         workers[&key].submit(invocation)
+    }
+
+
+    pub(crate) fn resolve_actor(
+        &self,
+        app: &str,
+        actor_type: &str,
+        key: &str,
+    ) -> WorkerResult<Option<String>> {
+        // The runtime-wide table scopes type names by app without changing the public type.
+        let scoped_type =
+            serde_json::to_string(&(app, actor_type)).map_err(|error| error.to_string())?;
+        self.db()
+            .resolve_name(&scoped_type, key)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn spawn_actor(
+        self: &Arc<Self>,
+        app: &str,
+        actor_type: &str,
+        id: &str,
+        input: &[u8],
+        key: &str,
+        parent: &str,
+    ) -> WorkerResult<()> {
+        let actor_key = (app.to_owned(), actor_type.to_owned(), id.to_owned());
+        let bundle = self.apps.get(app).ok_or("unknown app")?;
+        self.db()
+            .register_actor(
+                app,
+                actor_type,
+                id,
+                input,
+                if key.is_empty() { Some(parent) } else { None },
+            )
+            .map_err(|error| error.to_string())?;
+        let response = {
+            let mut workers = self.workers.lock().await;
+            if !workers.contains_key(&actor_key) {
+                let worker = ActorWorker::spawn(self.clone(), actor_key.clone(), bundle.clone())
+                    .map_err(|error| error.to_string())?;
+                workers.insert(actor_key.clone(), worker);
+            }
+            workers[&actor_key].construct()?
+        };
+        response
+            .await
+            .map_err(|_| "actor worker dropped its constructor response".to_owned())??;
+        if !key.is_empty() {
+            let scoped_type =
+                serde_json::to_string(&(app, actor_type)).map_err(|error| error.to_string())?;
+            self.db()
+                .bind_name(&scoped_type, key, id)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_actor(
+        &self,
+        app: &str,
+        actor_type: &str,
+        id: &str,
+    ) -> WorkerResult<Vec<u8>> {
+        self.check_actor(app, actor_type, id)?;
+        let path = store_path(
+            &self.data_dir,
+            &(app.to_owned(), actor_type.to_owned(), id.to_owned()),
+        );
+        if !path.is_file() {
+            return Err("unknown actor".to_owned());
+        }
+        let stored = Store::open(&path)
+            .and_then(|store| store.load())
+            .map_err(|error| error.to_string())?
+            .ok_or("unknown actor")?;
+        let mut bytes = stored.version.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&stored.snapshot);
+        Ok(bytes)
+    }
+
+    fn check_actor(&self, app: &str, actor_type: &str, id: &str) -> WorkerResult<()> {
+        if matches!(
+            self.db()
+                .actor_input(app, actor_type, id)
+                .map_err(|error| error.to_string())?,
+            Some((_, false))
+        ) {
+            return Err("actor was discarded".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn call_actor(
+        self: &Arc<Self>,
+        caller: &ActorKey,
+        parent: &str,
+        seq: u64,
+        actor_type: &str,
+        id: &str,
+        action: &str,
+        args: &[u8],
+    ) -> WorkerResult<Vec<u8>> {
+        let mut chain = self.db().chain(parent).map_err(|error| error.to_string())?;
+        chain.push((caller.1.clone(), caller.2.clone()));
+        if chain
+            .iter()
+            .any(|target| target == &(actor_type.to_owned(), id.to_owned()))
+        {
+            return serde_json::to_vec(&json!({"ok":false,"error":{"name":"ActorReentrancyError","message":"actor is already in the call chain"}})).map_err(|error|error.to_string());
+        }
+        self.check_actor(&caller.0, actor_type, id)?;
+        if !store_path(
+            &self.data_dir,
+            &(caller.0.clone(), actor_type.to_owned(), id.to_owned()),
+        )
+        .is_file()
+        {
+            return Err("unknown actor".to_owned());
+        }
+        let key = format!("actor/{parent}/{seq}");
+        let (invocation, new) = self
+            .create(
+                &caller.0,
+                actor_type,
+                id,
+                action,
+                &json!({"__katsudouSerializedArgs":args}),
+                Some(key),
+            )
+            .map_err(|error| error.to_string())?;
+        self.db()
+            .set_chain(&invocation.id, &chain)
+            .map_err(|error| error.to_string())?;
+        let response = if new {
+            self.run(invocation).await
+        } else {
+            self.await_finished(&invocation.id).await
+        };
+        // Reply envelopes use UTF-8 JSON; successful values are V8 bytes encoded as a byte array.
+        serde_json::to_vec(&if response.0.is_success() {
+            json!({"ok":true,"value":response.1.0})
+        } else {
+            let failure = &response.1.0;
+            let message = failure.get("message").and_then(Value::as_str)
+                .unwrap_or("Actor action failed");
+            let name = failure.get("name").and_then(Value::as_str)
+                .unwrap_or("ActorActionError");
+            json!({"ok":false,"error":{"name":name,"message":message}})
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn wake_detached(&self) {
+        self.detached_wake.notify_one();
+    }
+
+    fn start_detached(self: &Arc<Self>) {
+        if self.scheduler_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(host) = weak.upgrade() else {
+                    return;
+                };
+                let rows = host.db().ready_detached();
+                match rows {
+                    Err(error) => eprintln!("detached scan failed: {error}"),
+                    Ok(rows) => {
+                        for row in rows {
+                            if row.due > now_ms() as f64 {
+                                continue;
+                            }
+                            let key = format!("detached/{}/{}", row.sender, row.seq);
+                            let created = host.create(
+                                &row.app,
+                                &row.actor_type,
+                                &row.id,
+                                &row.action,
+                                &json!({"__katsudouSerializedArgs":row.args}),
+                                Some(key),
+                            );
+                            match created {
+                                Ok((invocation, new)) => {
+                                    if new {
+                                        host.run(invocation).await;
+                                    } else {
+                                        host.await_finished(&invocation.id).await;
+                                    }
+                                    if let Err(error) =
+                                        host.db().finish_detached(&row.sender, row.seq)
+                                    {
+                                        eprintln!("detached {}: {error}", row.sender);
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!("detached {} enqueue failed: {error}", row.sender)
+                                }
+                            }
+                        }
+                    }
+                }
+                // A weak owner lets the scheduler stop when its host is dropped.
+                let notified = host.detached_wake.notified();
+                tokio::select! { _ = notified => {}, _ = tokio::time::sleep(Duration::from_millis(25)) => {} }
+                drop(host);
+            }
+        });
     }
 
     /// Live actor isolates, for GET /_debug/actors.
@@ -259,6 +474,7 @@ impl Host {
         body: &[u8],
         idempotency_key: Option<String>,
     ) -> JsonResponse {
+        self.start_detached();
         let Some(bundle) = self.apps.get(app_id) else {
             return error(StatusCode::NOT_FOUND, json!({ "error": "unknown app", "appId": app_id }));
         };
@@ -366,6 +582,8 @@ impl Host {
     /// Startup: closes the gap between an actor commit and its status update, fails what cannot
     /// resume, and queues the rest on their actors in creation order before any request is served.
     pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), AnyError> {
+        let _ready = self.db().ready_detached()?;
+        self.start_detached();
         let pending = self.db().pending()?;
         for invocation in pending {
             // A child the killed host left running must not outlive the invocation that spawned it, whatever
