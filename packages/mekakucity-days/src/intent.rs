@@ -95,6 +95,12 @@ fn invocation_from(row: &Row) -> rusqlite::Result<Invocation> {
 }
 
 impl IntentDb {
+    /// Folds the write-ahead log into intent.db so the file alone carries the whole state.
+    pub(crate) fn checkpoint(&self) -> Result<(), AnyError> {
+        self.connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self, AnyError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
