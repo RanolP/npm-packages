@@ -411,7 +411,7 @@ impl IntentDb {
     }
 
     pub(crate) fn ready_detached(&self) -> Result<Vec<Detached>, AnyError> {
-        let mut statement = self.connection.prepare("SELECT d.seq,d.type,d.id,d.action,d.args,d.due_ms,d.sender_invocation,d.app FROM detached d WHERE d.state = ?1 AND NOT EXISTS (SELECT 1 FROM detached earlier WHERE earlier.app = d.app AND earlier.type = d.type AND earlier.id = d.id AND earlier.state = ?1 AND earlier.rowid < d.rowid) ORDER BY d.rowid")?;
+        let mut statement = self.connection.prepare("SELECT d.seq,d.type,d.id,d.action,d.args,d.due_ms,d.sender_invocation,d.app FROM detached d WHERE d.state = ?1 AND NOT EXISTS (SELECT 1 FROM detached earlier WHERE earlier.app = d.app AND earlier.type = d.type AND earlier.id = d.id AND earlier.state = ?1 AND (earlier.due_ms < d.due_ms OR (earlier.due_ms = d.due_ms AND earlier.rowid < d.rowid))) ORDER BY d.due_ms, d.rowid")?;
         let rows = statement.query_map(["ready"], |row| {
             Ok(Detached {
                 seq: row.get::<_, i64>(0)? as u64,

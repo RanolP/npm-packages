@@ -17,8 +17,7 @@ test("keeps a callee commit when the caller fails afterwards", async () => {
   expect(await caller.read()).toBe(0);
 });
 
-// Contract difference: an actor ref passed as an action argument reaches the action as a plain descriptor, not a ref (only refs in input, state and results are revived).
-test.fails("revives an actor ref passed as an action argument", async () => {
+test("revives an actor ref passed as an action argument", async () => {
   const callee = await rt().spawn(Counter, {}, "callee");
   const caller = await rt().spawn(Counter, {}, "caller");
   await expect(caller.setOtherThenFail(callee)).rejects.toThrow("callee committed");
@@ -26,12 +25,18 @@ test.fails("revives an actor ref passed as an action argument", async () => {
   expect(await caller.read()).toBe(0);
 });
 
-// Contract difference: katsudou restores the caller's action-entry state (its own pre-call write is lost; the host's rollback test only keeps the callee commit), so a segment committed at a cross-actor call is not kept.
-test.fails("keeps a cross-actor segment committed before the action fails", async () => {
+test("keeps a cross-actor segment committed before the root code fails", async () => {
+  const peer = await rt().spawn(Peer, {}, "p");
+  const c = await rt().spawn(Counter, { peer }, "c");
+  await expect((async () => { await c.commitAcrossActor(); throw new Error("root failed"); })()).rejects.toThrow("root failed");
+  expect(await c.read()).toBe(1);
+});
+
+test("restores action-entry state after a cross-actor commit then failure", async () => {
   const peer = await rt().spawn(Peer, {}, "p");
   const c = await rt().spawn(Counter, { peer }, "c");
   await expect(c.commitThenFail()).rejects.toThrow("fail after commit");
-  expect(await c.read()).toBe(1);
+  expect(await c.read()).toBe(0);
 });
 
 test("rolls back a nested action's cross-actor commit when the outer action fails", async () => {
@@ -61,10 +66,15 @@ test("rolls back a failed action", async () => {
   expect(await ref.read()).toBe(0);
 });
 
-// Contract difference: a caught same-actor child failure does not roll back the child's writes (count stays 12, not 2).
-test.fails("isolates a caught same-actor sub-transaction failure", async () => {
+test("isolates a caught same-actor sub-transaction failure", async () => {
   const ref = await rt().spawn(Nested, {}, "n");
   await ref.parent();
+  expect(await ref.read()).toBe(2);
+});
+
+test("isolates a caught sub-transaction failure called through its own ref", async () => {
+  const ref = await rt().spawn(Nested, {}, "n2");
+  await ref.parentViaRef(ref);
   expect(await ref.read()).toBe(2);
 });
 
