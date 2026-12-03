@@ -11,11 +11,16 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./vitest-pool": {
+      "types": "./dist/vitest-pool.d.ts",
+      "import": "./dist/vitest-pool.js",
+      "default": "./dist/vitest-pool.js"
     }
   },
   "scripts": {
     "build": "pnpm run fetch-deno && rm -rf .fixture-build && tsc -p tsconfig.fixture.json && tsdown && rm -rf .fixture-build",
-    "test": "sh -c 'pnpm build && cargo test -- --test-threads=2' --",
+    "test": "sh -c 'pnpm build && cargo test -- --test-threads=2 && ./node_modules/.bin/vitest run --root fixtures/vitest-pool' --",
     "e2e": "sh -c 'pnpm build && cargo test --test node_compat --test durability --test replay --test external -- --nocapture --test-threads=1' --",
     "vendor": "pnpm run fetch-deno",
     "fetch-deno": "node scripts/fetch-deno.mjs"
@@ -23,7 +28,8 @@
   "author": "RanolP <me@ranolp.dev>",
   "license": "MIT",
   "peerDependencies": {
-    "@mekakucity/actors": ">=0.0.0 <1"
+    "@mekakucity/actors": ">=0.0.0 <1",
+    "vitest": ">=4.1.12 <4.2"
   },
   "devDependencies": {
     "@mekakucity/actors": "workspace:*",
@@ -32,7 +38,8 @@
     "tsdown": "^0.12.7",
     "typescript": "catalog:",
     "usearch": "2.26.5",
-    "uuid": "^14.0.3"
+    "uuid": "^14.0.3",
+    "vitest": "4.1.12"
   },
   "sideEffects": false,
   "files": [
@@ -43,5 +50,10 @@
     "actor",
     "actor-model",
     "v8"
-  ]
+  ],
+  "peerDependenciesMeta": {
+    "vitest": {
+      "optional": true
+    }
+  }
 }
