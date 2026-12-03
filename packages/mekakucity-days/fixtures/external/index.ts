@@ -132,8 +132,8 @@ let runtime: DaysActorRuntime | undefined;
 
 Object.assign(globalThis, {
   __daysDescribe: describeActorTarget,
-  __daysCreate: (type: string, id: string, snapshot?: Uint8Array): void => {
-    runtime = createActorRuntime(type, id, snapshot);
+  __daysCreate: (type: string, id: string, snapshot?: Uint8Array, input?: Uint8Array): void => {
+    runtime = createActorRuntime(type, id, snapshot, input);
   },
   __daysCapture: (): Uint8Array => {
     if (!runtime) throw new Error("Days actor runtime has not been created");
