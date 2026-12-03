@@ -25,7 +25,7 @@ use std::error::Error;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 pub(crate) type AnyError = Box<dyn Error + Send + Sync>;
@@ -136,11 +136,13 @@ async fn main() -> Result<(), AnyError> {
     host.env = env;
     host.modules = modules;
     host.path_allow = path_allow;
+    let cell = Arc::new(OnceLock::<Weak<Host>>::new());
     for (app_id, dir) in workers {
-        let app = worker::WorkerApp::spawn(&app_id, &dir, &data_dir, vars.remove(&app_id).unwrap_or_default())?;
+        let app = worker::WorkerApp::spawn(&app_id, &dir, &data_dir, vars.remove(&app_id).unwrap_or_default(), cell.clone())?;
         host.web.insert(app_id, app);
     }
     let host = Arc::new(host);
+    let _ = cell.set(Arc::downgrade(&host));
     host.recover().await?;
     http::serve(address, host).await
 }

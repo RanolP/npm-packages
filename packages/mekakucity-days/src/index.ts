@@ -32,6 +32,7 @@ declare global {
 
 class KatsudouActorRuntimeImpl extends ActorRuntime {
   readonly #descriptor: ActorDescriptor;
+  readonly #root: boolean;
   readonly #instance: Actor<unknown, unknown>;
   readonly #instances = new WeakMap<object, ActorDescriptor>();
   readonly #turn = new AsyncLocalStorage<ActorDescriptor>();
@@ -40,10 +41,17 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
 
   constructor(type: string, id: string, snapshot?: Uint8Array, input?: Uint8Array) {
     super();
-    const Type = actorClassOrThrow(type);
+    // The empty descriptor is a days root transaction: code outside any actor (a worker handler) calling actors.
+    this.#root = type === "" && id === "";
     const [selfType, selfId] = Deno.core.ops.op_k_actor_self();
     if (type !== selfType || id !== selfId) throw new ActorRuntimeError("Actor identity mismatch");
     this.#descriptor = { type, id };
+    if (this.#root) {
+      this.#instance = {} as Actor<unknown, unknown>;
+      this.#instances.set(this.#instance, this.#descriptor);
+      return;
+    }
+    const Type = actorClassOrThrow(type);
     this.#instance = this.withActiveRuntime(() => new Type(input ? Deno.core.deserialize(input) : {}));
     this.#instances.set(this.#instance, this.#descriptor);
     if (snapshot) restoreState(this.#record(), snapshotData(snapshot), (value) => this.#hydrate(value));
@@ -158,6 +166,7 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
   }
 
   #commit(): void {
+    if (this.#root) return;
     Deno.core.ops.op_k_actor_commit(this.captureState());
   }
 
@@ -197,6 +206,9 @@ export const describeActorTarget = (type: string, actionName: string): "actorTyp
   if (!Type) return "actorType";
   return metadataFor(Type).actions.has(actionName) ? null : "action";
 };
+
+/** The runtime for a worker request: actor calls made through it run as the request's root transaction. */
+export const createRootActorRuntime = (): KatsudouActorRuntime => new KatsudouActorRuntime("", "");
 
 export const createActorRuntime = (type: string, id: string, snapshot?: Uint8Array, input?: Uint8Array): KatsudouActorRuntime => {
   const Type = actorClassOrThrow(type);
