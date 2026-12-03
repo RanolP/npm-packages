@@ -387,6 +387,7 @@ async fn serve(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, 
                 seed,
                 seq: Rc::new(Cell::new(0)),
                 finished: finished.clone(),
+                staged: Rc::new(Cell::new(false)),
             });
             root = Some((host, root_id, finished));
         }

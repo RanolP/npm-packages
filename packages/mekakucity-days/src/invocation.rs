@@ -537,6 +537,9 @@ pub(crate) struct RootBinding {
     pub(crate) seq: Rc<std::cell::Cell<u64>>,
     /// Set once the request's root transaction ended; later actor ops from this heap are rejected.
     pub(crate) finished: Rc<std::cell::Cell<bool>>,
+    /// Set once this root spawned, resolved, called, read or staged anything: a storage swap after
+    /// that would split the root across two storages.
+    pub(crate) staged: Rc<std::cell::Cell<bool>>,
 }
 
 impl RootBinding {
@@ -674,6 +677,7 @@ async fn op_k_actor_spawn(
     let root = root_binding(&state.borrow());
     if let Some(root) = root {
         root.checked()?;
+        root.staged.set(true);
         let seq = root.next_seq();
         let id = hash_parts(&[&root.seed, &seq.to_le_bytes()]);
         root.host
@@ -721,6 +725,7 @@ async fn op_k_actor_resolve(
     let state = state.borrow();
     if let Some(root) = root_binding(&state) {
         root.checked()?;
+        root.staged.set(true);
         return root
             .host
             .resolve_actor(&root.app_id, &actor_type, &key)
@@ -763,6 +768,7 @@ async fn op_k_actor_call(
     let root = root_binding(&state.borrow());
     if let Some(root) = root {
         root.checked()?;
+        root.staged.set(true);
         let seq = root.next_seq();
         let reply = root
             .host
@@ -821,6 +827,7 @@ async fn op_k_actor_read(
     let state = state.borrow();
     if let Some(root) = root_binding(&state) {
         root.checked()?;
+        root.staged.set(true);
         return root
             .host
             .read_actor(&root.app_id, &actor_type, &id)
@@ -838,6 +845,31 @@ async fn op_k_actor_read(
     let bytes = binding.host.read_actor(&binding.key.0, &actor_type, &id)
         .map_err(JsErrorBox::generic)?;
     actor_end(&shared, "actor_read", seq, bytes)
+}
+
+fn storage_root(state: &Rc<RefCell<OpState>>) -> Result<RootBinding, JsErrorBox> {
+    let root = root_binding(&state.borrow())
+        .ok_or_else(|| JsErrorBox::generic("storage fork needs a worker request"))?;
+    if !root.host.test_mode {
+        return Err(JsErrorBox::generic("storage fork needs --test-mode"));
+    }
+    root.checked()?;
+    if root.staged.get() {
+        return Err(JsErrorBox::generic("storage fork: the current request already staged actor work"));
+    }
+    Ok(root)
+}
+
+#[op2]
+async fn op_k_storage_fork(state: Rc<RefCell<OpState>>) -> Result<(), JsErrorBox> {
+    let root = storage_root(&state)?;
+    root.host.fork_storage().await.map_err(JsErrorBox::generic)
+}
+
+#[op2]
+async fn op_k_storage_drop(state: Rc<RefCell<OpState>>) -> Result<(), JsErrorBox> {
+    let root = storage_root(&state)?;
+    root.host.drop_storage_fork().await.map_err(JsErrorBox::generic)
 }
 
 #[op2(fast)]
@@ -860,6 +892,7 @@ fn op_k_actor_detach(
     };
     if let Some(root) = root_binding(state) {
         root.checked()?;
+        root.staged.set(true);
         let seq = root.next_seq();
         return root
             .host
@@ -919,6 +952,8 @@ extension!(
         op_k_actor_call,
         op_k_actor_read,
         op_k_actor_detach,
+        op_k_storage_fork,
+        op_k_storage_drop,
     ],
 );
 
