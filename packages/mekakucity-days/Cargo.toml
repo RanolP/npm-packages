@@ -8,9 +8,39 @@ publish = false
 axum = "=0.8.9"
 deno_core = "=0.413.0"
 hyper = "=1.12.0"
-hyper-util = { version = "=0.1.21", features = ["http1", "server-auto", "service", "tokio"] }
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+hyper-util = { version = "=0.1.21", features = ["http1", "server-auto", "service", "tokio", "client-legacy"] }
+http-body-util = "=0.1.5"
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "=0.10.9"
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
+deno_error = "=0.7.1"
+rand_chacha = "=0.9.0"
 serde_json = "=1.0.154"
-tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+
+serde = { version = "=1.0.229", features = ["derive"] }
+thiserror = "=2.0.21"
+url = "=2.5.8"
+idna = "=1.1.0"
+base64 = "=0.22.1"
+encoding_rs = "0.8"
+md-5 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+libloading = "0.8.9"
+log = "0.4"
+libc = "0.2"
+libz-sys = { version = "1.1.20", default-features = false }
+brotli = { version = "=9.1.0", features = ["ffi-api"] }
+zstd = "=0.13.2"
 
 [dev-dependencies]
 socket2 = "=0.6.5"
+
+# Needs ffmpeg and node 24.22.1 on the host; `pnpm run e2e` runs it by name.
+[[test]]
+name = "external"
+path = "tests/external.rs"
+test = false

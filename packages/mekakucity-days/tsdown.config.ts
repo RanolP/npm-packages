@@ -1,8 +1,14 @@
+import { builtinModules } from "node:module";
 import { defineConfig } from "tsdown";
-import { fileURLToPath } from "node:url";
 
-const asyncHooksAlias = {
-  "node:async_hooks": fileURLToPath(new URL("./src/async-local-storage.ts", import.meta.url)),
+// Actor bundles keep node built-ins external under the node: scheme (the only form days serves),
+// so npm packages that import a bare "stream" or "buffer" are rewritten to "node:stream".
+const bareBuiltins = new Set(builtinModules.filter((name) => !name.startsWith("_")));
+const nodeScheme = {
+  name: "days-node-scheme",
+  resolveId(id: string) {
+    return bareBuiltins.has(id) ? { id: `node:${id}`, external: true } : null;
+  },
 };
 
 export default defineConfig([
@@ -14,12 +20,36 @@ export default defineConfig([
   {
     entry: { counter: "./.fixture-build/fixtures/counter/index.js" },
     outDir: "./fixtures/counter/dist",
-    format: "iife",
+    format: "esm",
     platform: "neutral",
     target: "es2022",
     dts: false,
     sourcemap: false,
-    alias: asyncHooksAlias,
+    external: [/^node:/],
     noExternal: [/@mekakucity\/actors/],
+  },
+  {
+    entry: { node: "./.fixture-build/fixtures/node/index.js" },
+    outDir: "./fixtures/node/dist",
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+    dts: false,
+    sourcemap: false,
+    external: [/^node:/],
+    noExternal: [/@mekakucity\/actors/],
+    plugins: [nodeScheme],
+  },
+  {
+    entry: { external: "./.fixture-build/fixtures/external/index.js" },
+    outDir: "./fixtures/external/dist",
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+    dts: false,
+    sourcemap: false,
+    external: [/^node:/, "usearch"],
+    noExternal: [/@mekakucity\/actors/],
+    plugins: [nodeScheme],
   },
 ]);

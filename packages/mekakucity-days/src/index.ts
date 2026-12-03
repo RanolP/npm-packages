@@ -16,20 +16,43 @@ import {
   actorRefSurfaceFor,
   actorTypeIdOrThrow,
   createActorRef,
+  createSnapshot,
   metadataFor,
+  restoreState,
 } from "@mekakucity/actors/runtime";
+
+// V8 ValueSerializer, the wire format behind structuredClone; keeps Map, Set, Date and BigInt state intact.
+declare const Deno: {
+  readonly core: {
+    serialize(value: unknown): Uint8Array;
+    deserialize(bytes: Uint8Array): unknown;
+  };
+};
 
 class DaysActorRuntimeImpl extends ActorRuntime {
   readonly #descriptor: ActorDescriptor;
   readonly #instance: Actor<unknown, unknown>;
   readonly #instances = new WeakMap<object, ActorDescriptor>();
 
-  constructor(type: string, id: string) {
+  constructor(type: string, id: string, snapshot?: Uint8Array) {
     super();
     const Type = actorClassOrThrow(type);
     this.#descriptor = { type, id };
     this.#instance = this.withActiveRuntime(() => new Type({}));
     this.#instances.set(this.#instance, this.#descriptor);
+    if (snapshot) {
+      // Refs are unavailable in the skeleton, so stored values need no hydration.
+      restoreState(this.#record(), Deno.core.deserialize(snapshot) as Record<string, unknown>, (value) => value);
+    }
+  }
+
+  /** The actor's @state as bytes the host stores; throws ActorStateSerializationError when it is not cloneable. */
+  captureState(): Uint8Array {
+    return Deno.core.serialize(createSnapshot(this.#record()).data);
+  }
+
+  #record() {
+    return { id: this.#descriptor.id, instance: this.#instance, snapshot: {} };
   }
 
   run<Result>(work: () => Result | Promise<Result>): Promise<Awaited<Result>> {
@@ -116,8 +139,8 @@ export const describeActorTarget = (type: string, actionName: string): "actorTyp
   return metadataFor(Type).actions.has(actionName) ? null : "action";
 };
 
-export const createActorRuntime = (type: string, id: string): DaysActorRuntime => {
+export const createActorRuntime = (type: string, id: string, snapshot?: Uint8Array): DaysActorRuntime => {
   const Type = actorClassOrThrow(type);
   if (actorTypeIdOrThrow(Type) !== type) throw new ActorRuntimeError(`Actor type mismatch for ${type}`);
-  return new DaysActorRuntime(type, id);
+  return new DaysActorRuntime(type, id, snapshot);
 };
