@@ -1,6 +1,6 @@
 import "@mekakucity/actors/polyfill";
 import { Actor, ActorReentrancyError, ActorRuntime, action, actor, state, type ActorDescriptor, type ActorRef } from "@mekakucity/actors";
-import { createActorRuntime, describeActorTarget, type DaysActorRuntime } from "../../src/index.js";
+import { createActorRuntime, createRootActorRuntime, describeActorTarget, type DaysActorRuntime } from "../../src/index.js";
 
 let calls = 0;
 
@@ -162,11 +162,37 @@ Object.assign(globalThis, {
 });
 
 const worker = {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, _env?: unknown, ctx?: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.endsWith("/actor")) {
       const room = await ActorRuntime.current("worker actor lookup").resolve(Room, "self");
       return Response.json(room ? await room.read() : null);
+    }
+    if (url.pathname.includes("/root/")) {
+      const root = createRootActorRuntime();
+      return root.run(async () => {
+        const op = url.pathname.split("/root/")[1];
+        const ref = (await root.resolve(Ledger, "root-ledger")) ?? (await root.spawn(Ledger, {}, "root-ledger"));
+        if (op === "add") return Response.json(await ref.add(Number(url.searchParams.get("n") ?? "1")));
+        if (op === "send") {
+          ref.add.runDetached(Number(url.searchParams.get("n") ?? "1"));
+          return new Response("sent");
+        }
+        if (op === "late") {
+          // After the response the root has finished, so actor ops are rejected; an awaited call that ran would move the ledger.
+          ctx?.waitUntil(
+            new Promise<void>((resolve) => setTimeout(resolve, 100))
+              .then(() => ref.add(3))
+              .catch(() => {}),
+          );
+          return new Response("late");
+        }
+        if (op === "fail") {
+          ref.add.runDetached(1000);
+          throw new Error("root failed");
+        }
+        return Response.json(await ref.read());
+      });
     }
     return new Response("actor fixture worker");
   },
