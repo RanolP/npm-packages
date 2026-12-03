@@ -15,6 +15,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::cell::Cell;
+use std::sync::{Arc, OnceLock, Weak};
+use crate::host::Host;
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) const CLOUDFLARE_WORKERS: &str = "cloudflare-workers";
@@ -42,7 +45,7 @@ pub(crate) struct WorkerApp {
 }
 
 impl WorkerApp {
-    pub(crate) fn spawn(app_id: &str, dir: &Path, data_dir: &Path, extra_vars: HashMap<String, String>) -> Result<Self, AnyError> {
+    pub(crate) fn spawn(app_id: &str, dir: &Path, data_dir: &Path, extra_vars: HashMap<String, String>, host: Arc<OnceLock<Weak<Host>>>) -> Result<Self, AnyError> {
         let dir = dir.canonicalize().map_err(|error| format!("--worker {app_id}: {}: {error}", dir.display()))?;
         let (config, main) = read_config(&dir, extra_vars)?;
         let store = crate::workflow::open(data_dir, app_id, &dir)?;
@@ -53,7 +56,7 @@ impl WorkerApp {
             let store = store;
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("worker runtime");
             let local = tokio::task::LocalSet::new();
-            local.block_on(&runtime, run(name, dir, main, config, store.0, receiver));
+            local.block_on(&runtime, run(name, dir, main, config, store.0, receiver, host));
         })?;
         Ok(Self { sender })
     }
@@ -326,18 +329,18 @@ pub(crate) async fn load_entry(runtime: &mut JsRuntime, entry: &ModuleSpecifier,
 struct SendStore(Option<crate::workflow::WorkflowStore>);
 unsafe impl Send for SendStore {}
 
-async fn run(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, store: Option<crate::workflow::WorkflowStore>, mut receiver: mpsc::UnboundedReceiver<Job>) {
+async fn run(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, store: Option<crate::workflow::WorkflowStore>, mut receiver: mpsc::UnboundedReceiver<Job>, host: Arc<OnceLock<Weak<Host>>>) {
     // Every invocation is its own heap. Unfinished workflow instances resume in one dedicated heap at app start.
     if store.is_some() {
-        tokio::task::spawn_local(serve(name.clone(), dir.clone(), main.clone(), config.clone(), store.clone(), None));
+        tokio::task::spawn_local(serve(name.clone(), dir.clone(), main.clone(), config.clone(), store.clone(), None, host.clone()));
     }
     while let Some(job) = receiver.recv().await {
-        tokio::task::spawn_local(serve(name.clone(), dir.clone(), main.clone(), config.clone(), store.clone(), Some(job)));
+        tokio::task::spawn_local(serve(name.clone(), dir.clone(), main.clone(), config.clone(), store.clone(), Some(job), host.clone()));
     }
 }
 
 /// One invocation: a fresh heap, the handler, then the heap lives until its event loop drains or the cap passes.
-async fn serve(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, store: Option<crate::workflow::WorkflowStore>, job: Option<Job>) {
+async fn serve(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, store: Option<crate::workflow::WorkflowStore>, job: Option<Job>, host: Arc<OnceLock<Weak<Host>>>) {
     let heap = crate::heap::fresh(&dir, &main, config, store).await;
     let mut runtime = match heap {
         Ok(runtime) => crate::heap::Owned::new(runtime),
@@ -364,6 +367,30 @@ async fn serve(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, 
         }
         None => (None, None),
     };
+    // A request is a days root transaction: actor ops from this handler run as the root, outside any actor.
+    let mut root: Option<(Arc<Host>, String, Rc<Cell<bool>>)> = None;
+    if reply.is_some() {
+        if let Some(host) = host.get().and_then(|weak| weak.upgrade()) {
+            let mut id = [0u8; 16];
+            let mut seed = [0u8; 32];
+            crate::invocation::os_random(&mut id);
+            crate::invocation::os_random(&mut seed);
+            let root_id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+            let worker_id = name.strip_prefix("worker-").unwrap_or(&name).to_owned();
+            // The worker's own id names its actor app; an op fails when no such app exists.
+            let app_id = worker_id;
+            let finished = Rc::new(Cell::new(false));
+            runtime.op_state().borrow_mut().put(crate::invocation::RootBinding {
+                host: host.clone(),
+                app_id,
+                root_id: root_id.clone(),
+                seed,
+                seq: Rc::new(Cell::new(0)),
+                finished: finished.clone(),
+            });
+            root = Some((host, root_id, finished));
+        }
+    }
     let script = if reply.is_some() { "__kDispatch(1)" } else { "__kGetEnv(); __kWfResume();" };
     let isolate = crate::heap::isolate_of(&mut runtime);
     unsafe { (*isolate).enter() };
@@ -371,6 +398,10 @@ async fn serve(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, 
     unsafe { (*isolate).exit() };
     if let Err(error) = dispatched {
         eprintln!("{name}: dispatch failed: {error}");
+        if let Some((host, root_id, finished)) = root.take() {
+            finished.set(true);
+            host.finish_root(&root_id, false);
+        }
         if let Some(reply) = reply.take() {
             let _ = reply.send(Err(error.to_string()));
         }
@@ -385,6 +416,10 @@ async fn serve(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, 
         tokio::select! {
             answer = async { inner.as_mut().unwrap().await }, if inner.is_some() => {
                 inner = None;
+                if let Some((host, root_id, finished)) = root.take() {
+                    finished.set(true);
+                    host.finish_root(&root_id, matches!(answer, Ok(Ok(_))));
+                }
                 if let Some(reply) = reply.take() {
                     let _ = reply.send(answer.unwrap_or_else(|_| Err("worker produced no response".to_string())));
                 }
@@ -406,8 +441,14 @@ async fn serve(name: String, dir: PathBuf, main: PathBuf, config: WorkerConfig, 
             }
         }
     }
-    if let (Some(reply), Some(mut rx)) = (reply.take(), inner.take()) {
-        let _ = reply.send(match rx.try_recv() {
+    // The event loop can go idle in the same poll that the answer arrives, so read it before deciding.
+    let late = inner.take().map(|mut rx| rx.try_recv());
+    if let Some((host, root_id, finished)) = root.take() {
+        finished.set(true);
+        host.finish_root(&root_id, matches!(late, Some(Ok(Ok(_)))));
+    }
+    if let (Some(reply), Some(late)) = (reply.take(), late) {
+        let _ = reply.send(match late {
             Ok(answer) => answer,
             Err(_) => Err("worker produced no response".to_string()),
         });

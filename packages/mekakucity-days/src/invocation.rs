@@ -526,6 +526,51 @@ impl ActorBinding {
     }
 }
 
+/// A days root transaction: code that is not an actor (a worker request) calling actors. It has no
+/// journal; sends it stages die with it, and spawn ids derive from its own seed.
+#[derive(Clone)]
+pub(crate) struct RootBinding {
+    pub(crate) host: std::sync::Arc<crate::host::Host>,
+    pub(crate) app_id: String,
+    pub(crate) root_id: String,
+    pub(crate) seed: [u8; 32],
+    pub(crate) seq: Rc<std::cell::Cell<u64>>,
+    /// Set once the request's root transaction ended; later actor ops from this heap are rejected.
+    pub(crate) finished: Rc<std::cell::Cell<bool>>,
+}
+
+impl RootBinding {
+    fn next_seq(&self) -> u64 {
+        let seq = self.seq.get() + 1;
+        self.seq.set(seq);
+        seq
+    }
+
+    fn checked(&self) -> Result<(), JsErrorBox> {
+        if self.finished.get() {
+            return Err(JsErrorBox::generic(
+                "root transaction already finished: run actor ops before the response, or inside their own root",
+            ));
+        }
+        if self.host.apps.contains_key(&self.app_id) {
+            Ok(())
+        } else {
+            Err(JsErrorBox::generic(format!(
+                "no actor app named {} for worker {}",
+                self.app_id, self.app_id
+            )))
+        }
+    }
+
+    fn caller(&self) -> crate::actor::ActorKey {
+        (self.app_id.clone(), String::new(), String::new())
+    }
+}
+
+fn root_binding(state: &OpState) -> Option<RootBinding> {
+    state.try_borrow::<RootBinding>().cloned()
+}
+
 fn actor_binding(state: &OpState) -> Result<ActorBinding, JsErrorBox> {
     state
         .try_borrow::<ActorBinding>()
@@ -589,12 +634,18 @@ fn actor_invocation(shared: &Shared) -> Result<String, JsErrorBox> {
 #[op2]
 #[serde]
 fn op_k_actor_self(state: &mut OpState) -> Result<(String, String), JsErrorBox> {
+    if root_binding(state).is_some() {
+        return Ok((String::new(), String::new()));
+    }
     let binding = actor_binding(state)?;
     Ok((binding.key.1, binding.key.2))
 }
 
 #[op2(nofast)]
 fn op_k_actor_commit(state: &mut OpState, #[buffer] snapshot: &[u8]) -> Result<f64, JsErrorBox> {
+    if root_binding(state).is_some() {
+        return Ok(0.0);
+    }
     let binding = actor_binding(state)?;
     let shared = state.borrow::<Shared>().clone();
     let id = actor_invocation(&shared)?;
@@ -620,6 +671,17 @@ async fn op_k_actor_spawn(
     #[buffer(copy)] input: Vec<u8>,
     #[string] key: String,
 ) -> Result<String, JsErrorBox> {
+    let root = root_binding(&state.borrow());
+    if let Some(root) = root {
+        root.checked()?;
+        let seq = root.next_seq();
+        let id = hash_parts(&[&root.seed, &seq.to_le_bytes()]);
+        root.host
+            .spawn_actor(&root.app_id, &actor_type, &id, &input, &key, &root.root_id)
+            .await
+            .map_err(JsErrorBox::generic)?;
+        return Ok(id);
+    }
     let (binding, shared, seq, recorded) = {
         let state = state.borrow();
         let binding = actor_binding(&state)?;
@@ -657,6 +719,13 @@ async fn op_k_actor_resolve(
     #[string] key: String,
 ) -> Result<Option<String>, JsErrorBox> {
     let state = state.borrow();
+    if let Some(root) = root_binding(&state) {
+        root.checked()?;
+        return root
+            .host
+            .resolve_actor(&root.app_id, &actor_type, &key)
+            .map_err(JsErrorBox::generic);
+    }
     let binding = actor_binding(&state)?;
     let (shared, seq, recorded) = actor_begin(
         &state,
@@ -691,6 +760,22 @@ async fn op_k_actor_call(
     #[string] action: String,
     #[buffer(copy)] args: Vec<u8>,
 ) -> Result<Vec<u8>, JsErrorBox> {
+    let root = root_binding(&state.borrow());
+    if let Some(root) = root {
+        root.checked()?;
+        let seq = root.next_seq();
+        let reply = root
+            .host
+            .call_actor(&root.caller(), &root.root_id, seq, &actor_type, &id, &action, &args)
+            .await;
+        return match reply {
+            Ok(bytes) => Ok(bytes),
+            Err(message) => serde_json::to_vec(
+                &json!({"ok":false,"error":{"name":"ActorActionError","message":message}}),
+            )
+            .map_err(|error| JsErrorBox::generic(error.to_string())),
+        };
+    }
     let (binding, shared, seq, recorded) = {
         let state = state.borrow();
         let binding = actor_binding(&state)?;
@@ -734,6 +819,13 @@ async fn op_k_actor_read(
 ) -> Result<Vec<u8>, JsErrorBox> {
     // Wire format: 8-byte little-endian u64 version followed by V8 snapshot bytes.
     let state = state.borrow();
+    if let Some(root) = root_binding(&state) {
+        root.checked()?;
+        return root
+            .host
+            .read_actor(&root.app_id, &actor_type, &id)
+            .map_err(JsErrorBox::generic);
+    }
     let binding = actor_binding(&state)?;
     let (shared, seq, recorded) = actor_begin(
         &state,
@@ -766,6 +858,22 @@ fn op_k_actor_detach(
         "at" => (value, None),
         _ => return Err(JsErrorBox::generic("invalid detached schedule")),
     };
+    if let Some(root) = root_binding(state) {
+        root.checked()?;
+        let seq = root.next_seq();
+        return root
+            .host
+            .stage_root_detached(
+                &root.root_id,
+                seq,
+                (&actor_type, &id, &action),
+                args,
+                due_ms,
+                after_ms,
+                &root.app_id,
+            )
+            .map_err(JsErrorBox::generic);
+    }
     let binding = actor_binding(state)?;
     with_ctx(
         state,
@@ -784,7 +892,7 @@ fn op_k_actor_detach(
                 Step::Live => ctx.journal.append("actor_detach", hash, None, Vec::new()),
             };
             ctx.db
-                .stage_detached(&ctx.id, seq, &actor_type, &id, &action, args, due_ms, after_ms)
+                .stage_detached(&ctx.id, seq, &actor_type, &id, &action, args, due_ms, after_ms, &binding.key.0)
                 .map_err(|error| error.to_string())?;
             ctx.flush(true)?;
             binding.host.wake_detached();
