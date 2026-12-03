@@ -1,6 +1,6 @@
 {
   "name": "@mekakucity/katsudou",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "V8 isolate actor host for @mekakucity/actors",
   "type": "module",
