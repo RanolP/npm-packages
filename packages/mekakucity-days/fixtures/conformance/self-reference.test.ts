@@ -26,8 +26,7 @@ test("runs an absolute schedule in the past promptly", async () => {
   expect((await ref.read()).count).toBe(1);
 });
 
-// Contract difference: a scheduled self-message runs in send order, not by due time (observed ["late","early"]).
-test.fails("orders detached messages by due time before send order", async () => {
+test("orders detached messages by due time before send order", async () => {
   const ref = await rt().spawn(SelfSender, {}, "s4");
   await ref.sendOrdered();
   await settle(600);
@@ -44,8 +43,7 @@ test("rejects invalid schedule options when schedule is called", async () => {
   expect(() => schedule({ after: { ms: 1 }, at: new Date() })).toThrow(ActorScheduleError);
 });
 
-// Contract difference: asRef during construction throws ActorRuntimeError instead of ActorSelfRefUnavailableError.
-test.fails("keeps asRef off actor references and rejects it during construction", async () => {
+test("keeps asRef off actor references and rejects it during construction", async () => {
   const ref = await rt().spawn(SelfSender, {}, "s6");
   expect("asRef" in ref).toBe(false);
   expect((await ref.read()).errorName).toBe("ActorSelfRefUnavailableError");

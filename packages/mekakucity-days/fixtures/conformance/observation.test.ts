@@ -47,8 +47,7 @@ test("reports only the directly called actor across a cross-actor action", async
   expect(reads).toEqual([{ actor: { type: caller.type, id: caller.id }, version: 0 }]);
 });
 
-// Contract difference: days' runtime never emits commit events to onCommit listeners (observed an empty list).
-test.fails("emits a segment commit at a cross-actor call", async () => {
+test("emits a segment commit at a cross-actor call", async () => {
   const target = await rt().spawn(Observed, {}, "o7");
   const caller = await rt().spawn(Observed, { target }, "o6");
   const events = await caller.commitEventsAcrossCall();
