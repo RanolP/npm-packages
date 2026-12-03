@@ -953,7 +953,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "katsudou"
+name = "days"
 version = "0.0.0"
 dependencies = [
  "axum",

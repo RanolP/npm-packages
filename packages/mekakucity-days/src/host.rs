@@ -155,7 +155,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn invalid_routes_do_not_create_actor_workers() {
         let bundle = r#"
-            globalThis.__katsudouDescribe = (actorType, action) => {
+            globalThis.__daysDescribe = (actorType, action) => {
                 if (actorType !== "Counter") return "actorType";
                 if (action !== "go") return "action";
             };

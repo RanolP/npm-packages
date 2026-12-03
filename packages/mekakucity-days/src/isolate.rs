@@ -15,7 +15,7 @@ impl Isolate {
 
     pub(crate) fn create(&mut self, actor_type: &str, actor_id: &str) -> Result<(), AnyError> {
         let create = format!(
-            "globalThis.__katsudouCreate({}, {})",
+            "globalThis.__daysCreate({}, {})",
             serde_json::to_string(actor_type)?,
             serde_json::to_string(actor_id)?,
         );
@@ -29,7 +29,7 @@ impl Isolate {
         action: &str,
     ) -> Result<Option<String>, AnyError> {
         let expression = format!(
-            "globalThis.__katsudouDescribe({}, {})",
+            "globalThis.__daysDescribe({}, {})",
             serde_json::to_string(actor_type)?,
             serde_json::to_string(action)?,
         );
@@ -39,13 +39,13 @@ impl Isolate {
 
     pub(crate) async fn invoke(&mut self, action: &str, args: Value) -> Result<Value, AnyError> {
         let expression = format!(
-            "globalThis.__katsudouResult = undefined; Promise.resolve(globalThis.__katsudouInvoke({}, {})).then(value => {{ globalThis.__katsudouResult = {{ ok: true, value }}; }}, error => {{ globalThis.__katsudouResult = {{ ok: false, error: String(error?.message ?? error) }}; }});",
+            "globalThis.__daysResult = undefined; Promise.resolve(globalThis.__daysInvoke({}, {})).then(value => {{ globalThis.__daysResult = {{ ok: true, value }}; }}, error => {{ globalThis.__daysResult = {{ ok: false, error: String(error?.message ?? error) }}; }});",
             serde_json::to_string(action)?,
             serde_json::to_string(&args)?,
         );
         self.runtime.execute_script("<invoke_actor>", expression)?;
         self.runtime.run_event_loop(Default::default()).await?;
-        let envelope: Value = eval(&mut self.runtime, "globalThis.__katsudouResult".to_owned())?;
+        let envelope: Value = eval(&mut self.runtime, "globalThis.__daysResult".to_owned())?;
         if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
             return Ok(envelope.get("value").cloned().unwrap_or(Value::Null));
         }

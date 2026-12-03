@@ -20,13 +20,13 @@ impl Server {
         let bundle =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/counter/dist/counter.iife.js");
         assert!(bundle.is_file(), "counter fixture bundle is missing");
-        let child = Command::new(env!("CARGO_BIN_EXE_katsudou"))
+        let child = Command::new(env!("CARGO_BIN_EXE_days"))
             .args(["--listen", &address.to_string(), "--app"])
             .arg(format!("demo={}", bundle.display()))
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("start katsudou");
+            .expect("start days");
         let mut server = Self { child, address };
         let deadline = Instant::now() + Duration::from_secs(10);
 
@@ -34,20 +34,20 @@ impl Server {
             if post_to(address, "/apps/missing/_actors/Counter/a/increment").is_ok() {
                 return server;
             }
-            if let Some(status) = server.child.try_wait().expect("read katsudou status") {
-                panic!("katsudou exited during startup with {status}");
+            if let Some(status) = server.child.try_wait().expect("read days status") {
+                panic!("days exited during startup with {status}");
             }
-            assert!(Instant::now() < deadline, "katsudou startup timed out");
+            assert!(Instant::now() < deadline, "days startup timed out");
             thread::sleep(Duration::from_millis(10));
         }
     }
 
     fn post(&self, path: &str) -> HttpResponse {
-        post_to(self.address, path).expect("send request to katsudou")
+        post_to(self.address, path).expect("send request to days")
     }
 
     fn post_body(&self, path: &str, body: &str) -> HttpResponse {
-        post_body_to(self.address, path, body).expect("send request to katsudou")
+        post_body_to(self.address, path, body).expect("send request to days")
     }
 }
 
