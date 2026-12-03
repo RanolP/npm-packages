@@ -15,7 +15,10 @@
   },
   "scripts": {
     "build": "rm -rf .fixture-build && tsc -p tsconfig.fixture.json && tsdown && rm -rf .fixture-build",
-    "test": "sh -c 'pnpm build && cargo test' --"
+    "test": "sh -c 'pnpm build && cargo test -- --test-threads=2' --",
+    "e2e": "sh -c 'pnpm build && cargo test --test node_compat --test durability --test replay --test external -- --nocapture --test-threads=1' --",
+    "vendor": "pnpm run fetch-deno",
+    "fetch-deno": "node scripts/fetch-deno.mjs"
   },
   "author": "RanolP <me@ranolp.dev>",
   "license": "MIT",
@@ -25,8 +28,11 @@
   "devDependencies": {
     "@mekakucity/actors": "workspace:*",
     "@types/node": "^24.0.1",
+    "csv-parse": "^7.0.3",
     "tsdown": "^0.12.7",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "usearch": "2.26.5",
+    "uuid": "^14.0.3"
   },
   "sideEffects": false,
   "files": [

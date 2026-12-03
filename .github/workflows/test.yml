@@ -17,6 +17,11 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup
 
+      - uses: actions/cache@v4
+        with:
+          path: packages/mekakucity-katsudou/.deno-src
+          key: deno-${{ hashFiles('packages/mekakucity-katsudou/deno.pin.json') }}
+
       # For PRs, only test affected packages
       - name: Test affected packages (PR)
         if: github.event_name == 'pull_request'
