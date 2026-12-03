@@ -84,6 +84,8 @@ export interface WireError {
   readonly name: string;
   readonly message: string;
   readonly token: string;
+  /** Own fields of the error that structuredClone accepts (all enumerable ones, or the class's registered allowlist), minus name, message, stack, constructor and __proto__. */
+  readonly fields?: Record<string, unknown>;
 }
 
 /** Host methods return errors as values: RPC would otherwise strip the class of a thrown error. */
