@@ -1,29 +1,20 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deserialize, serialize } from "node:v8";
+import { resolveBinary } from "./binary.js";
 import type { PoolOptions, PoolWorker, WorkerRequest } from "vitest/node";
 
 export interface KatsudouPoolOptions {
   /** App id to actor bundle path (relative to the vitest process cwd). The first entry is the app tests run against. */
   apps: Record<string, string>;
-  /** Path to the katsudou binary. Until prebuilt binaries ship, the default is the package's own target/debug build, then target/release. */
+  /** Path to the katsudou binary. The default is the binary from the platform package, or a local cargo build in a checkout. */
   binary?: string;
 }
 
-const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const testEntry = fileURLToPath(new URL("./test-entry.js", import.meta.url));
 const SIGKILL_TIMEOUT = 500;
-
-const defaultBinary = (): string => {
-  for (const profile of ["debug", "release"]) {
-    const candidate = resolve(packageRoot, "target", profile, "katsudou");
-    if (existsSync(candidate)) return candidate;
-  }
-  throw new Error("katsudou binary not found under target/debug or target/release; pass { binary } to katsudouPool");
-};
 
 class KatsudouPoolWorker implements PoolWorker {
   name = "katsudou";
@@ -57,7 +48,7 @@ class KatsudouPoolWorker implements PoolWorker {
   async start(): Promise<void> {
     if (this.child) return;
     const apps = Object.entries(this.config.apps).flatMap(([id, bundle]) => ["--app", `${id}=${resolve(bundle)}`]);
-    const child = spawn(this.config.binary ?? defaultBinary(), [...apps, "--test-stdio", "--entry", testEntry], {
+    const child = spawn(this.config.binary ?? resolveBinary(), [...apps, "--test-stdio", "--entry", testEntry], {
       env: this.options.env as NodeJS.ProcessEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
