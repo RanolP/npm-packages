@@ -167,6 +167,8 @@ export class ActorHost extends DurableObject<Env> {
   #mailbox: Promise<void> = Promise.resolve();
   #flushing: Promise<void> | undefined;
   #deliveryFailure: { seq: number; error: unknown } | undefined;
+  /** Key of the outbox row the drain is working on, for the error log when storage itself fails. */
+  #drainingRow: string | undefined;
   #dispatching = false;
   /** Callers waiting until every outbox row through `seq` was acked (#awaitDelivered). */
   #deliveryWaiters: { seq: number; resolve: () => void; reject: (error: unknown) => void }[] = [];
@@ -782,10 +784,27 @@ export class ActorHost extends DurableObject<Env> {
     void (async () => {
       try {
         await this.#drainOutbox();
+      } catch (error) {
+        // A storage failure (not a delivery failure) would otherwise die in this unawaited IIFE and leave every
+        // #awaitDelivered caller waiting until the handler's budget runs out.
+        const row = this.#drainingRow;
+        console.error(`ActorHost ${this.#id}: outbox drain failed at row ${row ?? "(none)"}`, error);
+        const seq = row === undefined ? 0 : Number(row.slice("outbox:".length));
+        this.#deliveryFailure = { seq, error };
+        this.#settleWaiters(error);
       } finally {
+        this.#drainingRow = undefined;
         this.#flushing = undefined;
-        this.#scheduleAlarm();
-        finished();
+        try {
+          this.#settleWaiters();
+          this.#scheduleAlarm();
+        } catch (error) {
+          // The same storage that failed the pass may fail its cleanup; the pass still has to end.
+          console.error(`ActorHost ${this.#id}: outbox cleanup failed`, error);
+          this.#rejectWaiters(error);
+        } finally {
+          finished();
+        }
       }
     })();
     return pass;
@@ -807,9 +826,22 @@ export class ActorHost extends DurableObject<Env> {
     return promise;
   }
 
+  /** Rejects every waiter without reading storage, for when storage itself is what failed. */
+  #rejectWaiters(error: unknown): void {
+    const waiters = this.#deliveryWaiters;
+    this.#deliveryWaiters = [];
+    for (const waiter of waiters) waiter.reject(error);
+  }
+
   #settleWaiters(error?: unknown): void {
     if (this.#deliveryWaiters.length === 0) return;
-    const pendingSeq = this.#outbox.first()?.seq ?? Infinity;
+    let pendingSeq: number;
+    try {
+      pendingSeq = this.#outbox.first()?.seq ?? Infinity;
+    } catch (readError) {
+      this.#rejectWaiters(error ?? readError);
+      return;
+    }
     const waiting = [];
     for (const waiter of this.#deliveryWaiters) {
       if (waiter.seq < pendingSeq) waiter.resolve();
@@ -823,6 +855,7 @@ export class ActorHost extends DurableObject<Env> {
   async #drainOutbox(): Promise<void> {
     for (;;) {
       for (let next = this.#outbox.first(); next; next = this.#outbox.first()) {
+        this.#drainingRow = next.key;
         try {
           await this.#deliver(next);
         } catch (error) {
