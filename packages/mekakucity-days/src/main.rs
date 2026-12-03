@@ -15,6 +15,7 @@ mod napi;
 mod node;
 mod process;
 mod store;
+mod test_stdio;
 mod worker;
 mod workflow;
 
@@ -41,6 +42,9 @@ struct Arguments {
     workers: HashMap<String, PathBuf>,
     vars: HashMap<String, HashMap<String, String>>,
     test_mode: bool,
+    /// Serve frames on stdin/stdout and evaluate --entry instead of listening for HTTP.
+    test_stdio: bool,
+    entry: Option<String>,
     /// The data dir is a temp dir this process made and removes on a normal exit.
     temp_data: bool,
 }
@@ -50,6 +54,8 @@ fn arguments() -> Result<Arguments, AnyError> {
     let mut workers: HashMap<String, PathBuf> = HashMap::new();
     let mut vars: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut test_mode = false;
+    let mut test_stdio = false;
+    let mut entry = None;
     let mut idle = Duration::from_millis(30_000);
     let mut listen = "127.0.0.1:8787".parse()?;
     let mut apps = HashMap::new();
@@ -67,6 +73,11 @@ fn arguments() -> Result<Arguments, AnyError> {
                 data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir requires a directory")?));
             }
             "--test-mode" => test_mode = true,
+            "--test-stdio" => {
+                test_stdio = true;
+                test_mode = true;
+            }
+            "--entry" => entry = Some(args.next().ok_or("--entry requires a file path")?),
             "--idle-ms" => {
                 let value = args.next().ok_or("--idle-ms requires milliseconds")?;
                 idle = Duration::from_millis(value.parse()?);
@@ -106,6 +117,9 @@ fn arguments() -> Result<Arguments, AnyError> {
             _ => return Err(format!("unknown argument {argument}").into()),
         }
     }
+    if test_stdio && entry.is_none() {
+        return Err("--test-stdio requires --entry FILE".into());
+    }
     if apps.is_empty() && workers.is_empty() {
         return Err("at least one --app APP_ID=BUNDLE_PATH or --worker APP_ID=DIR is required".into());
     }
@@ -125,7 +139,7 @@ fn arguments() -> Result<Arguments, AnyError> {
     if let Some(unknown) = modules.keys().find(|app_id| !apps.contains_key(*app_id)) {
         return Err(format!("--modules names unknown app {unknown}").into());
     }
-    Ok(Arguments { listen, apps, env, data_dir, idle, modules, path_allow, workers, vars, test_mode, temp_data })
+    Ok(Arguments { listen, apps, env, data_dir, idle, modules, path_allow, workers, vars, test_mode, test_stdio, entry, temp_data })
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -133,7 +147,9 @@ async fn main() -> Result<(), AnyError> {
     if env::args().nth(1).as_deref() == Some("__snapshot") {
         return heap::snapshot_child(env::args().skip(2).collect()).await;
     }
-    let Arguments { listen: address, apps, env, data_dir, idle, modules, path_allow, workers, mut vars, test_mode, temp_data } = arguments()?;
+    let Arguments { listen: address, apps, env, data_dir, idle, modules, path_allow, workers, mut vars, test_mode, test_stdio, entry, temp_data } = arguments()?;
+    // Claim stdout before anything can print to it.
+    let frame_out = if test_stdio { Some(test_stdio::claim_stdout()?) } else { None };
     fs::create_dir_all(&data_dir)?;
     heap::set_data_dir(&data_dir);
     if !apps.is_empty() {
@@ -152,7 +168,21 @@ async fn main() -> Result<(), AnyError> {
     let host = Arc::new(host);
     let _ = cell.set(Arc::downgrade(&host));
     host.recover().await?;
-    let served = http::serve(address, host).await;
+    let served = match (frame_out, entry) {
+        (Some(frame_out), Some(entry)) => {
+            // An entry failure must end the process nonzero with the error and stack on stderr.
+            let result = test_stdio::run(host, frame_out, &entry).await;
+            if let Err(error) = &result {
+                eprintln!("entry failed: {error}");
+                if temp_data {
+                    let _ = fs::remove_dir_all(&data_dir);
+                }
+                std::process::exit(1);
+            }
+            result
+        }
+        _ => http::serve(address, host).await,
+    };
     if temp_data {
         let _ = fs::remove_dir_all(&data_dir);
     }
