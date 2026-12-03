@@ -1,11 +1,13 @@
 {
   "name": "@mekakucity/days",
   "version": "0.5.0",
-  "private": true,
-  "description": "V8 isolate actor host for @mekakucity/actors",
+  "description": "V8 actor host for @mekakucity/actors, with a vitest pool",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "days": "./bin/days.mjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -17,6 +19,11 @@
       "import": "./dist/vitest-pool.js",
       "default": "./dist/vitest-pool.js"
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RanolP/npm-packages",
+    "directory": "packages/mekakucity-days"
   },
   "scripts": {
     "build": "pnpm run fetch-deno && rm -rf .fixture-build && tsc -p tsconfig.fixture.json && tsdown && rm -rf .fixture-build",
@@ -31,6 +38,11 @@
     "@mekakucity/actors": ">=0.0.0 <1",
     "vitest": ">=4.1.12 <4.2"
   },
+  "optionalDependencies": {
+    "@mekakucity/days-darwin-arm64": "workspace:*",
+    "@mekakucity/days-linux-x64": "workspace:*",
+    "@mekakucity/days-linux-arm64": "workspace:*"
+  },
   "devDependencies": {
     "@mekakucity/actors": "workspace:*",
     "@types/node": "^24.0.1",
@@ -44,7 +56,10 @@
   "sideEffects": false,
   "files": [
     "src/",
-    "dist/"
+    "dist/",
+    "bin/",
+    "LICENSE",
+    "README.md"
   ],
   "keywords": [
     "actor",

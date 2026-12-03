@@ -7,7 +7,11 @@ on:
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
+  binaries:
+    uses: ./.github/workflows/days-binaries.yml
+
   release:
+    needs: binaries
     permissions:
       id-token: write
       contents: write
@@ -18,7 +22,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+      - uses: actions/cache@v4
+        with:
+          path: packages/mekakucity-days/.deno-src
+          key: deno-${{ hashFiles('packages/mekakucity-days/deno.pin.json') }}
       - run: pnpm build
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: days-*
+          path: binaries
+      - name: Place binaries in the platform packages
+        run: |
+          for platform in darwin-arm64 linux-x64 linux-arm64; do
+            cp "binaries/days-$platform/days" "packages/mekakucity-days-$platform/days"
+            chmod +x "packages/mekakucity-days-$platform/days"
+          done
       - name: Create Release Pull Request
         uses: changesets/action@v1
         with:
