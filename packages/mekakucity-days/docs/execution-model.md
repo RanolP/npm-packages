@@ -20,3 +20,11 @@ Design goal: app code gets the experience of a short-lived node process, while t
 ## Workflow persistence
 
 Workflow instances and completed steps persist in `WorkflowStore`, one SQLite file per app under `<data-dir>/workflows/<appId>.sqlite3`. Unfinished instances resume in a dedicated heap at app startup; request heaps share the workflow store. Active workflow work keeps its heap alive beyond the invocation cap.
+
+## Stateful Actors
+
+Each actor invocation starts with a fresh heap. Only `@state` and files cross invocations; module globals and ordinary instance fields start over. Self calls run inline. Each actor has its own FIFO queue and commits independently.
+
+The caller's state commits before a cross-actor call, spawn, resolve or `refreshValues`. If an action throws, its state returns to the action-entry state, unnamed spawns and staged detached sends are discarded, and callees' committed writes stay. Detached sends are delivered after the sender commits and survive a host restart.
+
+Spawning with a key always creates a new actor and rebinds that key. A call chain from A to B back to A throws `ActorReentrancyError`.

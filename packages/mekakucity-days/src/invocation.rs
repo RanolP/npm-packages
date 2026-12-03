@@ -70,6 +70,7 @@ pub(crate) struct Ctx {
     id: String,
     pub(crate) journal: Journal,
     rng: ChaCha20Rng,
+    seed: [u8;32],
     timers: BTreeMap<u64, Timer>,
     fetches: HashMap<u64, FetchState>,
     bodies: HashMap<u64, Vec<u8>>,
@@ -486,6 +487,312 @@ fn op_k_fetch_body(state: &mut OpState, id: f64) -> Result<Vec<u8>, JsErrorBox> 
     })
 }
 
+
+#[derive(Clone)]
+pub(crate) struct ActorBinding {
+    pub(crate) host: std::sync::Arc<crate::host::Host>,
+    pub(crate) key: crate::actor::ActorKey,
+    pub(crate) segment: Rc<RefCell<ActorSegment>>,
+}
+
+pub(crate) struct ActorSegment {
+    pub(crate) store: crate::store::Store,
+    pub(crate) overlay: Rc<RefCell<crate::node::overlay::Overlay>>,
+    pub(crate) version: u64,
+    pub(crate) snapshot: Vec<u8>,
+}
+
+impl ActorBinding {
+    pub(crate) fn new(
+        host: std::sync::Arc<crate::host::Host>,
+        key: crate::actor::ActorKey,
+        store: crate::store::Store,
+        version: u64,
+        snapshot: Vec<u8>,
+    ) -> Self {
+        let overlay = Rc::new(RefCell::new(crate::node::overlay::Overlay::new(
+            store.connection(),
+        )));
+        Self {
+            host,
+            key,
+            segment: Rc::new(RefCell::new(ActorSegment {
+                store,
+                overlay,
+                version,
+                snapshot,
+            })),
+        }
+    }
+}
+
+fn actor_binding(state: &OpState) -> Result<ActorBinding, JsErrorBox> {
+    state
+        .try_borrow::<ActorBinding>()
+        .cloned()
+        .ok_or_else(|| JsErrorBox::generic("Stateful Actor host unavailable"))
+}
+
+// The intent is durable before a side effect; its seq also names the target's idempotency key.
+fn actor_begin(
+    state: &OpState,
+    op: &str,
+    hash: String,
+) -> Result<(Shared, u64, Option<Vec<u8>>), JsErrorBox> {
+    let shared = state.borrow::<Shared>().clone();
+    let (seq, recorded) = with_ctx(
+        state,
+        || Err(OUTSIDE_ACTION.to_owned()),
+        |ctx| {
+            let seq = match ctx.journal.begin(op, &hash)? {
+                Step::Replayed(entry) => entry.seq,
+                Step::Live => {
+                    let seq = ctx.journal.append(op, hash, None, Vec::new());
+                    ctx.flush(true)?;
+                    seq
+                }
+            };
+            let result_op = format!("{op}_result");
+            let recorded = match ctx.journal.begin(&result_op, &seq.to_string())? {
+                Step::Replayed(entry) => Some(entry.blob),
+                Step::Live => None,
+            };
+            Ok((seq, recorded))
+        },
+    )?;
+    Ok((shared, seq, recorded))
+}
+
+fn actor_end(shared: &Shared, op: &str, seq: u64, bytes: Vec<u8>) -> Result<Vec<u8>, JsErrorBox> {
+    let mut guard = shared.borrow_mut();
+    let ctx = guard
+        .as_mut()
+        .ok_or_else(|| JsErrorBox::generic(OUTSIDE_ACTION))?;
+    ctx.journal.append(
+        &format!("{op}_result"),
+        seq.to_string(),
+        None,
+        bytes.clone(),
+    );
+    ctx.flush(true).map_err(JsErrorBox::generic)?;
+    Ok(bytes)
+}
+
+fn actor_invocation(shared: &Shared) -> Result<String, JsErrorBox> {
+    shared
+        .borrow()
+        .as_ref()
+        .map(|ctx| ctx.id.clone())
+        .ok_or_else(|| JsErrorBox::generic(OUTSIDE_ACTION))
+}
+
+#[op2]
+#[serde]
+fn op_k_actor_self(state: &mut OpState) -> Result<(String, String), JsErrorBox> {
+    let binding = actor_binding(state)?;
+    Ok((binding.key.1, binding.key.2))
+}
+
+#[op2(nofast)]
+fn op_k_actor_commit(state: &mut OpState, #[buffer] snapshot: &[u8]) -> Result<f64, JsErrorBox> {
+    let binding = actor_binding(state)?;
+    let shared = state.borrow::<Shared>().clone();
+    let id = actor_invocation(&shared)?;
+    let mut segment = binding.segment.borrow_mut();
+    if snapshot != segment.snapshot {
+        let version = segment.version + 1;
+        let overlay = segment.overlay.clone();
+        segment
+            .store
+            .commit(&overlay, version, snapshot, &id)
+            .map_err(|error| JsErrorBox::generic(error.to_string()))?;
+        segment.version = version;
+        segment.snapshot = snapshot.to_vec();
+    }
+    Ok(segment.version as f64)
+}
+
+#[op2]
+#[string]
+async fn op_k_actor_spawn(
+    state: Rc<RefCell<OpState>>,
+    #[string] actor_type: String,
+    #[buffer(copy)] input: Vec<u8>,
+    #[string] key: String,
+) -> Result<String, JsErrorBox> {
+    let (binding, shared, seq, recorded) = {
+        let state = state.borrow();
+        let binding = actor_binding(&state)?;
+        let (shared, seq, recorded) = actor_begin(
+            &state,
+            "actor_spawn",
+            hash_parts(&[actor_type.as_bytes(), &input, key.as_bytes()]),
+        )?;
+        (binding, shared, seq, recorded)
+    };
+    if let Some(bytes) = recorded {
+        return String::from_utf8(bytes).map_err(|error| JsErrorBox::generic(error.to_string()));
+    }
+    let parent = actor_invocation(&shared)?;
+    let seed = shared
+        .borrow()
+        .as_ref()
+        .map(|ctx| ctx.seed)
+        .ok_or_else(|| JsErrorBox::generic(OUTSIDE_ACTION))?;
+    let id = hash_parts(&[&seed, &seq.to_le_bytes()]);
+    binding
+        .host
+        .spawn_actor(&binding.key.0, &actor_type, &id, &input, &key, &parent)
+        .await
+        .map_err(JsErrorBox::generic)?;
+    actor_end(&shared, "actor_spawn", seq, id.as_bytes().to_vec())?;
+    Ok(id)
+}
+
+#[op2]
+#[string]
+async fn op_k_actor_resolve(
+    state: Rc<RefCell<OpState>>,
+    #[string] actor_type: String,
+    #[string] key: String,
+) -> Result<Option<String>, JsErrorBox> {
+    let state = state.borrow();
+    let binding = actor_binding(&state)?;
+    let (shared, seq, recorded) = actor_begin(
+        &state,
+        "actor_resolve",
+        hash_parts(&[actor_type.as_bytes(), key.as_bytes()]),
+    )?;
+    let bytes = match recorded {
+        Some(bytes) => bytes,
+        None => {
+            let result = binding
+                .host
+                .resolve_actor(&binding.key.0, &actor_type, &key)
+                .map_err(JsErrorBox::generic)?;
+            actor_end(
+                &shared,
+                "actor_resolve",
+                seq,
+                serde_json::to_vec(&result)
+                    .map_err(|error| JsErrorBox::generic(error.to_string()))?,
+            )?
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|error| JsErrorBox::generic(error.to_string()))
+}
+
+#[op2]
+#[buffer]
+async fn op_k_actor_call(
+    state: Rc<RefCell<OpState>>,
+    #[string] actor_type: String,
+    #[string] id: String,
+    #[string] action: String,
+    #[buffer(copy)] args: Vec<u8>,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let (binding, shared, seq, recorded) = {
+        let state = state.borrow();
+        let binding = actor_binding(&state)?;
+        let (shared, seq, recorded) = actor_begin(
+            &state,
+            "actor_call",
+            hash_parts(&[
+                actor_type.as_bytes(),
+                id.as_bytes(),
+                action.as_bytes(),
+                &args,
+            ]),
+        )?;
+        (binding, shared, seq, recorded)
+    };
+    if let Some(bytes) = recorded {
+        return Ok(bytes);
+    }
+    // Reply bytes are UTF-8 JSON {ok,value|error}; value is an array of V8-serialized bytes.
+    let parent = actor_invocation(&shared)?;
+    let reply = binding
+        .host
+        .call_actor(&binding.key, &parent, seq, &actor_type, &id, &action, &args)
+        .await;
+    let reply = match reply {
+        Ok(bytes) => bytes,
+        Err(message) => serde_json::to_vec(
+            &json!({"ok":false,"error":{"name":"ActorActionError","message":message}}),
+        )
+        .map_err(|error| JsErrorBox::generic(error.to_string()))?,
+    };
+    actor_end(&shared, "actor_call", seq, reply)
+}
+
+#[op2]
+#[buffer]
+async fn op_k_actor_read(
+    state: Rc<RefCell<OpState>>,
+    #[string] actor_type: String,
+    #[string] id: String,
+) -> Result<Vec<u8>, JsErrorBox> {
+    // Wire format: 8-byte little-endian u64 version followed by V8 snapshot bytes.
+    let state = state.borrow();
+    let binding = actor_binding(&state)?;
+    let (shared, seq, recorded) = actor_begin(
+        &state,
+        "actor_read",
+        hash_parts(&[actor_type.as_bytes(), id.as_bytes()]),
+    )?;
+    if let Some(bytes) = recorded {
+        return Ok(bytes);
+    }
+    let bytes = binding.host.read_actor(&binding.key.0, &actor_type, &id)
+        .map_err(JsErrorBox::generic)?;
+    actor_end(&shared, "actor_read", seq, bytes)
+}
+
+#[op2(fast)]
+fn op_k_actor_detach(
+    state: &mut OpState,
+    #[string] actor_type: String,
+    #[string] id: String,
+    #[string] action: String,
+    #[buffer] args: &[u8],
+    #[string] kind: String,
+    value: f64,
+) -> Result<(), JsErrorBox> {
+    if !value.is_finite() {
+        return Err(JsErrorBox::generic("invalid detached schedule"));
+    }
+    let (due_ms, after_ms) = match kind.as_str() {
+        "after" => (0.0, Some(value)),
+        "at" => (value, None),
+        _ => return Err(JsErrorBox::generic("invalid detached schedule")),
+    };
+    let binding = actor_binding(state)?;
+    with_ctx(
+        state,
+        || Err(OUTSIDE_ACTION.to_owned()),
+        |ctx| {
+            let hash = hash_parts(&[
+                actor_type.as_bytes(),
+                id.as_bytes(),
+                action.as_bytes(),
+                args,
+                kind.as_bytes(),
+                &value.to_le_bytes(),
+            ]);
+            let seq = match ctx.journal.begin("actor_detach", &hash)? {
+                Step::Replayed(entry) => entry.seq,
+                Step::Live => ctx.journal.append("actor_detach", hash, None, Vec::new()),
+            };
+            ctx.db
+                .stage_detached(&ctx.id, seq, &actor_type, &id, &action, args, due_ms, after_ms)
+                .map_err(|error| error.to_string())?;
+            ctx.flush(true)?;
+            binding.host.wake_detached();
+            Ok(())
+        },
+    )
+}
+
 extension!(
     katsudou_ops,
     ops = [
@@ -497,6 +804,13 @@ extension!(
         op_k_timer_clear,
         op_k_fetch,
         op_k_fetch_body,
+        op_k_actor_self,
+        op_k_actor_commit,
+        op_k_actor_spawn,
+        op_k_actor_resolve,
+        op_k_actor_call,
+        op_k_actor_read,
+        op_k_actor_detach,
     ],
 );
 
@@ -519,6 +833,7 @@ pub(crate) fn begin(shared: &Shared, start: Start) -> mpsc::UnboundedReceiver<Do
         id: start.id,
         journal: Journal::new(start.recorded),
         rng: ChaCha20Rng::from_seed(start.seed),
+        seed: start.seed,
         timers: BTreeMap::new(),
         fetches: HashMap::new(),
         bodies: HashMap::new(),

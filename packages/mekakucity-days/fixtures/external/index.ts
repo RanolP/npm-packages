@@ -132,8 +132,8 @@ let runtime: KatsudouActorRuntime | undefined;
 
 Object.assign(globalThis, {
   __katsudouDescribe: describeActorTarget,
-  __katsudouCreate: (type: string, id: string, snapshot?: Uint8Array): void => {
-    runtime = createActorRuntime(type, id, snapshot);
+  __katsudouCreate: (type: string, id: string, snapshot?: Uint8Array, input?: Uint8Array): void => {
+    runtime = createActorRuntime(type, id, snapshot, input);
   },
   __katsudouCapture: (): Uint8Array => {
     if (!runtime) throw new Error("Katsudou actor runtime has not been created");
