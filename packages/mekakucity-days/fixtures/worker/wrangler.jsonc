@@ -1,0 +1,7 @@
+{
+  // comments and trailing commas are legal in wrangler.jsonc
+  "name": "fixture",
+  "main": "index.js",
+  "vars": { "GREETING": "hello /* not a comment */", "COUNT": 3, },
+  "assets": { "directory": "./assets", "binding": "ASSETS", "html_handling": "none", },
+}
