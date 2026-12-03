@@ -13,9 +13,9 @@ const nodeScheme = {
 
 export default defineConfig([
   {
-    entry: ["./src/in-memory.ts", "./src/testing.ts"],
+    entry: ["./src/in-memory.ts", "./src/testing.ts", "./src/vitest-pool.ts", "./src/test-entry.ts"],
     dts: { sourcemap: true },
-    external: ["@mekakucity/actors"],
+    external: ["@mekakucity/actors", /^vitest(\/|$)/],
   },
   {
     entry: { counter: "./.fixture-build/fixtures/counter/index.js" },
