@@ -19,6 +19,8 @@ declare const Deno: {
       op_k_actor_resolve(type: string, key: string): Promise<string | null>;
       op_k_actor_call(type: string, id: string, action: string, args: Uint8Array): Promise<Uint8Array>;
       op_k_actor_read(type: string, id: string): Promise<Uint8Array>;
+      op_k_storage_fork(): Promise<void>;
+      op_k_storage_drop(): Promise<void>;
       op_k_actor_detach(type: string, id: string, action: string, args: Uint8Array, kind: "after" | "at", value: number): void;
     };
     serialize(value: unknown): Uint8Array;
@@ -206,6 +208,12 @@ export const describeActorTarget = (type: string, actionName: string): "actorTyp
   if (!Type) return "actorType";
   return metadataFor(Type).actions.has(actionName) ? null : "action";
 };
+
+/** Test mode only: forks the host storage into a copy and switches to it. */
+export const storageFork = (): Promise<void> => Deno.core.ops.op_k_storage_fork();
+
+/** Test mode only: drops the innermost storage fork and switches back to where it was forked from. */
+export const storageDrop = (): Promise<void> => Deno.core.ops.op_k_storage_drop();
 
 /** The runtime for a worker request: actor calls made through it run as the request's root transaction. */
 export const createRootActorRuntime = (): KatsudouActorRuntime => new KatsudouActorRuntime("", "");

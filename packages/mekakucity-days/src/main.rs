@@ -40,12 +40,16 @@ struct Arguments {
     path_allow: Vec<PathBuf>,
     workers: HashMap<String, PathBuf>,
     vars: HashMap<String, HashMap<String, String>>,
+    test_mode: bool,
+    /// The data dir is a temp dir this process made and removes on a normal exit.
+    temp_data: bool,
 }
 
 fn arguments() -> Result<Arguments, AnyError> {
     let mut data_dir = None;
     let mut workers: HashMap<String, PathBuf> = HashMap::new();
     let mut vars: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut test_mode = false;
     let mut idle = Duration::from_millis(30_000);
     let mut listen = "127.0.0.1:8787".parse()?;
     let mut apps = HashMap::new();
@@ -62,6 +66,7 @@ fn arguments() -> Result<Arguments, AnyError> {
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir requires a directory")?));
             }
+            "--test-mode" => test_mode = true,
             "--idle-ms" => {
                 let value = args.next().ok_or("--idle-ms requires milliseconds")?;
                 idle = Duration::from_millis(value.parse()?);
@@ -104,8 +109,10 @@ fn arguments() -> Result<Arguments, AnyError> {
     if apps.is_empty() && workers.is_empty() {
         return Err("at least one --app APP_ID=BUNDLE_PATH or --worker APP_ID=DIR is required".into());
     }
+    let temp_data = data_dir.is_none() && test_mode && !apps.is_empty();
     let data_dir = match data_dir {
         Some(dir) => dir,
+        None if temp_data => env::temp_dir().join(format!("katsudou-test-{}", std::process::id())),
         None if apps.is_empty() => env::temp_dir().join(format!("katsudou-worker-{}", std::process::id())),
         None => return Err("--data-dir DIR is required".into()),
     };
@@ -118,7 +125,7 @@ fn arguments() -> Result<Arguments, AnyError> {
     if let Some(unknown) = modules.keys().find(|app_id| !apps.contains_key(*app_id)) {
         return Err(format!("--modules names unknown app {unknown}").into());
     }
-    Ok(Arguments { listen, apps, env, data_dir, idle, modules, path_allow, workers, vars })
+    Ok(Arguments { listen, apps, env, data_dir, idle, modules, path_allow, workers, vars, test_mode, temp_data })
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -126,7 +133,7 @@ async fn main() -> Result<(), AnyError> {
     if env::args().nth(1).as_deref() == Some("__snapshot") {
         return heap::snapshot_child(env::args().skip(2).collect()).await;
     }
-    let Arguments { listen: address, apps, env, data_dir, idle, modules, path_allow, workers, mut vars } = arguments()?;
+    let Arguments { listen: address, apps, env, data_dir, idle, modules, path_allow, workers, mut vars, test_mode, temp_data } = arguments()?;
     fs::create_dir_all(&data_dir)?;
     heap::set_data_dir(&data_dir);
     if !apps.is_empty() {
@@ -136,6 +143,7 @@ async fn main() -> Result<(), AnyError> {
     host.env = env;
     host.modules = modules;
     host.path_allow = path_allow;
+    host.test_mode = test_mode;
     let cell = Arc::new(OnceLock::<Weak<Host>>::new());
     for (app_id, dir) in workers {
         let app = worker::WorkerApp::spawn(&app_id, &dir, &data_dir, vars.remove(&app_id).unwrap_or_default(), cell.clone())?;
@@ -144,5 +152,9 @@ async fn main() -> Result<(), AnyError> {
     let host = Arc::new(host);
     let _ = cell.set(Arc::downgrade(&host));
     host.recover().await?;
-    http::serve(address, host).await
+    let served = http::serve(address, host).await;
+    if temp_data {
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+    served
 }
