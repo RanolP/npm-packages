@@ -6,7 +6,7 @@ import {
 } from "@mekakucity/actors";
 import {
   actorClassOf, actorClassOrThrow, actorRefSurfaceFor, actorTypeIdOrThrow, createActorRef,
-  createSnapshot, deepFreeze, hydrateActorRefs, isActorDescriptor, metadataFor, restoreState,
+  assertCloneableResultPrototypes, cloneOrThrow, createSnapshot, deepFreeze, hydrateActorRefs, isActorDescriptor, metadataFor, restoreState,
 } from "@mekakucity/actors/runtime";
 
 // V8 serialization preserves Map, Set, Date and BigInt across the native boundary.
@@ -40,6 +40,10 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
   readonly #turn = new AsyncLocalStorage<ActorDescriptor>();
   readonly #refs = new WeakSet<object>();
   readonly #snapshots = new Map<string, { version: number; data: Record<string, unknown> }>();
+  // Same-actor calls in flight; a commit inside one is tentative until the outermost action ends.
+  #depth = 0;
+  // Per-field encodings of the last committed state, to report which fields a commit changed.
+  #committed = new Map<string, string>();
 
   constructor(type: string, id: string, snapshot?: Uint8Array, input?: Uint8Array) {
     super();
@@ -57,6 +61,7 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
     this.#instance = this.withActiveRuntime(() => new Type(input ? Deno.core.deserialize(input) : {}));
     this.#instances.set(this.#instance, this.#descriptor);
     if (snapshot) restoreState(this.#record(), snapshotData(snapshot), (value) => this.#hydrate(value));
+    this.#committed = this.#fields(this.#snapshotData());
   }
 
   captureState(): Uint8Array {
@@ -103,7 +108,7 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
 
   selfDescriptorOf(instance: object): ActorDescriptor {
     const descriptor = this.#instances.get(instance);
-    if (!descriptor) throw new ActorRuntimeError("Actor instance does not belong to this katsudou isolate");
+    if (!descriptor) throw new Actors.ActorSelfRefUnavailableError();
     return descriptor;
   }
 
@@ -116,7 +121,7 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
   }
 
   async invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[]): Promise<unknown> {
-    if (this.#isSelf(ref)) return this.invoke(actionName, args);
+    if (this.#isSelf(ref)) return this.invokeLocalAction(this.#instance, actionName, args, () => this.#invokeLocal(actionName, args));
     this.#commit();
     const bytes = await Deno.core.ops.op_k_actor_call(ref.type, ref.id, actionName, Deno.core.serialize(args));
     const reply: unknown = JSON.parse(new TextDecoder().decode(bytes));
@@ -137,8 +142,30 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
     throw new ActorRuntimeError("Invalid actor call reply");
   }
 
+  // A same-actor call is a sub-transaction: its failure restores the state it started from.
   invokeLocalAction(_instance: object, _actionName: string, _args: unknown[], run: () => unknown): unknown {
-    return run();
+    if (this.#root) return run();
+    const saved = this.captureState();
+    this.#depth += 1;
+    const fail = (error: unknown): never => {
+      this.#depth -= 1;
+      restoreState(this.#record(), snapshotData(saved), (value) => this.#hydrate(value));
+      throw error;
+    };
+    let result: unknown;
+    try {
+      result = run();
+    } catch (error) {
+      return fail(error);
+    }
+    if (result instanceof Promise) {
+      return result.then((value: unknown) => {
+        this.#depth -= 1;
+        return value;
+      }, fail);
+    }
+    this.#depth -= 1;
+    return result;
   }
 
   runDetached(ref: ActorDescriptor, actionName: string, args: unknown[], schedule: ActorDetachedSchedule): void {
@@ -157,10 +184,26 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
     return deepFreeze(this.#hydrate(structuredClone(snapshot.data[key])));
   }
 
+  // The top-level entry of an invocation: its result crosses the isolate boundary, so it must be clone-safe.
   async invoke(actionName: string, args: unknown[]): Promise<unknown> {
+    const value = await this.#invokeLocal(actionName, args);
+    if (this.#root) return value;
+    try {
+      assertCloneableResultPrototypes(
+        value,
+        (candidate) => this.#refs.has(candidate),
+        (candidate) => isActorDescriptor(candidate, (type) => !!actorClassOf(type)),
+      );
+    } catch (cause) {
+      throw new Actors.ActorResultSerializationError(this.#descriptor.id, actionName, cause);
+    }
+    return cloneOrThrow(value, (cause) => new Actors.ActorResultSerializationError(this.#descriptor.id, actionName, cause));
+  }
+
+  async #invokeLocal(actionName: string, args: unknown[]): Promise<unknown> {
     const method = metadataFor(this.#instance).actions.get(actionName);
     if (!method) throw new ActorRuntimeError(`Unknown actor action ${actionName}`);
-    return this.run(() => this.#turn.run(this.#descriptor, () => method.apply(this.#instance, args)));
+    return this.run(() => this.#turn.run(this.#descriptor, () => method.apply(this.#instance, this.#hydrate(args))));
   }
 
   #isSelf(ref: ActorDescriptor): boolean {
@@ -169,7 +212,21 @@ class KatsudouActorRuntimeImpl extends ActorRuntime {
 
   #commit(): void {
     if (this.#root) return;
-    Deno.core.ops.op_k_actor_commit(this.captureState());
+    const data = this.#snapshotData();
+    const version = Deno.core.ops.op_k_actor_commit(Deno.core.serialize(data));
+    const next = this.#fields(data);
+    const changed = [...new Set([...next.keys(), ...this.#committed.keys()])]
+      .filter((key) => next.get(key) !== this.#committed.get(key));
+    this.#committed = next;
+    if (changed.length > 0) this.emitCommit({ actor: { ...this.#descriptor }, version, changed });
+  }
+
+  #snapshotData(): Record<string, unknown> {
+    return createSnapshot(this.#record()).data;
+  }
+
+  #fields(data: Record<string, unknown>): Map<string, string> {
+    return new Map(Object.entries(data).map(([key, value]) => [key, Array.from(Deno.core.serialize(value)).join(",")]));
   }
 
   #cacheKey(ref: ActorDescriptor): string {
