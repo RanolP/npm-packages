@@ -1,0 +1,2131 @@
+--- a/src/napi/js_native_api.rs
++++ b/src/napi/js_native_api.rs
+@@ -1,4 +1,4 @@
+-// Copyright 2018-2026 the Deno authors. MIT license.
++// Ported from denoland/deno ext/napi/js_native_api.rs @ 15e499e04b45 (MIT). Trimmed for days: no uv, async work, threadsafe functions, external strings, permissions.
+ 
+ #![allow(non_upper_case_globals, reason = "native code")]
+ #![deny(unsafe_op_in_unsafe_fn)]
+@@ -7,23 +7,23 @@
+ 
+ use std::ptr::NonNull;
+ 
+-use napi_sym::napi_sym;
+-
+-use super::util::SendPtr;
+-use super::util::check_new_from_utf8;
+-use super::util::check_new_from_utf8_len;
+-use super::util::get_array_buffer_ptr;
+-use super::util::make_external_backing_store;
+-use super::util::napi_clear_last_error;
+-use super::util::napi_set_last_error;
+-use super::util::v8_name_from_property_descriptor;
++
++use crate::napi::util::SendPtr;
++use crate::napi::util::check_new_from_utf8;
++use crate::napi::util::check_new_from_utf8_len;
++use crate::napi::util::get_array_buffer_ptr;
++use crate::napi::util::make_external_backing_store;
++use crate::napi::util::napi_clear_last_error;
++use crate::napi::util::napi_set_last_error;
++use crate::napi::util::v8_name_from_property_descriptor;
+ use crate::check_arg;
++use crate::napi_wrap;
+ use crate::check_env;
+-use crate::function::CallbackInfo;
+-use crate::function::CallbackInfoScope;
+-use crate::function::create_function;
+-use crate::function::create_function_template;
+-use crate::*;
++use crate::napi::function::CallbackInfo;
++use crate::napi::function::CallbackInfoScope;
++use crate::napi::function::create_function;
++use crate::napi::function::create_function_template;
++use crate::napi::*;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ enum ReferenceOwnership {
+@@ -253,7 +253,7 @@
+   }
+ }
+ 
+-#[napi_sym]
++napi_wrap! {
+ fn napi_get_last_error_info(
+   env: *mut Env,
+   result: *mut *const napi_extended_error_info,
+@@ -273,9 +273,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_function<'s>(
+   env: &'s mut Env,
+   name: *const c_char,
+@@ -303,9 +303,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ #[allow(clippy::too_many_arguments, reason = "matches Node-API signature")]
+ fn napi_define_class<'s>(
+   env: &'s mut Env,
+@@ -421,9 +421,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_property_names(
+   env: *mut Env,
+   object: napi_value,
+@@ -439,9 +439,9 @@
+       result,
+     )
+   }
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_all_property_names<'s>(
+   env: &'s mut Env,
+   object: napi_value,
+@@ -505,9 +505,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_set_property(
+   env: &mut Env,
+   object: napi_value,
+@@ -528,9 +528,9 @@
+   };
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_has_property(
+   env: &mut Env,
+   object: napi_value,
+@@ -555,9 +555,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_property<'s>(
+   env: &'s mut Env,
+   object: napi_value,
+@@ -582,9 +582,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_delete_property(
+   env: &mut Env,
+   object: napi_value,
+@@ -610,9 +610,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_has_own_property(
+   env: &mut Env,
+   object: napi_value,
+@@ -641,9 +641,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_has_named_property<'s>(
+   env: &'s mut Env,
+   object: napi_value<'s>,
+@@ -672,9 +672,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_set_named_property<'s>(
+   env: &'s mut Env,
+   object: napi_value<'s>,
+@@ -701,9 +701,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_named_property<'s>(
+   env: &'s mut Env,
+   object: napi_value<'s>,
+@@ -732,9 +732,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_set_element<'s>(
+   env: &'s mut Env,
+   object: napi_value<'s>,
+@@ -757,9 +757,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_has_element(
+   env: &mut Env,
+   object: napi_value,
+@@ -783,9 +783,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_element<'s>(
+   env: &'s mut Env,
+   object: napi_value,
+@@ -809,9 +809,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_delete_element(
+   env: &mut Env,
+   object: napi_value,
+@@ -835,9 +835,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_define_properties(
+   env: &mut Env,
+   object: napi_value,
+@@ -945,9 +945,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_object_freeze(env: &mut Env, object: napi_value) -> napi_status {
+   v8::callback_scope!(unsafe scope, env.context());
+ 
+@@ -963,9 +963,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_object_seal(env: &mut Env, object: napi_value) -> napi_status {
+   v8::callback_scope!(unsafe scope, env.context());
+ 
+@@ -981,9 +981,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_array(
+   env: *mut Env,
+   value: napi_value,
+@@ -1000,9 +1000,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_array_length(
+   env: &mut Env,
+   value: napi_value,
+@@ -1022,9 +1022,9 @@
+     }
+     Err(_) => napi_array_expected,
+   }
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_strict_equals(
+   env: &mut Env,
+   lhs: napi_value,
+@@ -1040,9 +1040,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_prototype<'s>(
+   env: &'s mut Env,
+   object: napi_value,
+@@ -1065,9 +1065,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_object(
+   env_ptr: *mut Env,
+   result: *mut napi_value,
+@@ -1081,9 +1081,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_create_object_with_properties<'s>(
+   env_ptr: *mut Env,
+   prototype_or_null: napi_value<'s>,
+@@ -1148,9 +1148,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_create_object_with_named_properties<'s>(
+   env_ptr: *mut Env,
+   result: *mut napi_value<'s>,
+@@ -1214,9 +1214,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_array(
+   env_ptr: *mut Env,
+   result: *mut napi_value,
+@@ -1230,9 +1230,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_array_with_length(
+   env_ptr: *mut Env,
+   length: usize,
+@@ -1247,9 +1247,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_string_latin1(
+   env_ptr: *mut Env,
+   string: *const c_char,
+@@ -1294,9 +1294,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ pub(crate) fn napi_create_string_utf8(
+   env_ptr: *mut Env,
+   string: *const c_char,
+@@ -1341,9 +1341,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_string_utf16(
+   env_ptr: *mut Env,
+   string: *const u16,
+@@ -1392,448 +1392,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+-enum ExternalStringEncoding {
+-  OneByte,
+-  TwoByte,
+-}
+-
+-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+-struct ExternalStringKey {
+-  data: usize,
+-  len: usize,
+-  encoding: ExternalStringEncoding,
+-}
+-
+-struct ExternalStringFinalizer {
+-  env: Option<usize>,
+-  callback: napi_finalize,
+-  data: usize,
+-  hint: usize,
+-  sender: deno_core::V8CrossThreadTaskSpawner,
+-  ready: bool,
+-}
+-
+-#[derive(Default)]
+-struct ExternalStringFinalizers {
+-  next_id: u64,
+-  active: std::collections::HashMap<ExternalStringKey, u64>,
+-  entries: std::collections::HashMap<u64, ExternalStringFinalizer>,
+-}
+-
+-static EXTERNAL_STRING_FINALIZERS: std::sync::LazyLock<
+-  std::sync::Mutex<ExternalStringFinalizers>,
+-> = std::sync::LazyLock::new(|| {
+-  std::sync::Mutex::new(ExternalStringFinalizers::default())
+-});
+-
+-fn register_external_string_finalizer(
+-  key: ExternalStringKey,
+-  env: *mut Env,
+-  callback: napi_finalize,
+-  data: *mut c_void,
+-  hint: *mut c_void,
+-) -> Option<u64> {
+-  let mut finalizers = EXTERNAL_STRING_FINALIZERS.lock().unwrap();
+-
+-  // rusty_v8's raw destructor callback only identifies a resource by its
+-  // data pointer and length. Copy an indistinguishable second string instead
+-  // of risking delivery of the wrong callback or hint.
+-  if finalizers.active.contains_key(&key) {
+-    return None;
+-  }
+-
+-  let id = finalizers.next_id;
+-  finalizers.next_id = finalizers
+-    .next_id
+-    .checked_add(1)
+-    .expect("external string finalizer id overflow");
+-  finalizers.active.insert(key, id);
+-  finalizers.entries.insert(
+-    id,
+-    ExternalStringFinalizer {
+-      env: Some(env as usize),
+-      callback,
+-      data: data as usize,
+-      hint: hint as usize,
+-      sender: unsafe { &*env }.async_work_sender.clone(),
+-      ready: false,
+-    },
+-  );
+-  Some(id)
+-}
+-
+-fn cancel_external_string_finalizer(key: ExternalStringKey, id: u64) -> bool {
+-  let mut finalizers = EXTERNAL_STRING_FINALIZERS.lock().unwrap();
+-  if finalizers.active.get(&key) == Some(&id) {
+-    finalizers.active.remove(&key);
+-    finalizers.entries.remove(&id);
+-    true
+-  } else {
+-    false
+-  }
+-}
+-
+-fn call_external_string_finalizer(finalizer: ExternalStringFinalizer) {
+-  let env = finalizer
+-    .env
+-    .map_or(std::ptr::null_mut(), |env| env as *mut Env as napi_env);
+-  unsafe {
+-    (finalizer.callback)(
+-      env,
+-      finalizer.data as *mut c_void,
+-      finalizer.hint as *mut c_void,
+-    );
+-  }
+-}
+-
+-fn complete_external_string_finalizer(id: u64) {
+-  let finalizer = EXTERNAL_STRING_FINALIZERS
+-    .lock()
+-    .unwrap()
+-    .entries
+-    .remove(&id);
+-  if let Some(finalizer) = finalizer {
+-    call_external_string_finalizer(finalizer);
+-  }
+-}
+-
+-fn queue_external_string_finalizer(key: ExternalStringKey) {
+-  let (id, sender, direct) = {
+-    let mut finalizers = EXTERNAL_STRING_FINALIZERS.lock().unwrap();
+-    let Some(id) = finalizers.active.remove(&key) else {
+-      return;
+-    };
+-    let Some(finalizer) = finalizers.entries.get_mut(&id) else {
+-      return;
+-    };
+-    finalizer.ready = true;
+-    if finalizer.env.is_some() {
+-      (id, Some(finalizer.sender.clone()), None)
+-    } else {
+-      let finalizer = finalizers.entries.remove(&id).unwrap();
+-      (id, None, Some(finalizer))
+-    }
+-  };
+-
+-  if let Some(finalizer) = direct {
+-    call_external_string_finalizer(finalizer);
+-  } else if let Some(sender) = sender {
+-    sender.spawn(move |_| complete_external_string_finalizer(id));
+-  }
+-}
+-
+-/// Stop delivering non-null Env pointers for an environment being torn down.
+-/// Resources already disposed by V8 are finalized immediately with the Env
+-/// they were registered with; still-live resources receive a null Env when V8
+-/// disposes them later.
+-///
+-/// Non-ready entries stay in the registry rather than being swept: their
+-/// buffers still back a live V8 string, so calling their finalizers here would
+-/// free memory V8 is still reading. They are reclaimed when the isolate is
+-/// disposed, which fires the destructors that drain them through
+-/// `queue_external_string_finalizer`. If the isolate is never disposed the
+-/// entries last until the process exits.
+-pub(crate) fn detach_external_string_env(env: *mut Env) {
+-  let ready = {
+-    let mut finalizers = EXTERNAL_STRING_FINALIZERS.lock().unwrap();
+-    let env = env as usize;
+-    let ready: Vec<u64> = finalizers
+-      .entries
+-      .iter_mut()
+-      .filter_map(|(id, finalizer)| {
+-        if finalizer.env != Some(env) {
+-          return None;
+-        }
+-        if finalizer.ready {
+-          // V8 disposed this resource while the Env was still alive and its
+-          // deferred completion has not drained yet. Keep the Env so this
+-          // delivers what that task would have; it is removed below, so the
+-          // task no-ops.
+-          Some(*id)
+-        } else {
+-          finalizer.env = None;
+-          None
+-        }
+-      })
+-      .collect();
+-    ready
+-      .into_iter()
+-      .filter_map(|id| finalizers.entries.remove(&id))
+-      .collect::<Vec<_>>()
+-  };
+-
+-  for finalizer in ready {
+-    call_external_string_finalizer(finalizer);
+-  }
+-}
+-
+-/// V8 destructor for external one-byte strings. V8 may call this away from
+-/// the runtime thread, so it only updates synchronized metadata and queues the
+-/// addon callback onto the runtime task queue.
+-unsafe extern "C" fn external_onebyte_destructor(
+-  data: *mut std::ffi::c_char,
+-  len: usize,
+-) {
+-  queue_external_string_finalizer(ExternalStringKey {
+-    data: data as usize,
+-    len,
+-    encoding: ExternalStringEncoding::OneByte,
+-  });
+-}
+-
+-/// V8 destructor for external two-byte strings. This follows the same
+-/// synchronized handoff as the one-byte destructor.
+-unsafe extern "C" fn external_twobyte_destructor(data: *mut u16, len: usize) {
+-  queue_external_string_finalizer(ExternalStringKey {
+-    data: data as usize,
+-    len,
+-    encoding: ExternalStringEncoding::TwoByte,
+-  });
+-}
+-
+-/// The encoding-specific pieces of `node_api_create_external_string_*`. The
+-/// finalizer handoff around them is shared, so the two encodings cannot drift
+-/// apart.
+-trait ExternalStringChar: Sized {
+-  const ENCODING: ExternalStringEncoding;
+-
+-  /// Resolve `NAPI_AUTO_LENGTH` by finding the null terminator.
+-  ///
+-  /// # Safety
+-  ///
+-  /// `data` must point to a null-terminated sequence of `Self`.
+-  unsafe fn auto_len(data: *const Self) -> usize;
+-
+-  /// Create a V8 string backed by `data` itself. V8 calls the encoding's
+-  /// destructor once it collects the string.
+-  ///
+-  /// # Safety
+-  ///
+-  /// `data` must be valid for `len` code units and stay valid until the
+-  /// destructor runs.
+-  unsafe fn new_external<'s>(
+-    scope: &v8::PinScope<'s, '_, ()>,
+-    data: *mut Self,
+-    len: usize,
+-  ) -> Option<v8::Local<'s, v8::String>>;
+-
+-  /// Copy `data` into a V8-owned string.
+-  ///
+-  /// # Safety
+-  ///
+-  /// `data` must be valid for `length` code units and `result` must be
+-  /// writable.
+-  unsafe fn copy(
+-    env: *mut Env,
+-    data: *const Self,
+-    length: usize,
+-    result: *mut napi_value,
+-  ) -> napi_status;
+-}
+-
+-impl ExternalStringChar for c_char {
+-  const ENCODING: ExternalStringEncoding = ExternalStringEncoding::OneByte;
+-
+-  unsafe fn auto_len(data: *const Self) -> usize {
+-    unsafe { std::ffi::CStr::from_ptr(data).to_bytes().len() }
+-  }
+-
+-  unsafe fn new_external<'s>(
+-    scope: &v8::PinScope<'s, '_, ()>,
+-    data: *mut Self,
+-    len: usize,
+-  ) -> Option<v8::Local<'s, v8::String>> {
+-    unsafe {
+-      v8::String::new_external_onebyte_raw(
+-        scope,
+-        data,
+-        len,
+-        external_onebyte_destructor,
+-      )
+-    }
+-  }
+-
+-  unsafe fn copy(
+-    env: *mut Env,
+-    data: *const Self,
+-    length: usize,
+-    result: *mut napi_value,
+-  ) -> napi_status {
+-    unsafe { napi_create_string_latin1(env, data, length, result) }
+-  }
+-}
+-
+-impl ExternalStringChar for u16 {
+-  const ENCODING: ExternalStringEncoding = ExternalStringEncoding::TwoByte;
+-
+-  unsafe fn auto_len(data: *const Self) -> usize {
+-    let mut p = data;
+-    unsafe {
+-      while *p != 0 {
+-        p = p.add(1);
+-      }
+-      p.offset_from(data) as usize
+-    }
+-  }
+-
+-  unsafe fn new_external<'s>(
+-    scope: &v8::PinScope<'s, '_, ()>,
+-    data: *mut Self,
+-    len: usize,
+-  ) -> Option<v8::Local<'s, v8::String>> {
+-    unsafe {
+-      v8::String::new_external_twobyte_raw(
+-        scope,
+-        data,
+-        len,
+-        external_twobyte_destructor,
+-      )
+-    }
+-  }
+-
+-  unsafe fn copy(
+-    env: *mut Env,
+-    data: *const Self,
+-    length: usize,
+-    result: *mut napi_value,
+-  ) -> napi_status {
+-    unsafe { napi_create_string_utf16(env, data, length, result) }
+-  }
+-}
+-
+-/// Shared implementation of `node_api_create_external_string_latin1` and
+-/// `node_api_create_external_string_utf16`.
+-///
+-/// # Safety
+-///
+-/// `string` must be valid for `length` code units, and `result` and `copied`
+-/// must be writable or null.
+-unsafe fn create_external_string<T: ExternalStringChar>(
+-  env_ptr: *mut Env,
+-  string: *const T,
+-  length: usize,
+-  nogc_finalize_callback: Option<napi_finalize>,
+-  finalize_hint: *mut c_void,
+-  result: *mut napi_value,
+-  copied: *mut bool,
+-) -> napi_status {
+-  let env = check_env!(env_ptr);
+-  check_arg!(env, string);
+-  check_arg!(env, result);
+-
+-  let len = if length == NAPI_AUTO_LENGTH {
+-    unsafe { T::auto_len(string) }
+-  } else {
+-    length
+-  };
+-
+-  let mut finalize_on_copy = true;
+-  if let Some(finalize) = nogc_finalize_callback
+-    && len > 0
+-  {
+-    let key = ExternalStringKey {
+-      data: string as usize,
+-      len,
+-      encoding: T::ENCODING,
+-    };
+-    let finalizer_id = register_external_string_finalizer(
+-      key,
+-      env_ptr,
+-      finalize,
+-      string as *mut c_void,
+-      finalize_hint,
+-    );
+-
+-    // Try zero-copy: create a V8 external string backed by the
+-    // caller's buffer. V8 will call our destructor when the string
+-    // is GC'd, which in turn calls the NAPI finalize callback.
+-    if let Some(finalizer_id) = finalizer_id {
+-      let v8_str = {
+-        v8::callback_scope!(unsafe scope, env.context());
+-        unsafe { T::new_external(scope, string as *mut T, len) }
+-      };
+-      if let Some(v8_str) = v8_str {
+-        unsafe {
+-          *result = v8::Local::<v8::Value>::from(v8_str).into();
+-          if !copied.is_null() {
+-            *copied = false;
+-          }
+-        }
+-        return napi_clear_last_error(check_env!(env_ptr));
+-      }
+-      finalize_on_copy = cancel_external_string_finalizer(key, finalizer_id);
+-    }
+-    // V8 rejected the external string or an indistinguishable resource is
+-    // already live. Fall through to the copy path.
+-  }
+-
+-  // Fallback: copy the string and call finalize immediately
+-  let status = unsafe { T::copy(env_ptr, string, length, result) };
+-  if status == napi_ok {
+-    unsafe {
+-      if !copied.is_null() {
+-        *copied = true;
+-      }
+-    }
+-    if finalize_on_copy && let Some(finalize) = nogc_finalize_callback {
+-      unsafe {
+-        finalize(env_ptr as napi_env, string as *mut c_void, finalize_hint);
+-      }
+-    }
+-  }
+-  status
+-}
+-
+-#[napi_sym]
+-fn node_api_create_external_string_latin1(
+-  env_ptr: *mut Env,
+-  string: *const c_char,
+-  length: usize,
+-  nogc_finalize_callback: Option<napi_finalize>,
+-  finalize_hint: *mut c_void,
+-  result: *mut napi_value,
+-  copied: *mut bool,
+-) -> napi_status {
+-  unsafe {
+-    create_external_string(
+-      env_ptr,
+-      string,
+-      length,
+-      nogc_finalize_callback,
+-      finalize_hint,
+-      result,
+-      copied,
+-    )
+-  }
+-}
+-
+-#[napi_sym]
+-fn node_api_create_external_string_utf16(
+-  env_ptr: *mut Env,
+-  string: *const u16,
+-  length: usize,
+-  nogc_finalize_callback: Option<napi_finalize>,
+-  finalize_hint: *mut c_void,
+-  result: *mut napi_value,
+-  copied: *mut bool,
+-) -> napi_status {
+-  unsafe {
+-    create_external_string(
+-      env_ptr,
+-      string,
+-      length,
+-      nogc_finalize_callback,
+-      finalize_hint,
+-      result,
+-      copied,
+-    )
+-  }
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_create_property_key_latin1(
+   env_ptr: *mut Env,
+   string: *const c_char,
+@@ -1882,9 +1443,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_create_property_key_utf8(
+   env_ptr: *mut Env,
+   string: *const c_char,
+@@ -1929,9 +1490,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_create_property_key_utf16(
+   env_ptr: *mut Env,
+   string: *const u16,
+@@ -1981,9 +1542,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_double(
+   env_ptr: *mut Env,
+   value: f64,
+@@ -1998,9 +1559,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_int32(
+   env_ptr: *mut Env,
+   value: i32,
+@@ -2015,9 +1576,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_uint32(
+   env_ptr: *mut Env,
+   value: u32,
+@@ -2032,9 +1593,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_int64(
+   env_ptr: *mut Env,
+   value: i64,
+@@ -2049,9 +1610,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_bigint_int64(
+   env_ptr: *mut Env,
+   value: i64,
+@@ -2066,9 +1627,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_bigint_uint64(
+   env_ptr: *mut Env,
+   value: u64,
+@@ -2083,9 +1644,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_bigint_words<'s>(
+   env: &'s mut Env,
+   sign_bit: bool,
+@@ -2113,9 +1674,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_boolean(
+   env: *mut Env,
+   value: bool,
+@@ -2129,9 +1690,9 @@
+   }
+ 
+   return napi_clear_last_error(env);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_symbol(
+   env_ptr: *mut Env,
+   description: napi_value,
+@@ -2159,9 +1720,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_symbol_for(
+   env: *mut Env,
+   utf8description: *const c_char,
+@@ -2185,7 +1746,7 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
++}}
+ 
+ macro_rules! napi_create_error_impl {
+   ($env_ptr:ident, $code:ident, $msg:ident, $result:ident, $error:ident) => {{
+@@ -2226,7 +1787,7 @@
+   }};
+ }
+ 
+-#[napi_sym]
++napi_wrap! {
+ fn napi_create_error(
+   env_ptr: *mut Env,
+   code: napi_value,
+@@ -2234,9 +1795,9 @@
+   result: *mut napi_value,
+ ) -> napi_status {
+   napi_create_error_impl!(env_ptr, code, msg, result, error)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_type_error(
+   env_ptr: *mut Env,
+   code: napi_value,
+@@ -2244,9 +1805,9 @@
+   result: *mut napi_value,
+ ) -> napi_status {
+   napi_create_error_impl!(env_ptr, code, msg, result, type_error)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_range_error(
+   env_ptr: *mut Env,
+   code: napi_value,
+@@ -2254,9 +1815,9 @@
+   result: *mut napi_value,
+ ) -> napi_status {
+   napi_create_error_impl!(env_ptr, code, msg, result, range_error)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_create_syntax_error(
+   env_ptr: *mut Env,
+   code: napi_value,
+@@ -2264,7 +1825,7 @@
+   result: *mut napi_value,
+ ) -> napi_status {
+   napi_create_error_impl!(env_ptr, code, msg, result, syntax_error)
+-}
++}}
+ 
+ pub fn get_value_type(value: v8::Local<v8::Value>) -> Option<napi_valuetype> {
+   if value.is_number() {
+@@ -2292,7 +1853,7 @@
+   }
+ }
+ 
+-#[napi_sym]
++napi_wrap! {
+ fn napi_typeof(
+   env: *mut Env,
+   value: napi_value,
+@@ -2311,9 +1872,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_undefined(env: *mut Env, result: *mut napi_value) -> napi_status {
+   let env = check_env!(env);
+   check_arg!(env, result);
+@@ -2323,9 +1884,9 @@
+   }
+ 
+   return napi_clear_last_error(env);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_null(env: *mut Env, result: *mut napi_value) -> napi_status {
+   let env = check_env!(env);
+   check_arg!(env, result);
+@@ -2335,9 +1896,9 @@
+   }
+ 
+   return napi_clear_last_error(env);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_cb_info(
+   env: *mut Env,
+   cbinfo: napi_callback_info,
+@@ -2385,9 +1946,9 @@
+ 
+   napi_clear_last_error(env);
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_new_target(
+   env: *mut Env,
+   cbinfo: napi_callback_info,
+@@ -2406,9 +1967,9 @@
+   }
+ 
+   return napi_clear_last_error(env);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_call_function<'s>(
+   env: &'s mut Env,
+   recv: napi_value<'s>,
+@@ -2445,9 +2006,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_global(env_ptr: *mut Env, result: *mut napi_value) -> napi_status {
+   let env = check_env!(env_ptr);
+   check_arg!(env, result);
+@@ -2459,9 +2020,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_throw(env: *mut Env, error: napi_value) -> napi_status {
+   let env = check_env!(env);
+   check_arg!(env, error);
+@@ -2483,7 +2044,7 @@
+   env.last_exception = Some(error);
+ 
+   napi_clear_last_error(env)
+-}
++}}
+ 
+ macro_rules! napi_throw_error_impl {
+   ($env:ident, $code:ident, $msg:ident, $error:ident) => {{
+@@ -2536,43 +2097,43 @@
+   }};
+ }
+ 
+-#[napi_sym]
++napi_wrap! {
+ fn napi_throw_error(
+   env: *mut Env,
+   code: *const c_char,
+   msg: *const c_char,
+ ) -> napi_status {
+   napi_throw_error_impl!(env, code, msg, error)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_throw_type_error(
+   env: *mut Env,
+   code: *const c_char,
+   msg: *const c_char,
+ ) -> napi_status {
+   napi_throw_error_impl!(env, code, msg, type_error)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_throw_range_error(
+   env: *mut Env,
+   code: *const c_char,
+   msg: *const c_char,
+ ) -> napi_status {
+   napi_throw_error_impl!(env, code, msg, range_error)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_throw_syntax_error(
+   env: *mut Env,
+   code: *const c_char,
+   msg: *const c_char,
+ ) -> napi_status {
+   napi_throw_error_impl!(env, code, msg, syntax_error)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_error(
+   env: *mut Env,
+   value: napi_value,
+@@ -2587,9 +2148,9 @@
+   }
+ 
+   return napi_clear_last_error(env);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_double(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2610,9 +2171,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_int32(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2637,9 +2198,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_uint32(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2665,9 +2226,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_int64(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2694,9 +2255,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_bigint_int64(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2722,9 +2283,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_bigint_uint64(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2750,9 +2311,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_bigint_words(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2791,9 +2352,9 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_bool(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2814,10 +2375,10 @@
+   }
+ 
+   return napi_clear_last_error(env_ptr);
+-}
++}}
+ 
+ #[allow(deprecated, reason = "needed for compatibility")]
+-#[napi_sym]
++napi_wrap! {
+ fn napi_get_value_string_latin1(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2855,10 +2416,10 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
++}}
+ 
+ #[allow(deprecated, reason = "needed for compatibility")]
+-#[napi_sym]
++napi_wrap! {
+ fn napi_get_value_string_utf8(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2905,10 +2466,10 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
++}}
+ 
+ #[allow(deprecated, reason = "needed for compatibility")]
+-#[napi_sym]
++napi_wrap! {
+ fn napi_get_value_string_utf16(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -2947,9 +2508,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_coerce_to_bool<'s>(
+   env: &'s mut Env,
+   value: napi_value,
+@@ -2966,9 +2527,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_coerce_to_number<'s>(
+   env: &'s mut Env,
+   value: napi_value,
+@@ -2987,9 +2548,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_coerce_to_object<'s>(
+   env: &'s mut Env,
+   value: napi_value,
+@@ -3016,9 +2577,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_coerce_to_string<'s>(
+   env: &'s mut Env,
+   value: napi_value,
+@@ -3037,9 +2598,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_wrap(
+   env: &mut Env,
+   js_object: napi_value,
+@@ -3096,7 +2657,7 @@
+   assert!(obj.set_private(scope, napi_wrap, external.into()).unwrap());
+ 
+   napi_ok
+-}
++}}
+ 
+ fn unwrap(
+   env: &mut Env,
+@@ -3141,30 +2702,30 @@
+   napi_ok
+ }
+ 
+-#[napi_sym]
++napi_wrap! {
+ fn napi_unwrap(
+   env: &mut Env,
+   obj: napi_value,
+   result: *mut *mut c_void,
+ ) -> napi_status {
+   unwrap(env, obj, result, true)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_remove_wrap(
+   env: &mut Env,
+   obj: napi_value,
+   result: *mut *mut c_void,
+ ) -> napi_status {
+   unwrap(env, obj, result, false)
+-}
++}}
+ 
+ struct ExternalWrapper {
+   data: *mut c_void,
+   type_tag: Option<napi_type_tag>,
+ }
+ 
+-#[napi_sym]
++napi_wrap! {
+ fn napi_create_external<'s>(
+   env: &'s mut Env,
+   data: *mut c_void,
+@@ -3201,9 +2762,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_type_tag_object(
+   env: &mut Env,
+   object_or_external: napi_value,
+@@ -3245,9 +2806,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_check_object_type_tag(
+   env: &mut Env,
+   object_or_external: napi_value,
+@@ -3309,9 +2870,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_value_external(
+   env: *mut Env,
+   value: napi_value,
+@@ -3335,9 +2896,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_reference(
+   env: *mut Env,
+   value: napi_value,
+@@ -3367,9 +2928,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_delete_reference(env: *mut Env, ref_: napi_ref) -> napi_status {
+   let env = check_env!(env);
+   check_arg!(env, ref_);
+@@ -3379,9 +2940,9 @@
+   drop(reference);
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_reference_ref(
+   env: *mut Env,
+   ref_: napi_ref,
+@@ -3401,9 +2962,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_reference_unref(
+   env: *mut Env,
+   ref_: napi_ref,
+@@ -3427,9 +2988,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_reference_value(
+   env_ptr: *mut Env,
+   ref_: napi_ref,
+@@ -3453,27 +3014,27 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_open_handle_scope(
+   env: *mut Env,
+   _result: *mut napi_handle_scope,
+ ) -> napi_status {
+   let env = check_env!(env);
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_close_handle_scope(
+   env: *mut Env,
+   _scope: napi_handle_scope,
+ ) -> napi_status {
+   let env = check_env!(env);
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_open_escapable_handle_scope(
+   env: *mut Env,
+   result: *mut napi_escapable_handle_scope,
+@@ -3489,9 +3050,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_close_escapable_handle_scope(
+   env: *mut Env,
+   scope: napi_escapable_handle_scope,
+@@ -3506,9 +3067,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_escape_handle<'s>(
+   env: *mut Env,
+   scope: napi_escapable_handle_scope,
+@@ -3529,9 +3090,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_new_instance<'s>(
+   env: &'s mut Env,
+   constructor: napi_value,
+@@ -3574,9 +3135,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_instanceof(
+   env: &mut Env,
+   object: napi_value,
+@@ -3616,9 +3177,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_exception_pending(
+   env_ptr: *mut Env,
+   result: *mut bool,
+@@ -3631,9 +3192,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_and_clear_last_exception(
+   env_ptr: *mut Env,
+   result: *mut napi_value,
+@@ -3653,9 +3214,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_arraybuffer(
+   env: *mut Env,
+   value: napi_value,
+@@ -3670,9 +3231,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_arraybuffer<'s>(
+   env: &'s mut Env,
+   len: usize,
+@@ -3695,9 +3256,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_external_arraybuffer<'s>(
+   env: &'s mut Env,
+   data: *mut c_void,
+@@ -3726,9 +3287,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_arraybuffer_info(
+   env: *mut Env,
+   value: napi_value,
+@@ -3757,9 +3318,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_typedarray(
+   env: *mut Env,
+   value: napi_value,
+@@ -3774,9 +3335,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_typedarray<'s>(
+   env: &'s mut Env,
+   ty: napi_typedarray_type,
+@@ -3872,9 +3433,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_typedarray_info(
+   env_ptr: *mut Env,
+   typedarray: napi_value,
+@@ -3957,9 +3518,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_dataview<'s>(
+   env: &'s mut Env,
+   byte_length: usize,
+@@ -3998,9 +3559,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_dataview(
+   env: *mut Env,
+   value: napi_value,
+@@ -4015,9 +3576,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_dataview_info(
+   env_ptr: *mut Env,
+   dataview: napi_value,
+@@ -4064,9 +3625,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_version(env: *mut Env, result: *mut u32) -> napi_status {
+   let env = check_env!(env);
+   check_arg!(env, result);
+@@ -4076,9 +3637,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_promise<'s>(
+   env: &'s mut Env,
+   deferred: *mut napi_deferred,
+@@ -4104,9 +3665,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_resolve_deferred(
+   env: &mut Env,
+   deferred: napi_deferred,
+@@ -4139,9 +3700,9 @@
+   } else {
+     napi_generic_failure
+   }
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_reject_deferred(
+   env: &mut Env,
+   deferred: napi_deferred,
+@@ -4161,9 +3722,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_promise(
+   env: *mut Env,
+   value: napi_value,
+@@ -4178,9 +3739,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_create_date<'s>(
+   env: &'s mut Env,
+   time: f64,
+@@ -4198,9 +3759,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_date(
+   env: *mut Env,
+   value: napi_value,
+@@ -4215,9 +3776,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_date_value(
+   env: &mut Env,
+   value: napi_value,
+@@ -4235,9 +3796,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_run_script<'s>(
+   env: &'s mut Env,
+   script: napi_value,
+@@ -4266,9 +3827,9 @@
+   }
+ 
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_add_finalizer(
+   env_ptr: *mut Env,
+   value: napi_value,
+@@ -4315,9 +3876,9 @@
+   }
+ 
+   napi_clear_last_error(env_ptr)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn node_api_post_finalizer(
+   env: *mut Env,
+   finalize_cb: napi_finalize,
+@@ -4329,22 +3890,13 @@
+   // Schedule the finalizer to run on the next event loop tick,
+   // matching Node.js behavior. This is the public API equivalent
+   // of the internal deferred-finalizer mechanism.
+-  let sender = env.async_work_sender.clone();
+-  let env_send = SendPtr(env as *mut Env);
+-  let data_send = SendPtr(finalize_data);
+-  let hint_send = SendPtr(finalize_hint);
+-  sender.spawn(move |_scope| unsafe {
+-    finalize_cb(
+-      env_send.take() as _,
+-      data_send.take() as *mut c_void,
+-      hint_send.take() as *mut c_void,
+-    );
+-  });
++  // days has no event-loop task queue for finalizers; run it directly.
++  unsafe { finalize_cb(env as *mut Env as napi_env, finalize_data, finalize_hint) };
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_adjust_external_memory(
+   env: *mut Env,
+   change_in_bytes: i64,
+@@ -4360,9 +3912,9 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_set_instance_data(
+   env: *mut Env,
+   data: *mut c_void,
+@@ -4381,9 +3933,9 @@
+   });
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_get_instance_data(
+   env: *mut Env,
+   data: *mut *mut c_void,
+@@ -4399,9 +3951,9 @@
+   unsafe { *data = instance_data };
+ 
+   napi_clear_last_error(env)
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_detach_arraybuffer(env: *mut Env, value: napi_value) -> napi_status {
+   let env = check_env!(env);
+   check_arg!(env, value);
+@@ -4421,9 +3973,9 @@
+ 
+   napi_clear_last_error(env);
+   napi_ok
+-}
+-
+-#[napi_sym]
++}}
++
++napi_wrap! {
+ fn napi_is_detached_arraybuffer(
+   env_ptr: *mut Env,
+   arraybuffer: napi_value,
+@@ -4445,4 +3997,4 @@
+   }
+ 
+   napi_clear_last_error(env)
+-}
++}}
