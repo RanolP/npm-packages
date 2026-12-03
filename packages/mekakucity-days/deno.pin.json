@@ -1,0 +1,92 @@
+{
+  "repo": "https://github.com/denoland/deno.git",
+  "commit": "15e499e04b45014f510f71b164ebbdacf6063f45",
+  "directories": [
+    "ext/node",
+    "ext/node_crypto",
+    "ext/web",
+    "ext/webidl",
+    "ext/io",
+    "ext/fs",
+    "ext/crypto",
+    "ext/fetch",
+    "ext/napi"
+  ],
+  "sha256": "7aaf8907db146751bb9402de976579a393ef02cbdc7b8a27875374c8289bb30e",
+  "digestFormat": "SHA-256 of sorted UTF-8 relative paths, NUL, decimal byte length, NUL, then raw contents (files under directories only)",
+  "patches": [
+    {
+      "sources": [
+        "ext/node/ops/buffer.rs"
+      ],
+      "output": "src/node/ported/buffer.rs",
+      "patch": "patches/ext/node/ops/buffer.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/node/ops/idna.rs"
+      ],
+      "output": "src/node/ported/idna.rs",
+      "patch": "patches/ext/node/ops/idna.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/node/ops/winerror.rs"
+      ],
+      "output": "src/node/ported/winerror.rs",
+      "patch": "patches/ext/node/ops/winerror.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/web/console/preview.rs"
+      ],
+      "output": "src/node/ported/preview.rs",
+      "patch": "patches/ext/web/console/preview.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/web/url.rs"
+      ],
+      "output": "src/node/ported/url.rs",
+      "patch": "patches/ext/web/url.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/node/ops/zlib/mod.rs",
+        "ext/node/ops/zlib/alloc.rs",
+        "ext/node/ops/zlib/mode.rs",
+        "ext/node/ops/zlib/stream.rs"
+      ],
+      "output": "src/node/ported/zlib.rs",
+      "patch": "patches/ext/node/ops/zlib/mod.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/napi/util.rs"
+      ],
+      "output": "src/napi/util.rs",
+      "patch": "patches/ext/napi/util.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/napi/value.rs"
+      ],
+      "output": "src/napi/value.rs",
+      "patch": "patches/ext/napi/value.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/napi/function.rs"
+      ],
+      "output": "src/napi/function.rs",
+      "patch": "patches/ext/napi/function.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/napi/js_native_api.rs"
+      ],
+      "output": "src/napi/js_native_api.rs",
+      "patch": "patches/ext/napi/js_native_api.rs.patch"
+    }
+  ]
+}
