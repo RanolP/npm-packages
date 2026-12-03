@@ -1,62 +1,76 @@
 # @mekakucity/days
 
-`@mekakucity/days` provides `InMemoryActorRuntime`, a local development and test runtime for the `@mekakucity/actors` contract. It plays the same role for actors that workerd plays for Workers: a concrete local runtime, separate from the production platform.
+`@mekakucity/days` is the V8 actor host for `@mekakucity/actors`, with a vitest pool. The host (`katsudou`, a Rust binary built on deno_core) serves Stateful Actors, and the pool runs vitest test files inside it, so a test sees the same fresh heap per invocation, the same commit and rollback rules, and the same journaled clock and randomness as production.
+
+Version 1.0.0 replaces the earlier in-process `InMemoryActorRuntime`; `InMemoryActorRuntime` and `@mekakucity/days/testing` are removed.
 
 ## Install
 
-Install the runtime with its peer contract.
-
 ```sh
-pnpm add @mekakucity/actors @mekakucity/days
+pnpm add -D @mekakucity/actors @mekakucity/days vitest
 ```
 
-## Run actors in memory
+The host binary comes from an optional dependency, `@mekakucity/days-<platform>`, that your package manager selects for your machine. Supported platforms: darwin-arm64, linux-x64 and linux-arm64. On another platform the pool and the `katsudou` command fail with an error naming the platform and these three. The pool is tested with vitest 4.1.12; its `createPoolWorker` API is experimental, so pin the vitest version.
 
-Create a runtime and wrap the complete actor call chain with `runtime.run(...)`.
+## Run the host
+
+```sh
+npx katsudou --app <APP_ID>=<BUNDLE_PATH>
+```
+
+`--app APP_ID=BUNDLE_PATH` registers an actor bundle (or `--worker APP_ID=DIR`); at least one is required. The command runs the binary with the same arguments and exit code.
+
+## Test actors with vitest
+
+Use `katsudouPool` as the vitest pool. `apps` maps an app id to the built actor bundle. Test and actor source that uses decorators must reach the host with the decorators lowered, because its V8 has no decorator syntax. Vite 6 and 7 do that with esbuild. Vite 8 transforms TypeScript with oxc, which leaves decorators in place, so add a plugin that lowers them with `esbuild` (installed as a dev dependency). In a pnpm workspace where `@mekakucity/actors` is a symlink, `server.deps.external` keeps it on the one copy the bundle uses.
 
 ```ts
-import { Actor, action, actor, state } from "@mekakucity/actors";
-import { InMemoryActorRuntime } from "@mekakucity/days";
+import { fileURLToPath } from "node:url";
+import { transform } from "esbuild";
+import { defineConfig } from "vitest/config";
+import { katsudouPool } from "@mekakucity/days/vitest-pool";
 
-@actor("counter")
-class Counter extends Actor<Counter, { initial: number }> {
-  @state accessor value = this.input.initial;
-
-  @action async increment(): Promise<number> {
-    return ++this.value;
-  }
-}
-
-const runtime = new InMemoryActorRuntime();
-
-const value = await runtime.run(async () => {
-  const counter = await Actor.spawn(Counter, { initial: 0 });
-  return counter.increment();
+export default defineConfig({
+  plugins: [
+    {
+      name: "lower-decorators", // needed on Vite 8; harmless on Vite 6 and 7
+      enforce: "pre",
+      async transform(code, id) {
+        if (!/\.tsx?$/.test(id) || id.includes("node_modules")) return;
+        return transform(code, { loader: "ts", target: "es2022", sourcefile: id, sourcemap: "inline" });
+      },
+    },
+  ],
+  test: {
+    include: ["*.test.ts"],
+    server: { deps: { external: [/mekakucity-actors/] } },
+    pool: katsudouPool({ apps: { demo: fileURLToPath(new URL("../actors/dist/actors.js", import.meta.url)) } }),
+  },
 });
 ```
 
-Each `InMemoryActorRuntime` owns its actors, named actor bindings, mailboxes, snapshots, outbox, and reference lifecycle. Each `run` opens one transaction context; same-runtime nesting joins it, while another runtime remains isolated. Actor actions commit in segments, and a later failure does not restore segments that already committed. Create a fresh instance when a test needs isolated runtime state.
-
-Scheduled detached messages use process timers. They remain pending only while the `InMemoryActorRuntime` process is running; restarting the process discards them.
-
-## Fork a booted runtime
-
-A test harness can boot an app once and give each test its own `runtime.fork()`.
+A test file spawns actors on the current runtime:
 
 ```ts
-const booted = new InMemoryActorRuntime({ contextProvider });
-await boot(booted);
+import { ActorRuntime } from "@mekakucity/actors";
+import { expect, test } from "vitest";
+import { Ledger } from "./ledger.js";
 
-// Per test: starts from boot's committed state, independent of every other fork.
-await using runtime = booted.fork();
+test("spawns a Ledger, adds and reads", async () => {
+  const runtime = ActorRuntime.current("ledger test");
+  const ledger = await runtime.spawn(Ledger, {}, "root-ledger");
+  await ledger.add(2);
+  await ledger.add(3);
+  expect(await ledger.read()).toBe(5);
+});
 ```
 
-A fork starts with no actors of its own. The first time it routes to an actor it does not have, it copies that actor from its parent like a Durable Object cold load: it constructs the actor from a structured clone of its spawn input, then applies the parent's last committed state and reference holders. Boot does not run again, but constructors and field initializers of the actors a test touches do. Named bindings and id counters carry over; new spawns, writes, and collections stay in the fork. A fork starts with an empty snapshot cache, so read a ref held in another actor's state through `Actor.refreshValues(ref)` first. Copying an actor whose spawn input `structuredClone` rejects throws.
+Behavior to know:
 
-The first `fork()` freezes the parent: its pending detached deliveries stop there, and `run`, `spawn`, and `resolve` on it throw. Each fork receives its own copy of those deliveries, due after the time each had left when the parent froze, counted from that fork's `fork()`. A frozen parent can be forked again. `fork()` throws while a `run` or a detached delivery is in flight.
+- One host process runs per pool worker. Each test file starts from empty storage, and every test runs on a copy of it that is dropped when the test ends.
+- Concurrent tests (`test.concurrent`, `sequence.concurrent`) fail with an error.
+- A test that needs a fixed clock uses vitest's fake timers; journaling covers the actor invocations, not the test isolate.
+- The pool cannot inject an `ActorContextProvider`, so `this.ctx` is unavailable in tests.
+- Pass `binary` to `katsudouPool` to use a binary of your own.
 
-`await runtime[Symbol.asyncDispose]()` (called by `await using`) stops a runtime's delivery timers, drops deliveries that have not started, waits for any delivery already running to settle, and makes later `run`, `spawn`, `resolve`, and `fork` throw. The synchronous `runtime[Symbol.dispose]()` (called by `using`) does the same without waiting, so a delivery already running can still finish after it returns. Forks of a disposed runtime keep working.
-
-## Development scope
-
-The runtime keeps all state in the current process. It implements transactions, rollback, detached delivery, actor collection, and snapshot caching, but it does not provide durable storage or distributed routing. Use a production `ActorRuntime` implementation when actors must survive process loss or run across hosts.
+Design notes are in `docs/test-runner.md`.

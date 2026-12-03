@@ -1,10 +1,10 @@
 # @mekakucity/actors
 
-`@mekakucity/actors` defines the runtime-independent contract for TypeScript actors. It provides the `Actor` base class, typed references, decorators, Effect integration, and the abstract `ActorRuntime` API. Applications choose a runtime explicitly and scope it with `runtime.run(...)`.
+`@mekakucity/actors` defines the runtime-independent contract for TypeScript actors. It provides the `Actor` base class, typed references, decorators, Effect integration, and the abstract `ActorRuntime` API. The host (for example `@mekakucity/days`) owns the runtime and scopes each run; application code reads it with `ActorRuntime.current(...)`.
 
 ## Install the contract and a runtime
 
-Install this package with a runtime implementation. `@mekakucity/days` is the in-memory runtime for local development and tests.
+Install this package with a runtime implementation. `@mekakucity/days` is the V8 actor host (`katsudou`) with a vitest pool; it runs actor tests on the same runtime as production. It ships prebuilt binaries for darwin-arm64, linux-x64 and linux-arm64.
 
 ```sh
 pnpm add @mekakucity/actors @mekakucity/days
@@ -18,12 +18,10 @@ pnpm add effect
 
 ## Run actor operations inside a runtime
 
-Create one runtime and open its transaction context with `runtime.run(...)`. The call establishes the AsyncLocalStorage scope and commits actor actions in segments. A failed run discards only its uncommitted work; segments committed before the failure stay, so the caller can retry from that state.
+The host creates the runtime and opens its transaction context with `runtime.run(...)`. That call establishes the AsyncLocalStorage scope and commits actor actions in segments. A failed run discards only its uncommitted work; segments committed before the failure stay, so the caller can retry from that state.
 
 ```ts
 import { Actor, action, actor, state } from "@mekakucity/actors";
-import { InMemoryActorRuntime } from "@mekakucity/days";
-
 @actor("counter")
 class Counter extends Actor<Counter, { initial: number }> {
   @state accessor value = this.input.initial;
@@ -34,12 +32,19 @@ class Counter extends Actor<Counter, { initial: number }> {
   }
 }
 
-const runtime = new InMemoryActorRuntime();
+```
 
-await runtime.run(async () => {
-  const counter = await Actor.spawn(Counter, { initial: 0 });
+Under `@mekakucity/days` the host owns the runtime, so a test does not construct one. Add `katsudouPool({ apps })` from `@mekakucity/days/vitest-pool` as the vitest `pool` (see the `@mekakucity/days` README); the test file then spawns actors on the current runtime and each test starts from a fresh copy of storage:
+
+```ts
+import { ActorRuntime } from "@mekakucity/actors";
+import { expect, test } from "vitest";
+
+test("adds", async () => {
+  const runtime = ActorRuntime.current("counter test");
+  const counter = await runtime.spawn(Counter, { initial: 0 }, "root-counter");
   await counter.add(2);
-  console.log(counter.value); // 2
+  expect(await counter.add(3)).toBe(5);
 });
 ```
 
@@ -109,8 +114,6 @@ Augment `ActorContext` with application-owned values, then configure the runtime
 
 ```ts
 import type { ActorContextProvider } from "@mekakucity/actors";
-import { InMemoryActorRuntime } from "@mekakucity/days";
-
 declare module "@mekakucity/actors" {
   interface ActorContext {
     requestId: string;
@@ -126,8 +129,10 @@ const contextProvider: ActorContextProvider<{ requestId: string }> = {
   }),
 };
 
-const runtime = new InMemoryActorRuntime({ contextProvider });
+// Pass it to a runtime that accepts an `ActorContextProvider`.
 ```
+
+`@mekakucity/days` does not yet accept an `ActorContextProvider`: the vitest pool has no way to inject one, so `this.ctx` is unavailable in tests run through it.
 
 An actor reads the current invocation through `this.ctx`. The value is cached only for that invocation and is never stored in actor state or snapshots. Nested actor calls preserve the outer carried value without calling `carry()` again. Detached actions receive `undefined` as their carried value.
 
@@ -170,7 +175,7 @@ this.asRef.add.schedule({ after: { ms: 1000 } }).runDetached(1);
 
 A schedule accepts exactly one of `after.ms` or `at`. `after.ms` is measured from the sending segment's commit. A date in the past becomes eligible immediately. Scheduled messages use the same outbox and rollback rules as other detached messages, and `runDetached(...)` returns `void`.
 
-Plain `runDetached(...)` is exactly `schedule({ after: { ms: 0 } }).runDetached(...)`, and runtimes order messages to one target by due time and then send order. `@mekakucity/days` keeps pending schedules only in memory, while `@mekakucity/durable-object` persists them.
+Plain `runDetached(...)` is exactly `schedule({ after: { ms: 0 } }).runDetached(...)`, and runtimes order messages to one target by due time and then send order. `@mekakucity/days` keeps pending schedules in the host's intent database under its storage directory (the vitest pool uses a temporary copy dropped after each test), while `@mekakucity/durable-object` persists them.
 
 ## External I/O
 
@@ -224,13 +229,14 @@ class PaymentGateway extends Actor<PaymentGateway, {}> {
 const orderId = "order-123";
 const amount = 2500;
 
+const runtime = ActorRuntime.current("checkout");
 await runtime.run(async () => {
   const order = await Actor.ofNamed(Order, orderId).orSpawn(() => ({ orderId, amount }));
   await order.checkout();
 });
 ```
 
-Orders are named by order ID so the payment gateway can find them in a later transaction. The authorization request leaves the outbox only after the checkout transaction commits. The payment result is applied in its own transaction. Using the order ID as an idempotency key makes redelivery safe for a runtime that supports it. `@mekakucity/days` attempts each detached message once; if its handler fails, it discards the delivery's uncommitted work, releases the message's references, and does not retry.
+Orders are named by order ID so the payment gateway can find them in a later transaction. The authorization request leaves the outbox only after the checkout transaction commits. The payment result is applied in its own transaction. Using the order ID as an idempotency key makes redelivery safe for a runtime that supports it. `@mekakucity/days` attempts each detached message once: it marks the message done when its invocation ends, whether the handler succeeded or failed, and does not retry; a failed handler's uncommitted work is discarded.
 
 Use `orNull()` for optional lookups, `orThrow()` when a missing actor should fail with an optional custom error, and `orSpawn()` to create a missing named actor.
 

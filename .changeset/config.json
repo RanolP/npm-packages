@@ -2,7 +2,14 @@
   "$schema": "https://unpkg.com/@changesets/config@3.1.1/schema.json",
   "changelog": "@changesets/cli/changelog",
   "commit": false,
-  "fixed": [],
+  "fixed": [
+    [
+      "@mekakucity/days",
+      "@mekakucity/days-darwin-arm64",
+      "@mekakucity/days-linux-x64",
+      "@mekakucity/days-linux-arm64"
+    ]
+  ],
   "linked": [],
   "access": "restricted",
   "baseBranch": "main",

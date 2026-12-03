@@ -13,7 +13,7 @@ const nodeScheme = {
 
 export default defineConfig([
   {
-    entry: ["./src/index.ts", "./src/vitest-pool.ts", "./src/test-entry.ts"],
+    entry: ["./src/index.ts", "./src/vitest-pool.ts", "./src/test-entry.ts", "./src/binary.ts"],
     dts: { sourcemap: true },
     external: ["@mekakucity/actors", /^vitest(\/|$)/],
   },
