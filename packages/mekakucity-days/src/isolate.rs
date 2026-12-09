@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 pub(crate) enum Outcome {
     Completed(Value),
-    Failed(String),
+    Failed(String, Option<String>),
 }
 
 pub(crate) struct InvokeResult {
@@ -34,6 +34,14 @@ pub(crate) struct Isolate {
 impl Isolate {
     /// `connection` is the actor db the overlay lives in; `env` is the process.env the actor sees.
     pub(crate) async fn load(bundle: &str, connection: Rc<Connection>, env: HashMap<String, String>, external: External) -> Result<Self, AnyError> {
+        Self::load_bound(bundle,connection,env,external,None).await
+    }
+
+    pub(crate) async fn load_actor(bundle: &str, connection: Rc<Connection>, env: HashMap<String,String>, external: External, binding: invocation::ActorBinding) -> Result<Self,AnyError> {
+        Self::load_bound(bundle,connection,env,external,Some(binding)).await
+    }
+
+    async fn load_bound(bundle: &str, connection: Rc<Connection>, env: HashMap<String,String>, external: External, binding: Option<invocation::ActorBinding>) -> Result<Self,AnyError> {
         let mut extensions = vec![invocation::extension(), crate::process::extension(), modules::extension()];
         extensions.extend(crate::node::extensions());
         let wrappers = Rc::new(RefCell::new(HashMap::new()));
@@ -50,7 +58,12 @@ impl Isolate {
             state.put(shared.clone());
             state.put(NodeEnv(env));
             state.put(external);
-            fs_ops::install(&mut state, connection)
+            let overlay = fs_ops::install(&mut state, connection);
+            if let Some(binding) = binding {
+                binding.segment.borrow_mut().overlay = overlay.clone();
+                state.put(binding);
+            }
+            overlay
         };
         runtime.execute_script("<days_shim>", include_str!("shim.js"))?;
         // A bare deno_core runtime has no structuredClone, which @mekakucity/actors' state capture calls.
@@ -86,6 +99,12 @@ impl Isolate {
         self.overlay.clone()
     }
 
+    // U2 receives these V8 input bytes as __daysCreate's fourth argument.
+    pub(crate) fn set_actor_input(&mut self, input: &[u8]) -> Result<(),AnyError> {
+        self.runtime.execute_script("<actor_input>",format!("globalThis.__daysInput = new Uint8Array({});",serde_json::to_string(input)?))?;
+        Ok(())
+    }
+
     /// Builds the actor, restoring its @state from `snapshot` when one is stored.
     pub(crate) fn create(
         &mut self,
@@ -101,7 +120,7 @@ impl Isolate {
             global.set(scope, key.into(), value);
         }
         let create = format!(
-            "globalThis.__daysCreate({}, {}, globalThis.__daysSnapshot); delete globalThis.__daysSnapshot;",
+            "globalThis.__daysCreate({}, {}, globalThis.__daysSnapshot, globalThis.__daysInput); delete globalThis.__daysSnapshot;",
             serde_json::to_string(actor_type)?,
             serde_json::to_string(actor_id)?,
         );
@@ -148,11 +167,11 @@ impl Isolate {
         let mut receiver = invocation::begin(&self.shared, Start { db, id, seed, recorded, client });
         let outcome = match self.drive(&mut receiver, action, args).await {
             Ok(outcome) => outcome,
-            Err(error) => Outcome::Failed(error.to_string()),
+            Err(error) => Outcome::Failed(error.to_string(), None),
         };
         // A failure an op flagged wins even when user code swallowed the exception.
         let outcome = match invocation::failure(&self.shared) {
-            Some(reason) => Outcome::Failed(reason),
+            Some(reason) => Outcome::Failed(reason, None),
             None => outcome,
         };
         let buffered = invocation::finish(&self.shared);
@@ -166,32 +185,38 @@ impl Isolate {
         action: &str,
         args: &Value,
     ) -> Result<Outcome, AnyError> {
+        let args_expression = if let Some(bytes) = args.get("__daysSerializedArgs") {
+            format!("Deno.core.deserialize(new Uint8Array({bytes}))")
+        } else { serde_json::to_string(args)? };
+        let result_expression = if args.get("__daysSerializedArgs").is_some() {
+            "Array.from(Deno.core.serialize(value))"
+        } else { "value" };
         let expression = format!(
-            "globalThis.__daysResult = undefined; Promise.resolve(globalThis.__daysInvoke({}, {})).then(value => {{ globalThis.__daysResult = {{ ok: true, value }}; }}, error => {{ globalThis.__daysResult = {{ ok: false, error: String(error?.message ?? error) }}; }});",
+            "globalThis.__daysResult = undefined; Promise.resolve(globalThis.__daysInvoke({}, {})).then(value => {{ globalThis.__daysResult = {{ ok: true, value: {result_expression} }}; }}, error => {{ globalThis.__daysResult = {{ ok: false, error: String(error?.message ?? error), name: typeof error?.name === 'string' ? error.name : null }}; }});",
             serde_json::to_string(action)?,
-            serde_json::to_string(args)?,
+            args_expression,
         );
         self.runtime.execute_script("<invoke_actor>", expression)?;
         loop {
             // Drains microtasks; there are no async ops, so this returns as soon as JS is quiescent.
             self.runtime.run_event_loop(Default::default()).await?;
             if let Some(reason) = invocation::failure(&self.shared) {
-                return Ok(Outcome::Failed(reason));
+                return Ok(Outcome::Failed(reason, None));
             }
             let envelope = eval(&mut self.runtime, "globalThis.__daysResult ?? null".to_owned())?;
             if let Some(ok) = envelope.get("ok").and_then(Value::as_bool) {
                 if let Some(reason) = invocation::unconsumed(&self.shared) {
-                    return Ok(Outcome::Failed(reason));
+                    return Ok(Outcome::Failed(reason, None));
                 }
                 if ok {
                     return Ok(Outcome::Completed(envelope.get("value").cloned().unwrap_or(Value::Null)));
                 }
                 let message = envelope.get("error").and_then(Value::as_str).unwrap_or("Actor action failed");
-                return Ok(Outcome::Failed(message.to_owned()));
+                return Ok(Outcome::Failed(message.to_owned(), envelope.get("name").and_then(Value::as_str).map(str::to_owned)));
             }
             let event = match invocation::next_event(&self.shared, receiver).await {
                 Ok(event) => event,
-                Err(reason) => return Ok(Outcome::Failed(reason)),
+                Err(reason) => return Ok(Outcome::Failed(reason, None)),
             };
             self.runtime
                 .execute_script("<dispatch>", format!("globalThis.__kDispatch({event})"))?;
