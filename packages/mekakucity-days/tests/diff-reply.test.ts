@@ -1,6 +1,6 @@
 import { Actor, actor, action, state } from "@mekakucity/actors";
 import { describe, expect, it } from "vitest";
-import { InMemoryActorRuntime } from "../src/index.js";
+import { InMemoryActorRuntime } from "../src/in-memory.js";
 import { inMemoryActorRuntimeTestHooks } from "../src/testing.js";
 
 describe("@mekakucity/days diff replies", () => {

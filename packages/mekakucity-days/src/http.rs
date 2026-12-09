@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 
 pub(crate) async fn serve(address: SocketAddr, host: Arc<Host>) -> Result<(), AnyError> {
     let listener = TcpListener::bind(address).await?;
-    println!("katsudou listening on {}", listener.local_addr()?);
+    println!("days listening on {}", listener.local_addr()?);
     let router = Router::new()
         .route(
             "/apps/{app}/_actors/{actor_type}/{id}/{action}",

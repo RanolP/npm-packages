@@ -1,6 +1,6 @@
 import "@mekakucity/actors/polyfill";
 import { Actor, action, actor, state } from "@mekakucity/actors";
-import { createActorRuntime, describeActorTarget, type KatsudouActorRuntime } from "../../src/index.js";
+import { createActorRuntime, describeActorTarget, type DaysActorRuntime } from "../../src/index.js";
 
 let calls = 0;
 
@@ -21,15 +21,15 @@ class Counter extends Actor<Counter, Record<string, never>> {
   }
 }
 
-let runtime: KatsudouActorRuntime | undefined;
+let runtime: DaysActorRuntime | undefined;
 
 Object.assign(globalThis, {
-  __katsudouDescribe: describeActorTarget,
-  __katsudouCreate: (type: string, id: string): void => {
+  __daysDescribe: describeActorTarget,
+  __daysCreate: (type: string, id: string): void => {
     runtime = createActorRuntime(type, id);
   },
-  __katsudouInvoke: (actionName: string, args: unknown[]): Promise<unknown> => {
-    if (!runtime) throw new Error("Katsudou actor runtime has not been created");
+  __daysInvoke: (actionName: string, args: unknown[]): Promise<unknown> => {
+    if (!runtime) throw new Error("Days actor runtime has not been created");
     return runtime.invoke(actionName, args);
   },
 });
