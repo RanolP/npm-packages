@@ -244,7 +244,10 @@ impl Host {
         args: &[u8],
     ) -> WorkerResult<Vec<u8>> {
         let mut chain = self.db().chain(parent).map_err(|error| error.to_string())?;
-        chain.push((caller.1.clone(), caller.2.clone()));
+        // A root (a worker, not an actor) has no place in the chain.
+        if !caller.1.is_empty() {
+            chain.push((caller.1.clone(), caller.2.clone()));
+        }
         if chain
             .iter()
             .any(|target| target == &(actor_type.to_owned(), id.to_owned()))
@@ -291,6 +294,30 @@ impl Host {
             json!({"ok":false,"error":{"name":name,"message":message}})
         })
         .map_err(|error| error.to_string())
+    }
+
+    /// A days root transaction (a worker request) stages a detached send under its own id and app.
+    pub(crate) fn stage_root_detached(
+        &self,
+        root: &str,
+        seq: u64,
+        target: (&str, &str, &str),
+        args: &[u8],
+        due_ms: f64,
+        after_ms: Option<f64>,
+        app: &str,
+    ) -> Result<(), String> {
+        self.db()
+            .stage_detached(root, seq, target.0, target.1, target.2, args, due_ms, after_ms, app)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The root transaction ended: its staged sends become ready, or die with it.
+    pub(crate) fn finish_root(&self, root: &str, ok: bool) {
+        if let Err(error) = self.db().finish_root(root, ok) {
+            eprintln!("finish root failed: {error}");
+        }
+        self.wake_detached();
     }
 
     pub(crate) fn wake_detached(&self) {

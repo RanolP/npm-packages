@@ -23,7 +23,7 @@ impl Fixture {
             std::fs::copy(&bundle, worker_dir.join("index.js")).unwrap();
             Server::spawn_bundle(
                 &data,
-                &["--worker", &format!("web={}", worker_dir.display())],
+                &["--worker", &format!("demo={}", worker_dir.display())],
                 &bundle,
             )
         } else {
@@ -317,16 +317,44 @@ fn uncaught_reentrancy_reaches_caller() {
     );
 }
 
+// A worker request is a root transaction: it spawns, calls and sends to actors outside any actor.
+#[test]
+fn worker_calls_actor_as_root() {
+    let fixture = Fixture::new("root", true);
+    let added = fixture.server.get("/apps/demo/root/add?n=5");
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.body, "5");
+    // A detached send staged by a committed root runs after the request finishes.
+    assert_eq!(fixture.server.get("/apps/demo/root/send?n=7").body, "sent");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let read = fixture.server.get("/apps/demo/root/read");
+        if read.body == "12" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "ledger stayed at {}, expected 12", read.body);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // A root that throws discards its staged sends.
+    // Actor ops after the response (in waitUntil) are rejected, so the ledger does not change.
+    assert_eq!(fixture.server.get("/apps/demo/root/late").status, 200);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.server.get("/apps/demo/root/read").body, "12");
+    assert_ne!(fixture.server.get("/apps/demo/root/fail").status, 200);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.server.get("/apps/demo/root/read").body, "12");
+}
+
 // Regression: enabling worker fetches must leave actor invocations available in the same host process.
 #[test]
 fn worker_and_actor_same_process() {
     let fixture = Fixture::new("worker", true);
-    let response = fixture.server.get("/apps/web/health");
+    let response = fixture.server.get("/apps/demo/health");
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(response.body, "actor fixture worker");
     assert_eq!(
         fixture.call("Room", "root", "tick", json!([])),
         json!({"count":1,"calls":1})
     );
-    assert_eq!(fixture.server.get("/apps/web/health").status, 200);
+    assert_eq!(fixture.server.get("/apps/demo/health").status, 200);
 }
