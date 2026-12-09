@@ -1,4 +1,4 @@
-//! End-to-end checks: child processes are journaled external ops.
+//! End-to-end checks: addons and child processes are journaled external ops.
 //! Run with `pnpm run e2e`; each check prints expected vs actual.
 mod common;
 
@@ -121,6 +121,25 @@ fn call(server: &Server, id: &str, action: &str, body: &str) -> (u16, String) {
     (response.status, response.body)
 }
 
+fn native_runs(server: &Server) -> u64 {
+    let stats: Value = serde_json::from_str(&server.get("/_debug/stats").body).unwrap();
+    stats["nativeRuns"].as_u64().expect("nativeRuns in /_debug/stats")
+}
+
+/// Waits until the native calls of a running action stop growing, i.e. it is inside its timer.
+fn wait_for_native_calls(server: &Server) -> u64 {
+    wait_until("native calls to start", 30, || native_runs(server) > 0);
+    let mut last = 0;
+    wait_until("native calls to settle", 30, || {
+        let now = native_runs(server);
+        let settled = now == last;
+        last = now;
+        thread::sleep(Duration::from_millis(150));
+        settled
+    });
+    last
+}
+
 fn sha_of(body: &str) -> String {
     let value: Value = serde_json::from_str(body).unwrap();
     value["sha256"].as_str().unwrap().to_owned()
@@ -187,6 +206,58 @@ fn c_completed_process_is_not_rerun_on_replay() {
     check("c) recovery count", "1", &done["recoveryCount"].to_string());
     check("c) stdout equals the first run", &first, &done["response"]["body"].to_string());
     check("c) spawn log still shows one spawn for the killed run", "2", &sandbox.spawns().len().to_string());
+}
+
+fn node_reference() -> String {
+    let home = std::env::var("HOME").unwrap();
+    let node = format!("{home}/.local/share/mise/installs/node/24.22.1/bin/node");
+    let out = Command::new(node)
+        .arg("fixtures/external/run-in-node.mjs")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run node");
+    assert!(out.status.success(), "node reference failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn d_usearch_through_a_static_import_matches_node() {
+    let sandbox = Sandbox::new("d");
+    let server = sandbox.spawn();
+    let (status, body) = call(&server, "d1", "vector", "[]");
+    check("d) status", "200", &status.to_string());
+    check("d) ids equal node 24.22.1", &node_reference(), &body);
+}
+
+#[test]
+fn e_vector_replay_runs_no_native_call() {
+    let sandbox = Sandbox::new("e");
+    let mut server = sandbox.spawn();
+    start_action(&server, "e1", "vectorThenTimer", "[]", "k-e");
+    let live = wait_for_native_calls(&server);
+    check("e) native calls ran live", "true", &(live > 0).to_string());
+    server.kill();
+
+    let server = sandbox.spawn();
+    let done = finished(&server, "k-e");
+    check("e) status", "completed", done["status"].as_str().unwrap());
+    check("e) result equals node", &node_reference(), &done["response"]["body"].to_string());
+    check("e) native calls re-run on replay", "0", &native_runs(&server).to_string());
+}
+
+#[test]
+fn f_native_handle_from_replay_is_dead() {
+    let sandbox = Sandbox::new("f");
+    let mut server = sandbox.spawn();
+    start_action(&server, "f1", "vectorDead", "[]", "k-f");
+    wait_for_native_calls(&server);
+    server.kill();
+
+    let server = sandbox.spawn();
+    let done = finished(&server, "k-f");
+    check("f) status", "failed", done["status"].as_str().unwrap());
+    let reason = done["failureReason"].as_str().unwrap();
+    check("f) reason names the dead handle", "true", &reason.contains("native handle from replay used after resume").to_string());
 }
 
 #[test]

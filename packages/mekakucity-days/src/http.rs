@@ -62,6 +62,7 @@ async fn live_actors(State(host): State<Arc<Host>>) -> Json<serde_json::Value> {
 
 async fn stats() -> Json<serde_json::Value> {
     Json(serde_json::json!({
+        "nativeRuns": crate::napi::call::NATIVE_RUNS.load(std::sync::atomic::Ordering::Relaxed),
         "durableCommits": crate::intent::DURABLE_COMMITS.load(std::sync::atomic::Ordering::Relaxed),
     }))
 }

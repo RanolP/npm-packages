@@ -77,6 +77,8 @@ pub(crate) struct Ctx {
     pub(crate) procs: HashMap<u64, ProcState>,
     client: Client,
     failure: Option<String>,
+    /// Depth of native callbacks currently running; journaled ops are refused inside them.
+    native_depth: u32,
     pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -91,6 +93,53 @@ impl Drop for Ctx {
 }
 
 pub(crate) type Shared = Rc<RefCell<Option<Ctx>>>;
+
+pub(crate) enum NativeStep {
+    /// The journal holds this call's result; native code does not run.
+    Replayed { result: String, blob: Vec<u8> },
+    /// Run the native callback; `intent` is the journal seq of the intent (0: outside an action, not journaled).
+    Live { intent: u64 },
+}
+
+/// Starts one JS->native call as an external op (see napi/call.rs).
+pub(crate) fn native_begin(host: &Shared, name: &str, hash: String, dead: bool) -> Result<NativeStep, String> {
+    let mut guard = host.borrow_mut();
+    let Some(ctx) = guard.as_mut() else { return Ok(NativeStep::Live { intent: 0 }) };
+    if ctx.native_depth > 0 {
+        return Ok(NativeStep::Live { intent: 0 });
+    }
+    let result = ctx.native_begin(name, hash, dead);
+    if let Err(message) = &result {
+        ctx.failure.get_or_insert_with(|| message.clone());
+    }
+    result
+}
+
+pub(crate) fn native_end(host: &Shared, intent: u64, result: String, blob: Vec<u8>) -> Result<(), String> {
+    if intent == 0 {
+        return Ok(());
+    }
+    let mut guard = host.borrow_mut();
+    let Some(ctx) = guard.as_mut() else { return Ok(()) };
+    ctx.journal.append("napi_result", intent.to_string(), Some(result), blob);
+    let result = ctx.flush(true);
+    if let Err(message) = &result {
+        ctx.failure.get_or_insert_with(|| message.clone());
+    }
+    result
+}
+
+pub(crate) fn native_enter(host: &Shared) {
+    if let Some(ctx) = host.borrow_mut().as_mut() {
+        ctx.native_depth += 1;
+    }
+}
+
+pub(crate) fn native_leave(host: &Shared) {
+    if let Some(ctx) = host.borrow_mut().as_mut() {
+        ctx.native_depth = ctx.native_depth.saturating_sub(1);
+    }
+}
 
 fn live_clock(kind: &str) -> f64 {
     if kind == "perf" {
@@ -122,6 +171,24 @@ impl Ctx {
                 let value = live_clock(kind);
                 self.journal.append("clock", hash, Some(value.to_string()), Vec::new());
                 Ok(value)
+            }
+        }
+    }
+
+    fn native_begin(&mut self, name: &str, hash: String, dead: bool) -> Result<NativeStep, String> {
+        match self.journal.begin("napi_call", &hash)? {
+            Step::Replayed(entry) => match self.journal.begin("napi_result", &entry.seq.to_string())? {
+                Step::Replayed(result) => Ok(NativeStep::Replayed { result: result.result.unwrap_or_default(), blob: result.blob }),
+                Step::Live => Err(format!("interrupted non-idempotent op napi:{name} at seq {}", entry.seq)),
+            },
+            Step::Live => {
+                // Replay has caught up: native code would run now, and it cannot use an object replay stood in for.
+                if dead {
+                    return Err("native handle from replay used after resume".to_owned());
+                }
+                let intent = self.journal.append("napi_call", hash, Some(name.to_owned()), Vec::new());
+                self.flush(true)?;
+                Ok(NativeStep::Live { intent })
             }
         }
     }
@@ -311,7 +378,11 @@ pub(crate) fn with_ctx<T>(
     let mut guard = shared.borrow_mut();
     let result = match guard.as_mut() {
         Some(ctx) => {
-            let result = run(ctx);
+            let result = if ctx.native_depth > 0 {
+                Err("journaled op inside native callback".to_owned())
+            } else {
+                run(ctx)
+            };
             if let Err(message) = &result {
                 // User code may swallow the exception; the invocation still fails.
                 ctx.failure.get_or_insert_with(|| message.clone());
@@ -455,6 +526,7 @@ pub(crate) fn begin(shared: &Shared, start: Start) -> mpsc::UnboundedReceiver<Do
         procs: HashMap::new(),
         client: start.client,
         failure: None,
+        native_depth: 0,
         tasks: Vec::new(),
     });
     receiver

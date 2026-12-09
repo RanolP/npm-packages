@@ -48,7 +48,7 @@ export default defineConfig([
     target: "es2022",
     dts: false,
     sourcemap: false,
-    external: [/^node:/],
+    external: [/^node:/, "usearch"],
     noExternal: [/@mekakucity\/actors/],
     plugins: [nodeScheme],
   },
