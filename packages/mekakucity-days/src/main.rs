@@ -1,8 +1,16 @@
 mod actor;
 mod describe;
+mod external;
 mod host;
 mod http;
+mod intent;
+mod invocation;
 mod isolate;
+mod journal;
+mod modules;
+mod node;
+mod process;
+mod store;
 
 use crate::host::Host;
 use std::collections::HashMap;
@@ -10,20 +18,43 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::time::Duration;
 
 pub(crate) type AnyError = Box<dyn Error + Send + Sync>;
 
-fn arguments() -> Result<(SocketAddr, HashMap<String, String>), AnyError> {
+struct Arguments {
+    listen: SocketAddr,
+    apps: HashMap<String, String>,
+    env: HashMap<String, HashMap<String, String>>,
+    data_dir: PathBuf,
+    idle: Duration,
+    modules: HashMap<String, PathBuf>,
+    path_allow: Vec<PathBuf>,
+}
+
+fn arguments() -> Result<Arguments, AnyError> {
+    let mut data_dir = None;
+    let mut idle = Duration::from_millis(30_000);
     let mut listen = "127.0.0.1:8787".parse()?;
     let mut apps = HashMap::new();
+    let mut env: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut modules: HashMap<String, PathBuf> = HashMap::new();
+    let mut path_allow: Vec<PathBuf> = Vec::new();
     let mut args = env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--listen" => {
                 let value = args.next().ok_or("--listen requires an address")?;
                 listen = value.parse()?;
+            }
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir requires a directory")?));
+            }
+            "--idle-ms" => {
+                let value = args.next().ok_or("--idle-ms requires milliseconds")?;
+                idle = Duration::from_millis(value.parse()?);
             }
             "--app" => {
                 let value = args.next().ok_or("--app requires APP_ID=BUNDLE_PATH")?;
@@ -32,22 +63,47 @@ fn arguments() -> Result<(SocketAddr, HashMap<String, String>), AnyError> {
                     .ok_or("--app requires APP_ID=BUNDLE_PATH")?;
                 apps.insert(app_id.to_owned(), fs::read_to_string(bundle_path)?);
             }
+            "--env" => {
+                let value = args.next().ok_or("--env requires APP_ID=KEY=VALUE")?;
+                let (app_id, assignment) = value.split_once('=').ok_or("--env requires APP_ID=KEY=VALUE")?;
+                let (name, text) = assignment.split_once('=').ok_or("--env requires APP_ID=KEY=VALUE")?;
+                env.entry(app_id.to_owned()).or_default().insert(name.to_owned(), text.to_owned());
+            }
+            "--modules" => {
+                let value = args.next().ok_or("--modules requires APP_ID=DIR")?;
+                let (app_id, dir) = value.split_once('=').ok_or("--modules requires APP_ID=DIR")?;
+                modules.insert(app_id.to_owned(), PathBuf::from(dir));
+            }
+            "--path-allow" => {
+                path_allow.push(PathBuf::from(args.next().ok_or("--path-allow requires a directory")?));
+            }
             _ => return Err(format!("unknown argument {argument}").into()),
         }
     }
     if apps.is_empty() {
         return Err("at least one --app APP_ID=BUNDLE_PATH is required".into());
     }
-    Ok((listen, apps))
+    let Some(data_dir) = data_dir else {
+        return Err("--data-dir DIR is required".into());
+    };
+    if let Some(unknown) = env.keys().find(|app_id| !apps.contains_key(*app_id)) {
+        return Err(format!("--env names unknown app {unknown}").into());
+    }
+    if let Some(unknown) = modules.keys().find(|app_id| !apps.contains_key(*app_id)) {
+        return Err(format!("--modules names unknown app {unknown}").into());
+    }
+    Ok(Arguments { listen, apps, env, data_dir, idle, modules, path_allow })
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), AnyError> {
-    let (address, apps) = arguments()?;
-    let host = Arc::new(Host {
-        apps,
-        describe_workers: Mutex::new(HashMap::new()),
-        workers: Mutex::new(HashMap::new()),
-    });
+    let Arguments { listen: address, apps, env, data_dir, idle, modules, path_allow } = arguments()?;
+    fs::create_dir_all(&data_dir)?;
+    let mut host = Host::new(apps, data_dir.clone(), idle)?;
+    host.env = env;
+    host.modules = modules;
+    host.path_allow = path_allow;
+    let host = Arc::new(host);
+    host.recover().await?;
     http::serve(address, host).await
 }
