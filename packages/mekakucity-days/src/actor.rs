@@ -1,30 +1,56 @@
 use crate::AnyError;
-use crate::isolate::Isolate;
-use serde_json::Value;
+use crate::external::External;
+use crate::host::Host;
+use crate::intent::{IntentDb, Invocation};
+use crate::isolate::{Isolate, Outcome};
+use crate::journal::{hash_parts, hex};
+use crate::store::{Store, file_safe};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use tokio::sync::{mpsc, oneshot};
 
 type WorkerResult<T> = Result<T, String>;
 
+pub(crate) type ActorKey = (String, String, String);
+
+/// What the caller answers with: the invocation's stored response.
+pub(crate) struct Finished {
+    pub(crate) status: u16,
+    pub(crate) body: Value,
+}
+
 pub(crate) struct ActorCommand {
-    action: String,
-    args: Value,
-    reply: oneshot::Sender<WorkerResult<Value>>,
+    invocation: Invocation,
+    reply: oneshot::Sender<Finished>,
 }
 
 #[derive(Clone)]
 pub(crate) struct ActorWorker {
     sender: mpsc::UnboundedSender<ActorCommand>,
+    /// Last committed version; 0 until the isolate has loaded.
+    pub(crate) version: Arc<AtomicU64>,
+}
+
+pub(crate) fn store_path(data_dir: &std::path::Path, key: &ActorKey) -> PathBuf {
+    data_dir
+        .join(file_safe(&key.0))
+        .join(file_safe(&key.1))
+        .join(format!("{}.db", file_safe(&key.2)))
 }
 
 impl ActorWorker {
-    pub(crate) fn spawn(
-        bundle: String,
-        actor_type: String,
-        actor_id: String,
-    ) -> Result<Self, AnyError> {
+    /// One OS thread per actor isolate: a V8 isolate is bound to its thread, and a thread that
+    /// blocks in SQLite or JS stalls only its own actor.
+    pub(crate) fn spawn(host: Arc<Host>, key: ActorKey, bundle: String) -> Result<Self, AnyError> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let thread_name = format!("days-{actor_type}-{actor_id}");
+        let version = Arc::new(AtomicU64::new(0));
+        let thread_name = format!("days-{}-{}", key.1, key.2);
+        let worker_version = version.clone();
         thread::Builder::new().name(thread_name).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -33,56 +59,221 @@ impl ActorWorker {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     eprintln!("actor worker runtime error: {error}");
+                    host.workers.blocking_lock().remove(&key);
                     return;
                 }
             };
-            runtime.block_on(run_actor_worker(bundle, actor_type, actor_id, receiver));
+            runtime.block_on(run_actor_worker(host, key, bundle, worker_version, receiver));
         })?;
-        Ok(Self { sender })
+        Ok(Self { sender, version })
     }
 
-    pub(crate) async fn invoke(&self, action: &str, args: Value) -> WorkerResult<Value> {
+    /// Enqueues without awaiting. The host calls this while holding its worker map lock, which is
+    /// what keeps a command from landing on a worker that is unloading for idleness.
+    pub(crate) fn submit(&self, invocation: Invocation) -> WorkerResult<oneshot::Receiver<Finished>> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(ActorCommand {
-                action: action.to_owned(),
-                args,
-                reply,
-            })
+            .send(ActorCommand { invocation, reply })
             .map_err(|_| "actor worker stopped".to_owned())?;
-        response
-            .await
-            .map_err(|_| "actor worker dropped its response".to_owned())?
+        Ok(response)
     }
 }
 
-pub(crate) async fn run_actor_worker(
+struct Live {
+    isolate: Isolate,
+    store: Store,
+    committed: Vec<u8>,
+    version: u64,
+}
+
+impl Live {
+    async fn open(bundle: &str, key: &ActorKey, path: &std::path::Path, env: HashMap<String, String>, external: External) -> Result<Self, AnyError> {
+        let store = Store::open(path)?;
+        let stored = store.load()?;
+        let mut isolate = Isolate::load(bundle, store.connection(), env, external).await?;
+        let (version, committed) = match &stored {
+            Some(stored) => (stored.version, stored.snapshot.clone()),
+            None => (0, Vec::new()),
+        };
+        isolate.create(&key.1, &key.2, stored.map(|stored| stored.snapshot))?;
+        Ok(Self {
+            isolate,
+            store,
+            committed,
+            version,
+        })
+    }
+
+    /// Discards the action's file writes; called before the isolate is dropped on a failure, so no
+    /// hot journal outlives the action.
+    fn rollback(&mut self) {
+        self.store.rollback(&self.isolate.overlay());
+    }
+}
+
+pub(crate) fn bundle_digest(bundle: &str) -> String {
+    hex(&sha2::Sha256::digest(bundle.as_bytes()))
+}
+
+use sha2::Digest;
+
+async fn run_actor_worker(
+    host: Arc<Host>,
+    key: ActorKey,
     bundle: String,
-    actor_type: String,
-    actor_id: String,
+    version: Arc<AtomicU64>,
     mut receiver: mpsc::UnboundedReceiver<ActorCommand>,
 ) {
-    let mut isolate = Isolate::load(&bundle).map_err(|error| error.to_string());
-    let mut created = false;
-    while let Some(command) = receiver.recv().await {
-        let result = match &mut isolate {
-            Ok(isolate) => {
-                if !created {
-                    match isolate.create(&actor_type, &actor_id) {
-                        Ok(()) => created = true,
-                        Err(error) => {
-                            let _ = command.reply.send(Err(error.to_string()));
-                            continue;
-                        }
+    let path = store_path(&host.data_dir, &key);
+    let db = match IntentDb::open(&host.intent_path()) {
+        Ok(db) => Rc::new(db),
+        Err(error) => {
+            eprintln!("actor worker cannot open intent.db: {error}");
+            host.workers.lock().await.remove(&key);
+            return;
+        }
+    };
+    let digest = bundle_digest(&bundle);
+    let env = host.env.get(&key.0).cloned().unwrap_or_default();
+    // Scratch is a sibling of the actor db and is not durable state: it is recreated empty if lost.
+    let scratch = path.with_extension("scratch");
+    if let Err(error) = std::fs::create_dir_all(&scratch) {
+        eprintln!("actor worker cannot create scratch dir {}: {error}", scratch.display());
+    }
+    let external = External::new(host.modules.get(&key.0).map(PathBuf::as_path), &host.path_allow, Some(scratch));
+    let mut live: Option<Live> = None;
+    loop {
+        let command = match tokio::time::timeout(host.idle, receiver.recv()).await {
+            Ok(Some(command)) => command,
+            Ok(None) => return,
+            Err(_) => {
+                let mut workers = host.workers.lock().await;
+                match receiver.try_recv() {
+                    Ok(command) => command,
+                    Err(_) => {
+                        // Drop the isolate before leaving the registry so a listing never shows a
+                        // missing actor whose isolate is still alive.
+                        drop(live.take());
+                        workers.remove(&key);
+                        return;
                     }
                 }
-                isolate
-                    .invoke(&command.action, command.args)
-                    .await
-                    .map_err(|error| error.to_string())
             }
-            Err(error) => Err(error.clone()),
         };
-        let _ = command.reply.send(result);
+        let finished = execute(&mut live, &db, &bundle, &digest, &key, &path, &version, command.invocation, &env, &external).await;
+        let _ = command.reply.send(finished);
     }
+}
+
+fn failed_response(reason: &str) -> Finished {
+    Finished {
+        status: 500,
+        body: json!({ "error": "actor action failed", "message": reason }),
+    }
+}
+
+fn fail(db: &IntentDb, id: &str, reason: &str) -> Finished {
+    let finished = failed_response(reason);
+    if let Err(error) = db.finish(id, "failed", Some(reason), Some((finished.status, &finished.body.to_string()))) {
+        eprintln!("invocation {id}: cannot record failure: {error}");
+    }
+    finished
+}
+
+/// One invocation: replays its journal, goes live past it, then flushes the response, commits
+/// @state with this invocation's id, and only then marks it completed.
+#[allow(clippy::too_many_arguments)]
+async fn execute(
+    live: &mut Option<Live>,
+    db: &Rc<IntentDb>,
+    bundle: &str,
+    digest: &str,
+    key: &ActorKey,
+    path: &std::path::Path,
+    version: &AtomicU64,
+    invocation: Invocation,
+    env: &HashMap<String, String>,
+    external: &External,
+) -> Finished {
+    let id = invocation.id.clone();
+    if invocation.digest != digest {
+        return fail(db, &id, "bundle digest mismatch");
+    }
+    let Some(seed) = invocation.seed.as_deref().and_then(|seed| <[u8; 32]>::try_from(seed).ok()) else {
+        return fail(db, &id, "invocation has no seed");
+    };
+    let args: Value = serde_json::from_str(&invocation.args).unwrap_or(Value::Null);
+    let recorded = match db.load_journal(&id) {
+        Ok(recorded) => recorded,
+        Err(error) => return fail(db, &id, &format!("cannot read journal: {error}")),
+    };
+    if live.is_none() {
+        match Live::open(bundle, key, path, env.clone(), external.clone()).await {
+            Ok(opened) => {
+                version.store(opened.version, Ordering::Relaxed);
+                *live = Some(opened);
+            }
+            Err(error) => return fail(db, &id, &error.to_string()),
+        }
+    }
+    let Some(loaded) = live.as_mut() else {
+        return fail(db, &id, "actor isolate missing");
+    };
+    let result = loaded
+        .isolate
+        .invoke(&invocation.action, &args, db.clone(), id.clone(), seed, recorded)
+        .await;
+    match result.outcome {
+        Outcome::Completed(value) => match complete(loaded, db, &id, value.clone(), &result.buffered) {
+            Ok(()) => {
+                version.store(loaded.version, Ordering::Relaxed);
+                // Every invocation runs in a fresh isolate built from committed state.
+                *live = None;
+                Finished { status: 200, body: value }
+            }
+            Err(error) => {
+                loaded.rollback();
+                *live = None;
+                fail(db, &id, &error.to_string())
+            }
+        },
+        Outcome::Failed(reason) => {
+            // The isolate may hold uncommitted @state; the next request rebuilds it from the store.
+            loaded.rollback();
+            *live = None;
+            fail(db, &id, &reason)
+        }
+    }
+}
+
+fn complete(
+    loaded: &mut Live,
+    db: &IntentDb,
+    id: &str,
+    value: Value,
+    buffered: &[crate::journal::Entry],
+) -> Result<(), AnyError> {
+    let snapshot = loaded.isolate.capture()?;
+    // Durable response first: once the actor db commits, a crash before the status update is
+    // recovered from last_invocation_id and this stored response.
+    db.append(id, buffered, Some((200, &value.to_string())), true)?;
+    let overlay = loaded.isolate.overlay();
+    // The commit also finishes the overlay transaction, so a touched overlay commits even when @state is unchanged.
+    let touched = overlay.borrow().touched();
+    if snapshot != loaded.committed || touched {
+        loaded.store.commit(&overlay, loaded.version + 1, &snapshot, id)?;
+        loaded.version += 1;
+        loaded.committed = snapshot;
+    }
+    // State is committed: a failed status write must not turn into a 500 that invites a second
+    // apply. The row stays pending with its response, and startup reconciles it via last_invocation_id.
+    if let Err(error) = db.finish(id, "completed", None, None) {
+        eprintln!("invocation {id}: committed but status not recorded: {error}");
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn unused_hash() -> String {
+    hash_parts(&[])
 }
