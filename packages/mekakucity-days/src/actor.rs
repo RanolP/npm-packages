@@ -24,7 +24,7 @@ impl ActorWorker {
         actor_id: String,
     ) -> Result<Self, AnyError> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let thread_name = format!("katsudou-{actor_type}-{actor_id}");
+        let thread_name = format!("days-{actor_type}-{actor_id}");
         thread::Builder::new().name(thread_name).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()

@@ -20,7 +20,7 @@ impl DescribeWorker {
     pub(crate) fn spawn(app_id: String, bundle: String) -> Result<Self, AnyError> {
         let (sender, receiver) = mpsc::unbounded_channel();
         thread::Builder::new()
-            .name(format!("katsudou-describe-{app_id}"))
+            .name(format!("days-describe-{app_id}"))
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
