@@ -65,18 +65,12 @@ importers:
       '@mekakucity/actors':
         specifier: workspace:*
         version: link:../mekakucity-actors
-      '@mekakucity/verify':
-        specifier: workspace:*
-        version: link:../mekakucity-verify
       '@types/node':
         specifier: ^24.0.1
         version: 24.0.1
       csv-parse:
         specifier: ^7.0.3
         version: 7.0.3
-      effect:
-        specifier: ^4.0.5
-        version: 4.0.5
       tsdown:
         specifier: ^0.12.7
         version: 0.12.7(typescript@5.8.3)
@@ -92,6 +86,22 @@ importers:
       vitest:
         specifier: 4.1.12
         version: 4.1.12(@types/node@24.0.1)(vite@6.3.5(@types/node@24.0.1)(jiti@2.6.1))
+    optionalDependencies:
+      '@mekakucity/days-darwin-arm64':
+        specifier: workspace:*
+        version: link:../mekakucity-days-darwin-arm64
+      '@mekakucity/days-linux-arm64':
+        specifier: workspace:*
+        version: link:../mekakucity-days-linux-arm64
+      '@mekakucity/days-linux-x64':
+        specifier: workspace:*
+        version: link:../mekakucity-days-linux-x64
+
+  packages/mekakucity-days-darwin-arm64: {}
+
+  packages/mekakucity-days-linux-arm64: {}
+
+  packages/mekakucity-days-linux-x64: {}
 
   packages/mekakucity-durable-object:
     devDependencies:

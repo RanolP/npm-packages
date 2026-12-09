@@ -1,6 +1,6 @@
 # Test runner (design draft)
 
-Status: steps 1-4 are built (2026-12-03); step 5 is not.
+Status: steps 1-5 are built (2026-12-03).
 
 Open contract gaps found by the step 4 suite (`fixtures/conformance`):
 - An anonymous actor returned from a root and held by nothing is not collected; this needs holder counting (`ref-lifecycle.test.ts`, `test.fails`).

@@ -1,0 +1,23 @@
+{
+  "name": "@mekakucity/days-linux-arm64",
+  "version": "0.5.0",
+  "description": "Prebuilt days host binary for linux-arm64",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RanolP/npm-packages",
+    "directory": "packages/mekakucity-days-linux-arm64"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "days"
+  ]
+}
