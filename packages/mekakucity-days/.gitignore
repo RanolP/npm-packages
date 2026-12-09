@@ -14,3 +14,7 @@ src/node/ported/winerror.rs
 src/node/ported/preview.rs
 src/node/ported/url.rs
 src/node/ported/zlib.rs
+src/napi/util.rs
+src/napi/value.rs
+src/napi/function.rs
+src/napi/js_native_api.rs

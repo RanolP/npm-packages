@@ -1,0 +1,15 @@
+--- a/src/napi/value.rs
++++ b/src/napi/value.rs
+@@ -1,4 +1,4 @@
+-// Copyright 2018-2026 the Deno authors. MIT license.
++// Ported from denoland/deno ext/napi/value.rs @ 15e499e04b45 (MIT). Trimmed for days: no uv, async work, threadsafe functions, external strings, permissions.
+ 
+ use std::mem::transmute;
+ use std::ops::Deref;
+@@ -67,4 +67,4 @@
+     }
+     .dst
+   };
+-};
++};
+\ No newline at end of file

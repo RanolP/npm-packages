@@ -9,9 +9,10 @@
     "ext/io",
     "ext/fs",
     "ext/crypto",
-    "ext/fetch"
+    "ext/fetch",
+    "ext/napi"
   ],
-  "sha256": "9e85375b7c8f66e6627a8457391cbb558d5d69502e9190527748290a3f8f3f27",
+  "sha256": "7aaf8907db146751bb9402de976579a393ef02cbdc7b8a27875374c8289bb30e",
   "digestFormat": "SHA-256 of sorted UTF-8 relative paths, NUL, decimal byte length, NUL, then raw contents (files under directories only)",
   "patches": [
     {
@@ -58,6 +59,34 @@
       ],
       "output": "src/node/ported/zlib.rs",
       "patch": "patches/ext/node/ops/zlib/mod.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/napi/util.rs"
+      ],
+      "output": "src/napi/util.rs",
+      "patch": "patches/ext/napi/util.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/napi/value.rs"
+      ],
+      "output": "src/napi/value.rs",
+      "patch": "patches/ext/napi/value.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/napi/function.rs"
+      ],
+      "output": "src/napi/function.rs",
+      "patch": "patches/ext/napi/function.rs.patch"
+    },
+    {
+      "sources": [
+        "ext/napi/js_native_api.rs"
+      ],
+      "output": "src/napi/js_native_api.rs",
+      "patch": "patches/ext/napi/js_native_api.rs.patch"
     }
   ]
 }

@@ -418,6 +418,7 @@ dependencies = [
  "hyper-util",
  "idna",
  "libc",
+ "libloading",
  "libz-sys",
  "log",
  "md-5",

@@ -42,6 +42,7 @@
     "effect": "^4.0.5",
     "tsdown": "^0.12.7",
     "typescript": "catalog:",
+    "usearch": "2.26.5",
     "uuid": "^14.0.3",
     "vitest": "^4.1.0"
   },

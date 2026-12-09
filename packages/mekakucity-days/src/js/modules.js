@@ -1,5 +1,5 @@
 // The CommonJS side of --modules. Runs once at isolate load when a modules directory is configured. File access goes
-// through op_k_mod_* (read-only, confined to the module roots). Static
+// through op_k_mod_* (read-only, confined to the module roots); native addons through op_k_napi_open. Static
 // imports of a bare package get an ESM wrapper over the exports this loader computes (see modules.rs).
 (() => {
   const core = Deno.core;
@@ -22,8 +22,8 @@
   };
   const stat = (path) => ops.op_k_mod_stat(path);
   const tryFile = (path) => (stat(path) === 1 ? ops.op_k_mod_realpath(path) : null);
-  const tryIndex = (path) => tryFile(path + "/index.js") ?? tryFile(path + "/index.json");
-  const tryExt = (path) => tryFile(path) ?? tryFile(path + ".js") ?? tryFile(path + ".json") ?? tryFile(path + ".cjs");
+  const tryIndex = (path) => tryFile(path + "/index.js") ?? tryFile(path + "/index.json") ?? tryFile(path + "/index.node");
+  const tryExt = (path) => tryFile(path) ?? tryFile(path + ".js") ?? tryFile(path + ".json") ?? tryFile(path + ".node") ?? tryFile(path + ".cjs");
   const readPackage = (dir) => (stat(dir + "/package.json") === 1 ? JSON.parse(ops.op_k_mod_read(dir + "/package.json")) : null);
   const tryDir = (path) => {
     if (stat(path) !== 2) return null;
@@ -113,6 +113,15 @@
     const namespace = core.createLazyLoader("node:" + name)();
     return namespace.default ?? namespace;
   };
+  const openNode = (filename) => ops.op_k_napi_open(
+    filename, globalThis, globalThis.Buffer.from, globalThis.reportError ?? ((error) => { console.error(error); }),
+  );
+  let dlopenReady = false;
+  const ensureDlopen = () => {
+    if (dlopenReady) return;
+    dlopenReady = true;
+    globalThis.process.dlopen = (module, filename) => { module.exports = openNode(filename); };
+  };
 
   const makeRequire = (parent) => {
     const dir = parent.path;
@@ -135,6 +144,9 @@
     try {
       if (filename.endsWith(".json")) {
         module.exports = JSON.parse(ops.op_k_mod_read(filename));
+      } else if (filename.endsWith(".node")) {
+        ensureDlopen();
+        globalThis.process.dlopen(module, filename);
       } else {
         let source = ops.op_k_mod_read(filename);
         if (source.startsWith("#!")) source = "//" + source;
