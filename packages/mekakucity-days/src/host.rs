@@ -25,11 +25,21 @@ pub(crate) struct Host {
     pub(crate) apps: HashMap<String, String>,
     /// sha256 of each app's bundle; every invocation pins its app's digest.
     pub(crate) digests: HashMap<String, String>,
+    /// The base directory: where snapshots live and where storage forks are made.
     pub(crate) data_dir: PathBuf,
+    /// The directory storage is read from and written to; a fork moves it away from the base.
+    active: StdMutex<PathBuf>,
+    /// Open forks as (fork directory, directory it was forked from), innermost last.
+    forks: StdMutex<Vec<(PathBuf, PathBuf)>>,
+    /// Whether the storage fork ops are enabled (--test-mode).
+    pub(crate) test_mode: bool,
     /// An actor isolate with no request for this long is dropped.
     pub(crate) idle: Duration,
     pub(crate) describe_workers: Mutex<HashMap<String, DescribeWorker>>,
     pub(crate) workers: Mutex<HashMap<ActorKey, ActorWorker>>,
+    /// Held shared by a scheduler pass and exclusively by a storage swap, so a swap never lands
+    /// between a pass reading ready rows and finishing them.
+    storage_gate: tokio::sync::RwLock<()>,
     /// The host's own connection to intent.db; actor threads open theirs.
     pub(crate) intent: StdMutex<IntentDb>,
     /// process.env per app, from --env APP_ID=KEY=VALUE; an app without entries sees an empty env.
@@ -40,6 +50,39 @@ pub(crate) struct Host {
     pub(crate) path_allow: Vec<PathBuf>,
     /// Cloudflare Worker apps, from --worker APP_ID=DIR.
     pub(crate) web: HashMap<String, crate::worker::WorkerApp>,
+}
+
+/// Copies intent.db and every actor store with its scratch dir. Workflow stores, snapshots and
+/// other forks are not storage a fork owns and stay out.
+fn copy_storage(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == "workflows" || name == "snapshots" || name.starts_with(".fork-") || name.starts_with("intent.db") {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &to.join(&*name))?;
+        }
+    }
+    std::fs::copy(from.join("intent.db"), to.join("intent.db"))?;
+    Ok(())
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 fn stored_response(invocation: &Invocation) -> (StatusCode, Value) {
@@ -77,10 +120,14 @@ impl Host {
             scheduler_started: std::sync::atomic::AtomicBool::new(false),
             apps,
             digests,
+            active: StdMutex::new(data_dir.clone()),
+            forks: StdMutex::new(Vec::new()),
+            test_mode: false,
             data_dir,
             idle,
             describe_workers: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
+            storage_gate: tokio::sync::RwLock::new(()),
             intent: StdMutex::new(intent),
             env: HashMap::new(),
             modules: HashMap::new(),
@@ -89,8 +136,77 @@ impl Host {
         })
     }
 
+    pub(crate) fn active_dir(&self) -> PathBuf {
+        self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
     pub(crate) fn intent_path(&self) -> PathBuf {
-        self.data_dir.join("intent.db")
+        self.active_dir().join("intent.db")
+    }
+
+    pub(crate) async fn fork_storage(self: &Arc<Self>) -> WorkerResult<()> {
+        self.swap_storage(true).await
+    }
+
+    pub(crate) async fn drop_storage_fork(self: &Arc<Self>) -> WorkerResult<()> {
+        self.swap_storage(false).await
+    }
+
+    /// Forks the active storage into a copy and switches to it, or drops the innermost copy and
+    /// switches back. Every actor worker is unloaded first so no SQLite handle spans the swap.
+    async fn swap_storage(self: &Arc<Self>, fork: bool) -> WorkerResult<()> {
+        let _gate = self.storage_gate.write().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while crate::actor::RUNNING.load(Ordering::SeqCst) > 0 {
+            if std::time::Instant::now() >= deadline {
+                return Err("storage fork: invocations still running".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut workers = self.workers.lock().await;
+        let acks: Vec<_> = workers.values().filter_map(ActorWorker::unload).collect();
+        for ack in acks {
+            let _ = ack.await;
+        }
+        workers.clear();
+        let swapped = self.swap_dirs(fork);
+        drop(workers);
+        self.wake_detached();
+        swapped
+    }
+
+    fn swap_dirs(&self, fork: bool) -> WorkerResult<()> {
+        let failed = |error: AnyError| format!("storage fork: {error}");
+        let current = self.active_dir();
+        self.db().checkpoint().map_err(failed)?;
+        let mut forks = self.forks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (next, entry) = if fork {
+            static FORK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let next = self.data_dir.join(format!(
+                ".fork-{}-{}",
+                std::process::id(),
+                FORK_SEQ.fetch_add(1, Ordering::SeqCst)
+            ));
+            // create_dir fails on an existing name, so a fork never merges into another's files.
+            std::fs::create_dir(&next).map_err(|error| failed(error.into()))?;
+            copy_storage(&current, &next).map_err(|error| failed(error.into()))?;
+            (next.clone(), Some((next, current)))
+        } else {
+            let (_, parent) = forks.last().cloned().ok_or("storage fork: no fork to drop")?;
+            (parent, None)
+        };
+        let reopened = IntentDb::open(&next.join("intent.db")).map_err(failed)?;
+        *self.db() = reopened;
+        *self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        match entry {
+            Some(entry) => forks.push(entry),
+            None => {
+                if let Some((dropped, _)) = forks.pop() {
+                    let _ = std::fs::remove_dir_all(&dropped);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, IntentDb> {
@@ -206,7 +322,7 @@ impl Host {
     ) -> WorkerResult<Vec<u8>> {
         self.check_actor(app, actor_type, id)?;
         let path = store_path(
-            &self.data_dir,
+            &self.active_dir(),
             &(app.to_owned(), actor_type.to_owned(), id.to_owned()),
         );
         if !path.is_file() {
@@ -256,7 +372,7 @@ impl Host {
         }
         self.check_actor(&caller.0, actor_type, id)?;
         if !store_path(
-            &self.data_dir,
+            &self.active_dir(),
             &(caller.0.clone(), actor_type.to_owned(), id.to_owned()),
         )
         .is_file()
@@ -334,6 +450,7 @@ impl Host {
                 let Some(host) = weak.upgrade() else {
                     return;
                 };
+                let _gate = host.storage_gate.read().await;
                 let rows = host.db().ready_detached();
                 match rows {
                     Err(error) => eprintln!("detached scan failed: {error}"),
@@ -371,6 +488,7 @@ impl Host {
                         }
                     }
                 }
+                drop(_gate);
                 // A weak owner lets the scheduler stop when its host is dropped.
                 let notified = host.detached_wake.notified();
                 tokio::select! { _ = notified => {}, _ = tokio::time::sleep(Duration::from_millis(25)) => {} }
@@ -622,7 +740,7 @@ impl Host {
             }
             if invocation.response_status.is_some() {
                 let key = (invocation.app.clone(), invocation.actor_type.clone(), invocation.actor_id.clone());
-                let stored = Store::open(&store_path(&self.data_dir, &key))?.load()?;
+                let stored = Store::open(&store_path(&self.active_dir(), &key))?.load()?;
                 if stored.and_then(|stored| stored.last_invocation_id).as_deref() == Some(invocation.id.as_str()) {
                     self.db().finish(&invocation.id, "completed", None, None)?;
                     continue;

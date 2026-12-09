@@ -1,6 +1,6 @@
 import "@mekakucity/actors/polyfill";
 import { Actor, ActorReentrancyError, ActorRuntime, action, actor, state, type ActorDescriptor, type ActorRef } from "@mekakucity/actors";
-import { createActorRuntime, createRootActorRuntime, describeActorTarget, type DaysActorRuntime } from "../../src/index.js";
+import { createActorRuntime, createRootActorRuntime, describeActorTarget, storageDrop, storageFork, type DaysActorRuntime } from "../../src/index.js";
 
 let calls = 0;
 
@@ -172,10 +172,28 @@ const worker = {
       const root = createRootActorRuntime();
       return root.run(async () => {
         const op = url.pathname.split("/root/")[1];
+        // Storage swaps must come before any actor op of the request.
+        if (op === "fork") {
+          await storageFork();
+          return new Response("forked");
+        }
+        if (op === "drop") {
+          await storageDrop();
+          return new Response("dropped");
+        }
+        if (op === "fork-after-read") {
+          await root.resolve(Ledger, "root-ledger");
+          await storageFork();
+          return new Response("forked");
+        }
         const ref = (await root.resolve(Ledger, "root-ledger")) ?? (await root.spawn(Ledger, {}, "root-ledger"));
         if (op === "add") return Response.json(await ref.add(Number(url.searchParams.get("n") ?? "1")));
         if (op === "send") {
           ref.add.runDetached(Number(url.searchParams.get("n") ?? "1"));
+          return new Response("sent");
+        }
+        if (op === "sendlate") {
+          ref.add.schedule({ after: { ms: 300 } }).runDetached(Number(url.searchParams.get("n") ?? "1"));
           return new Response("sent");
         }
         if (op === "late") {
