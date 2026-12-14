@@ -1,10 +1,10 @@
-//! --modules: a read-only directory of npm packages the actor can require and import. The loader resolves
+//! --modules: a read-only directory of npm packages the actor can require, import and dlopen. The loader resolves
 //! bare imports to ESM wrappers around a CommonJS require that runs in the isolate (js/modules.js); the ops here
 //! are the only host file access that loader has, and each checks the path lies inside the module roots.
 use crate::external::External;
 use deno_core::{
     ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader, ModuleSource, ModuleSourceCode, ModuleSpecifier,
-    ModuleType, OpState, ResolutionKind, extension, op2,
+    ModuleType, OpState, ResolutionKind, extension, op2, v8,
 };
 use deno_error::JsErrorBox;
 use std::cell::RefCell;
@@ -124,8 +124,26 @@ fn op_k_mod_realpath(state: &mut OpState, #[string] path: &str) -> Option<String
     state.borrow::<External>().module_path(path).map(|real| real.to_string_lossy().into_owned())
 }
 
+#[op2(reentrant)]
+fn op_k_napi_open<'scope>(
+    scope: &mut v8::PinScope<'scope, '_>,
+    isolate: &mut v8::Isolate,
+    op_state: Rc<RefCell<OpState>>,
+    #[string] path: &str,
+    global: v8::Local<'scope, v8::Object>,
+    create_buffer: v8::Local<'scope, v8::Function>,
+    report_error: v8::Local<'scope, v8::Function>,
+) -> Result<v8::Local<'scope, v8::Value>, JsErrorBox> {
+    let real = op_state
+        .borrow()
+        .borrow::<External>()
+        .module_path(path)
+        .ok_or_else(|| JsErrorBox::generic(format!("cannot load native addon {path}: outside --modules")))?;
+    crate::napi::open_addon(scope, isolate, op_state, &real.to_string_lossy(), global, create_buffer, report_error)
+        .map_err(|error| JsErrorBox::generic(error.to_string()))
+}
 
-extension!(days_modules, ops = [op_k_mod_root, op_k_mod_stat, op_k_mod_read, op_k_mod_realpath]);
+extension!(days_modules, ops = [op_k_mod_root, op_k_mod_stat, op_k_mod_read, op_k_mod_realpath, op_k_napi_open]);
 
 pub(crate) fn extension() -> deno_core::Extension {
     days_modules::init()

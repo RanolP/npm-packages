@@ -1,0 +1,107 @@
+--- a/src/napi/function.rs
++++ b/src/napi/function.rs
+@@ -1,5 +1,6 @@
+-// Copyright 2018-2026 the Deno authors. MIT license.
+-use crate::*;
++// Ported from denoland/deno ext/napi/function.rs @ 15e499e04b45 (MIT). Trimmed for days: no uv, async work, threadsafe functions, external strings, permissions.
++use crate::napi::*;
++use crate::napi::call;
+ 
+ #[repr(C)]
+ #[derive(Debug)]
+@@ -7,6 +8,7 @@
+   pub env: *mut Env,
+   pub cb: napi_callback,
+   pub data: *mut c_void,
++  pub name: String,
+ }
+ 
+ #[repr(C)]
+@@ -22,8 +24,9 @@
+     env: *mut Env,
+     cb: napi_callback,
+     data: *mut c_void,
++    name: String,
+   ) -> *mut Self {
+-    Box::into_raw(Box::new(Self { env, cb, data }))
++    Box::into_raw(Box::new(Self { env, cb, data, name }))
+   }
+ }
+ 
+@@ -46,23 +49,31 @@
+     args: &args as *const _ as *const c_void,
+   };
+ 
+-  // SAFETY: calling user provided function pointer.
+-  let value = unsafe {
+-    (info.cb)(
+-      info.env as napi_env,
+-      &mut callback_info_scope as *mut _ as *mut c_void,
+-    )
++  let env = unsafe { &mut *info.env };
++  v8::callback_scope!(unsafe scope, v8_callback_info);
++  let construct = !args.new_target().is_undefined();
++  let run_native = native_callback(|_scope| {
++    // SAFETY: calling user provided function pointer.
++    let value = unsafe { (info.cb)(info.env as napi_env, &mut callback_info_scope as *mut _ as *mut c_void) };
++    if let Some(exception) = unsafe { &mut *info.env }.last_exception.take() {
++      // Like Node, the return value is ignored while an exception is pending.
++      return Err(v8::Local::new(_scope, exception));
++    }
++    Ok((*value).unwrap_or_else(|| v8::undefined(_scope).into()))
++  });
++  let outcome = match env.host.clone() {
++    Some(host) => {
++      let this: v8::Local<v8::Value> = args.this().into();
++      let call_args: Vec<v8::Local<v8::Value>> = (0..args.length()).map(|index| args.get(index)).collect();
++      call::journaled(scope, env, &host, &info.name, this, &call_args, construct, run_native)
++    }
++    None => run_native(scope),
+   };
+-  if let Some(exc) = unsafe { &mut *info.env }.last_exception.take() {
+-    v8::callback_scope!(unsafe scope, v8_callback_info);
+-    let exc = v8::Local::new(scope, exc);
+-    scope.throw_exception(exc);
+-    // Like Node, ignore the return value while an exception is pending.
+-    // Addons can return an invalid napi_value after throwing.
+-    return;
+-  }
+-  if let Some(value) = *value {
+-    rv.set(value);
++  match outcome {
++    Ok(value) => rv.set(value),
++    Err(exception) => {
++      scope.throw_exception(exception);
++    }
+   }
+ }
+ 
+@@ -74,7 +85,7 @@
+   data: *mut c_void,
+ ) -> v8::Local<'s, v8::Function> {
+   let external =
+-    v8::External::new(scope, CallbackInfo::new_raw(env, cb, data) as *mut _);
++    v8::External::new(scope, CallbackInfo::new_raw(env, cb, data, name.map(|n| n.to_rust_string_lossy(scope)).unwrap_or_default()) as *mut _);
+   let function = v8::Function::builder_raw(call_fn)
+     .data(external.into())
+     .build(scope)
+@@ -95,7 +106,7 @@
+   cb_info: napi_callback_info,
+ ) -> v8::Local<'s, v8::FunctionTemplate> {
+   let external =
+-    v8::External::new(scope, CallbackInfo::new_raw(env, cb, cb_info) as *mut _);
++    v8::External::new(scope, CallbackInfo::new_raw(env, cb, cb_info, name.map(|n| n.to_rust_string_lossy(scope)).unwrap_or_default()) as *mut _);
+   let function = v8::FunctionTemplate::builder_raw(call_fn)
+     .data(external.into())
+     .build(scope);
+@@ -106,3 +117,10 @@
+ 
+   function
+ }
++/// Pins the closure to one signature for every scope lifetime, so its result may borrow from the scope it is given.
++fn native_callback<F>(f: F) -> F
++where
++  F: for<'a, 'b> FnOnce(&mut v8::PinScope<'a, 'b>) -> Result<v8::Local<'a, v8::Value>, v8::Local<'a, v8::Value>>,
++{
++  f
++}

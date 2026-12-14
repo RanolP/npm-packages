@@ -11,6 +11,7 @@ mod invocation;
 mod isolate;
 mod journal;
 mod modules;
+mod napi;
 mod node;
 mod process;
 mod store;
