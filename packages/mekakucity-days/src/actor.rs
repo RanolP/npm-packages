@@ -27,7 +27,12 @@ pub(crate) struct Finished {
 pub(crate) enum ActorCommand {
     Construct { reply: oneshot::Sender<WorkerResult<()>> },
     Invoke { invocation: Invocation, reply: oneshot::Sender<Finished> },
+    /// Closes the worker's storage handles and ends its thread; acknowledged once they are closed.
+    Unload { reply: oneshot::Sender<()> },
 }
+
+/// Invocations submitted to a worker and not yet answered; a storage swap waits for zero.
+pub(crate) static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone)]
 pub(crate) struct ActorWorker {
@@ -72,10 +77,18 @@ impl ActorWorker {
     /// what keeps a command from landing on a worker that is unloading for idleness.
     pub(crate) fn submit(&self, invocation: Invocation) -> WorkerResult<oneshot::Receiver<Finished>> {
         let (reply, response) = oneshot::channel();
-        self.sender
-            .send(ActorCommand::Invoke { invocation, reply })
-            .map_err(|_| "actor worker stopped".to_owned())?;
+        RUNNING.fetch_add(1, Ordering::SeqCst);
+        if self.sender.send(ActorCommand::Invoke { invocation, reply }).is_err() {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+            return Err("actor worker stopped".to_owned());
+        }
         Ok(response)
+    }
+
+    pub(crate) fn unload(&self) -> Option<oneshot::Receiver<()>> {
+        let (reply, response) = oneshot::channel();
+        self.sender.send(ActorCommand::Unload { reply }).ok()?;
+        Some(response)
     }
 
     pub(crate) fn construct(&self) -> WorkerResult<oneshot::Receiver<WorkerResult<()>>> {
@@ -139,11 +152,25 @@ async fn run_actor_worker(
     version: Arc<AtomicU64>,
     mut receiver: mpsc::UnboundedReceiver<ActorCommand>,
 ) {
-    let path = store_path(&host.data_dir, &key);
+    let path = store_path(&host.active_dir(), &key);
     let db = match IntentDb::open(&host.intent_path()) {
         Ok(db) => Rc::new(db),
         Err(error) => {
             eprintln!("actor worker cannot open intent.db: {error}");
+            // Closing first makes later submits fail instead of queueing work nobody runs; the
+            // queued commands are settled so no waiter or running count is left behind.
+            receiver.close();
+            while let Ok(command) = receiver.try_recv() {
+                match command {
+                    ActorCommand::Invoke { .. } => {
+                        RUNNING.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    ActorCommand::Unload { reply } => {
+                        let _ = reply.send(());
+                    }
+                    ActorCommand::Construct { .. } => {}
+                }
+            }
             host.workers.lock().await.remove(&key);
             return;
         }
@@ -162,16 +189,23 @@ async fn run_actor_worker(
             Ok(Some(command)) => command,
             Ok(None) => return,
             Err(_) => {
-                let mut workers = host.workers.lock().await;
-                match receiver.try_recv() {
-                    Ok(command) => command,
-                    Err(_) => {
-                        // Drop the isolate before leaving the registry so a listing never shows a
-                        // missing actor whose isolate is still alive.
-                        drop(live.take());
-                        workers.remove(&key);
-                        return;
-                    }
+                // A storage swap holds the map lock while it waits for this worker to acknowledge
+                // an unload, so the lock is raced against the queue instead of awaited alone.
+                tokio::select! {
+                    command = receiver.recv() => match command {
+                        Some(command) => command,
+                        None => return,
+                    },
+                    mut workers = host.workers.lock() => match receiver.try_recv() {
+                        Ok(command) => command,
+                        Err(_) => {
+                            // Drop the isolate before leaving the registry so a listing never shows a
+                            // missing actor whose isolate is still alive.
+                            drop(live.take());
+                            workers.remove(&key);
+                            return;
+                        }
+                    },
                 }
             }
         };
@@ -189,7 +223,16 @@ async fn run_actor_worker(
             }
             ActorCommand::Invoke { invocation, reply } => {
                 let finished = execute(host.clone(), &mut live, &db, &bundle, &digest, &key, &path, &version, invocation, &env, &external).await;
+                RUNNING.fetch_sub(1, Ordering::SeqCst);
                 let _ = reply.send(finished);
+            }
+            ActorCommand::Unload { reply } => {
+                // Dropping the isolate and the connection closes every SQLite handle this thread
+                // holds. The map is not touched: the caller holds its lock and clears it.
+                drop(live.take());
+                drop(db);
+                let _ = reply.send(());
+                return;
             }
         }
     }
