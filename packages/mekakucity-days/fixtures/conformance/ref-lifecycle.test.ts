@@ -27,8 +27,7 @@ test.fails("kills an anonymous ref returned from the top-level transaction", asy
   await expect(child.ping()).rejects.toBeInstanceOf(ActorKilledError);
 });
 
-// Contract difference: a non-cloneable result rejects with a generic ActorRuntimeError instead of ActorResultSerializationError.
-test.fails("rejects non-cloneable action results and rolls back the action", async () => {
+test("rejects non-cloneable action results and rolls back the action", async () => {
   const result = await rt().spawn(ResultActor, {}, "r");
   await expect(result.badFunction()).rejects.toBeInstanceOf(ActorResultSerializationError);
   expect(await result.read()).toBe(0);

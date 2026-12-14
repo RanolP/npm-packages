@@ -1,6 +1,11 @@
 # Test runner (design draft)
 
-Status: steps 1-3 are built (2026-12-03); steps 4 and 5 are not.
+Status: steps 1-4 are built (2026-12-03); step 5 is not.
+
+Open contract gaps found by the step 4 suite (`fixtures/conformance`):
+- An anonymous actor returned from a root and held by nothing is not collected; this needs holder counting (`ref-lifecycle.test.ts`, `test.fails`).
+- The verify context suite is not ported: the pool has no way to inject an `ActorContextProvider`.
+- The verify effect suite is not ported: it needs the `effect` package.
 
 ## Goal
 

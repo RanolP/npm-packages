@@ -55,6 +55,11 @@ export class Nested extends Actor<Nested, {}> {
     try { await this.childFailure(); } catch { /* parent continues */ }
     this.count += 1;
   }
+  @action async parentViaRef(self: ActorRef<Nested>) {
+    this.count += 1;
+    try { await self.childFailure(); } catch { /* parent continues */ }
+    this.count += 1;
+  }
   @action async fail() { this.count = 99; throw new Error("parent"); }
   @action async read() { return this.count; }
 }
