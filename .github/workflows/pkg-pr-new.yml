@@ -24,7 +24,13 @@ jobs:
           HASH=$(git commit-tree -p $BASE_REF -m 'rewrite history' $HEAD_TREE);
           git checkout $HASH;
       - name: List up Packages with Changesets
-        run: pnpm changeset status --since ${{ steps.sekai.outputs.base_ref }} --output changeset.json
+        run: |
+          set -o pipefail
+          # `changeset status` exits 1 when packages changed without a changeset; that only means nothing to publish.
+          if ! pnpm changeset status --since ${{ steps.sekai.outputs.base_ref }} --output changeset.json 2>&1 | tee changeset-status.log; then
+            grep -q 'no changesets were found' changeset-status.log || exit 1
+            echo '{"releases":[]}' > changeset.json
+          fi
       - name: Publish Packages with Changesets
         run: |
           mapfile -t package_names < <(jq -r '.releases | map(.name) | unique[]' changeset.json)
@@ -35,7 +41,8 @@ jobs:
 
           package_dirs=()
           for package_name in "${package_names[@]}"; do
-            package_dir=$(pnpm --filter "$package_name" exec pwd)
+            # Read the path from package.json files: `pnpm exec` prints platform warnings to stdout.
+            package_dir=$(dirname "$(jq -r --arg name "$package_name" 'select(.name == $name) | input_filename' packages/*/package.json)")
             echo "$package_name -> $package_dir"
             package_dirs+=("$package_dir")
           done
