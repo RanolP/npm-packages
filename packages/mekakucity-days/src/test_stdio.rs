@@ -184,13 +184,14 @@ pub(crate) async fn run(host: Arc<Host>, frame_out: std::fs::File, entry: &str) 
     let path = std::fs::canonicalize(entry)?;
     let specifier = ModuleSpecifier::from_file_path(&path).map_err(|_| "--entry must be a file path")?;
     let code = std::fs::read_to_string(&path)?;
-    let mut options = crate::worker::options();
+    let mut options = crate::worker::options(None);
     options.extensions.push(days_test_stdio::init());
     options.module_loader = Some(Rc::new(loader::TestLoader));
     let mut runtime = JsRuntime::new(options);
     crate::worker::put_state(
         &mut runtime.op_state().borrow_mut(),
         crate::node::ported::worker::WorkerConfig { vars: Default::default(), assets_dir: None },
+        None,
     );
     runtime.op_state().borrow_mut().put(Frames { out: RefCell::new(frame_out), input: Rc::new(Mutex::new(spawn_stdin_reader())), host });
     crate::worker::bootstrap(&mut runtime)?;

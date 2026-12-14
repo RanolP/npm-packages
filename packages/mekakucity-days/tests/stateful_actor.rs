@@ -12,12 +12,23 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(name: &str) -> Self {
+    fn new(name: &str, worker: bool) -> Self {
         let data =
             std::env::temp_dir().join(format!("days-actors-{name}-{}", std::process::id()));
         let bundle =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/actors/dist/actors.js");
-        let server = Server::spawn_bundle(&data, &[], &bundle);
+        let worker_dir = data.join("worker");
+        let server = if worker {
+            std::fs::create_dir_all(&worker_dir).unwrap();
+            std::fs::copy(&bundle, worker_dir.join("index.js")).unwrap();
+            Server::spawn_bundle(
+                &data,
+                &["--worker", &format!("demo={}", worker_dir.display())],
+                &bundle,
+            )
+        } else {
+            Server::spawn_bundle(&data, &[], &bundle)
+        };
         Self {
             server,
             data,
@@ -64,7 +75,7 @@ impl Drop for Fixture {
 // Regression: a reused heap leaks module globals even though only actor state should persist.
 #[test]
 fn fresh_heap() {
-    let fixture = Fixture::new("fresh");
+    let fixture = Fixture::new("fresh", false);
     assert_eq!(
         fixture.call("Room", "a", "tick", json!([])),
         json!({"count":1,"calls":1})
@@ -82,7 +93,7 @@ fn fresh_heap() {
 // Regression: named spawn must create a fresh identity, rebind its key, and isolate type namespaces.
 #[test]
 fn spawn_resolve_two_types() {
-    let fixture = Fixture::new("spawn");
+    let fixture = Fixture::new("spawn", false);
     let first = fixture.setup("root", "self");
     assert_eq!(first["ledger"], first["resolvedLedger"]);
     assert_eq!(first["room"], first["resolvedRoom"]);
@@ -117,7 +128,7 @@ fn spawn_resolve_two_types() {
 // Regression: stored nested refs must hydrate and awaited calls must observe the preceding commit.
 #[test]
 fn nested_ref_action_order() {
-    let fixture = Fixture::new("nested");
+    let fixture = Fixture::new("nested", false);
     let refs = fixture.setup("root", "nested");
     assert_eq!(
         fixture.call("Room", "root", "nested", json!([])),
@@ -141,7 +152,7 @@ fn nested_ref_action_order() {
 // Regression: snapshots read across actors must persist their bytes for replay after recovery.
 #[test]
 fn actor_snapshot_reads_are_journaled() {
-    let fixture = Fixture::new("journal-reads");
+    let fixture = Fixture::new("journal-reads", false);
     fixture.setup("caller", "journal-reads");
     let db = rusqlite::Connection::open(fixture.data.join("intent.db")).unwrap();
     let snapshots: i64 = db.query_row(
@@ -155,7 +166,7 @@ fn actor_snapshot_reads_are_journaled() {
 // Regression: rollback must restore the caller's action-entry state without undoing a callee commit.
 #[test]
 fn caller_rollback_preserves_callee_commit() {
-    let fixture = Fixture::new("rollback");
+    let fixture = Fixture::new("rollback", false);
     let refs = fixture.setup("caller", "rollback");
     fixture.call("Room", "caller", "tick", json!([]));
     let response = fixture
@@ -184,7 +195,7 @@ fn caller_rollback_preserves_callee_commit() {
 // Regression: uncaught callee exceptions must carry their message through the call envelope.
 #[test]
 fn callee_throw_reaches_caller() {
-    let fixture = Fixture::new("callee-throw");
+    let fixture = Fixture::new("callee-throw", false);
     fixture.setup("caller", "callee-throw");
     assert_eq!(
         fixture.call("Room", "caller", "catchCalleeThrow", json!([])),
@@ -195,7 +206,7 @@ fn callee_throw_reaches_caller() {
 // Regression: a sender that stays active past its delay must start that delay at commit.
 #[test]
 fn detached_delay_starts_at_sender_commit() {
-    let fixture = Fixture::new("commit-delay");
+    let fixture = Fixture::new("commit-delay", false);
     fixture.setup("sender", "commit-delay");
     fixture.call("Room", "sender", "send", json!([200, false, 400]));
     let db = rusqlite::Connection::open(fixture.data.join("intent.db")).unwrap();
@@ -210,7 +221,7 @@ fn detached_delay_starts_at_sender_commit() {
 // Regression: detached work must wait for sender commit, discard on failure, and survive host restart.
 #[test]
 fn detached_delivery_and_restart() {
-    let mut fixture = Fixture::new("detached");
+    let mut fixture = Fixture::new("detached", false);
     let refs = fixture.setup("sender", "detached");
     let ledger = refs["ledger"]["id"].as_str().unwrap();
     assert_eq!(fixture.call("Room", "sender", "send", json!([0])), json!(1));
@@ -234,7 +245,7 @@ fn detached_delivery_and_restart() {
 fn per_actor_fifo() {
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
-    let fixture = Fixture::new("fifo");
+    let fixture = Fixture::new("fifo", false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = fixture.server.address;
@@ -286,7 +297,7 @@ fn per_actor_fifo() {
 // Regression: A to B to A must reject with the typed reentrancy error instead of deadlocking.
 #[test]
 fn actor_reentrancy() {
-    let fixture = Fixture::new("reentrancy");
+    let fixture = Fixture::new("reentrancy", false);
     fixture.setup("caller", "cycle");
     assert_eq!(
         fixture.call("Room", "caller", "cycle", json!([])),
@@ -298,10 +309,52 @@ fn actor_reentrancy() {
 // Regression: reentrancy errors must retain their class when an intermediate callee does not catch.
 #[test]
 fn uncaught_reentrancy_reaches_caller() {
-    let fixture = Fixture::new("uncaught-reentrancy");
+    let fixture = Fixture::new("uncaught-reentrancy", false);
     fixture.setup("caller", "uncaught-cycle");
     assert_eq!(
         fixture.call("Room", "caller", "catchUncaughtCycle", json!([])),
         json!("ActorReentrancyError")
     );
+}
+
+// A worker request is a root transaction: it spawns, calls and sends to actors outside any actor.
+#[test]
+fn worker_calls_actor_as_root() {
+    let fixture = Fixture::new("root", true);
+    let added = fixture.server.get("/apps/demo/root/add?n=5");
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.body, "5");
+    // A detached send staged by a committed root runs after the request finishes.
+    assert_eq!(fixture.server.get("/apps/demo/root/send?n=7").body, "sent");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let read = fixture.server.get("/apps/demo/root/read");
+        if read.body == "12" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "ledger stayed at {}, expected 12", read.body);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // A root that throws discards its staged sends.
+    // Actor ops after the response (in waitUntil) are rejected, so the ledger does not change.
+    assert_eq!(fixture.server.get("/apps/demo/root/late").status, 200);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.server.get("/apps/demo/root/read").body, "12");
+    assert_ne!(fixture.server.get("/apps/demo/root/fail").status, 200);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.server.get("/apps/demo/root/read").body, "12");
+}
+
+// Regression: enabling worker fetches must leave actor invocations available in the same host process.
+#[test]
+fn worker_and_actor_same_process() {
+    let fixture = Fixture::new("worker", true);
+    let response = fixture.server.get("/apps/demo/health");
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.body, "actor fixture worker");
+    assert_eq!(
+        fixture.call("Room", "root", "tick", json!([])),
+        json!({"count":1,"calls":1})
+    );
+    assert_eq!(fixture.server.get("/apps/demo/health").status, 200);
 }

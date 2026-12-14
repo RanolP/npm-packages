@@ -46,9 +46,11 @@ pub(crate) struct Host {
     pub(crate) env: HashMap<String, HashMap<String, String>>,
     /// Read-only npm package directory per app, from --modules APP_ID=DIR.
     pub(crate) modules: HashMap<String, PathBuf>,
+    /// Cloudflare Worker apps, from --worker APP_ID=DIR.
+    pub(crate) web: HashMap<String, crate::worker::WorkerApp>,
 }
 
-/// Copies intent.db and every actor store with its scratch dir. Snapshots and
+/// Copies intent.db and every actor store with its scratch dir. Workflow stores, snapshots and
 /// other forks are not storage a fork owns and stay out.
 fn copy_storage(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
@@ -127,6 +129,7 @@ impl Host {
             intent: StdMutex::new(intent),
             env: HashMap::new(),
             modules: HashMap::new(),
+            web: HashMap::new(),
         })
     }
 

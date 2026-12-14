@@ -6,7 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use std::collections::HashMap;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
@@ -24,6 +24,10 @@ pub(crate) async fn serve(address: SocketAddr, host: Arc<Host>) -> Result<(), An
             "/apps/{app}/_actors/{actor_type}/{id}/{action}",
             post(invoke),
         )
+        // A page at the app root ("/apps/x" or "/apps/x/") has no rest segment, which {*rest} never matches.
+        .route("/apps/{app}", any(worker_fetch))
+        .route("/apps/{app}/", any(worker_fetch))
+        .route("/apps/{app}/{*rest}", any(worker_fetch))
         .route("/_debug/actors", get(live_actors))
         .route("/_debug/stats", get(stats))
         .route("/_days/invocations", get(invocations_by_key))
@@ -53,6 +57,47 @@ pub(crate) async fn serve(address: SocketAddr, host: Arc<Host>) -> Result<(), An
             }
             Err(error) => eprintln!("accept error: {error}"),
         }
+    }
+}
+
+async fn worker_fetch(
+    State(host): State<Arc<Host>>,
+    Path(params): Path<HashMap<String, String>>,
+    request: axum::extract::Request,
+) -> Response {
+    let app_id = params.get("app").cloned().unwrap_or_default();
+    let Some(app) = host.web.get(&app_id) else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "unknown worker app" }))).into_response();
+    };
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+    };
+    let authority = parts.headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let target = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let headers = parts.headers.iter().filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned()))).collect();
+    let request = crate::node::ported::worker::WorkerRequest {
+        method: parts.method.to_string(),
+        url: format!("http://{authority}{target}"),
+        headers,
+        body: body.to_vec(),
+    };
+    match app.fetch(request).await {
+        Ok(reply) => {
+            let mut response = Response::new(axum::body::Body::from(reply.body));
+            *response.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            for (name, value) in reply.headers {
+                if let (Ok(name), Ok(value)) = (
+                    axum::http::HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    response.headers_mut().append(name, value);
+                }
+            }
+            response
+        }
+        Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     }
 }
 

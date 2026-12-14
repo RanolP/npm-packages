@@ -1,0 +1,5 @@
+{
+  "name": "wf-fixture",
+  "main": "index.js",
+  "workflows": [{ "name": "wf", "binding": "WF", "class_name": "TestWorkflow" }],
+}
