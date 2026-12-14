@@ -19,6 +19,7 @@ pub(crate) struct Stored {
 
 /// One SQLite file per actor. The actor's file overlay lives in the same file, so @state and
 /// files commit in one transaction.
+#[derive(Clone)]
 pub(crate) struct Store {
     connection: Rc<Connection>,
 }

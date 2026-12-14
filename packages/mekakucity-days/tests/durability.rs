@@ -61,7 +61,7 @@ fn durable_state_idle_unload_and_failed_actions() {
     check("d) Counter/a fail status", "500", &response.status.to_string());
     check(
         "d) Counter/a fail body",
-        r#"{"error":"actor action failed","message":"counter failed on purpose"}"#,
+        r#"{"error":"actor action failed","message":"counter failed on purpose","name":"Error"}"#,
         &response.body,
     );
     let response = server.post(&format!("{COUNTER}/a/increment"));

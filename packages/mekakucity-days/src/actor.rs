@@ -24,9 +24,9 @@ pub(crate) struct Finished {
     pub(crate) body: Value,
 }
 
-pub(crate) struct ActorCommand {
-    invocation: Invocation,
-    reply: oneshot::Sender<Finished>,
+pub(crate) enum ActorCommand {
+    Construct { reply: oneshot::Sender<WorkerResult<()>> },
+    Invoke { invocation: Invocation, reply: oneshot::Sender<Finished> },
 }
 
 #[derive(Clone)]
@@ -73,7 +73,15 @@ impl ActorWorker {
     pub(crate) fn submit(&self, invocation: Invocation) -> WorkerResult<oneshot::Receiver<Finished>> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(ActorCommand { invocation, reply })
+            .send(ActorCommand::Invoke { invocation, reply })
+            .map_err(|_| "actor worker stopped".to_owned())?;
+        Ok(response)
+    }
+
+    pub(crate) fn construct(&self) -> WorkerResult<oneshot::Receiver<WorkerResult<()>>> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(ActorCommand::Construct { reply })
             .map_err(|_| "actor worker stopped".to_owned())?;
         Ok(response)
     }
@@ -84,23 +92,30 @@ struct Live {
     store: Store,
     committed: Vec<u8>,
     version: u64,
+    binding: crate::invocation::ActorBinding,
 }
 
 impl Live {
-    async fn open(bundle: &str, key: &ActorKey, path: &std::path::Path, env: HashMap<String, String>, external: External) -> Result<Self, AnyError> {
+    async fn open(host: Arc<Host>, bundle: &str, key: &ActorKey, path: &std::path::Path, env: HashMap<String, String>, external: External) -> Result<Self, AnyError> {
         let store = Store::open(path)?;
         let stored = store.load()?;
-        let mut isolate = Isolate::load(bundle, store.connection(), env, external).await?;
         let (version, committed) = match &stored {
             Some(stored) => (stored.version, stored.snapshot.clone()),
             None => (0, Vec::new()),
         };
+        let binding = crate::invocation::ActorBinding::new(host.clone(),key.clone(),store.clone(),version,committed.clone());
+        let mut isolate = Isolate::load_actor(bundle, store.connection(), env, external, binding.clone()).await?;
+        if let Some((input,alive)) = IntentDb::open(&host.intent_path())?.actor_input(&key.0,&key.1,&key.2)? {
+            if !alive { return Err("actor was discarded".into()); }
+            isolate.set_actor_input(&input)?;
+        }
         isolate.create(&key.1, &key.2, stored.map(|stored| stored.snapshot))?;
         Ok(Self {
             isolate,
             store,
             committed,
             version,
+            binding,
         })
     }
 
@@ -160,8 +175,23 @@ async fn run_actor_worker(
                 }
             }
         };
-        let finished = execute(&mut live, &db, &bundle, &digest, &key, &path, &version, command.invocation, &env, &external).await;
-        let _ = command.reply.send(finished);
+        match command {
+            ActorCommand::Construct { reply } => {
+                let result = async {
+                    if Store::open(&path)?.load()?.is_none() {
+                        let mut opened = Live::open(host.clone(), &bundle, &key, &path, env.clone(), external.clone()).await?;
+                        let snapshot = opened.isolate.capture()?;
+                        opened.store.commit(&opened.isolate.overlay(), 0, &snapshot, "")?;
+                    }
+                    Ok::<(), AnyError>(())
+                }.await.map_err(|error| error.to_string());
+                let _ = reply.send(result);
+            }
+            ActorCommand::Invoke { invocation, reply } => {
+                let finished = execute(host.clone(), &mut live, &db, &bundle, &digest, &key, &path, &version, invocation, &env, &external).await;
+                let _ = reply.send(finished);
+            }
+        }
     }
 }
 
@@ -172,8 +202,11 @@ fn failed_response(reason: &str) -> Finished {
     }
 }
 
-fn fail(db: &IntentDb, id: &str, reason: &str) -> Finished {
-    let finished = failed_response(reason);
+fn fail(db: &IntentDb, id: &str, reason: &str, name: Option<&str>) -> Finished {
+    let mut finished = failed_response(reason);
+    if let Some(name) = name {
+        finished.body["name"] = json!(name);
+    }
     if let Err(error) = db.finish(id, "failed", Some(reason), Some((finished.status, &finished.body.to_string()))) {
         eprintln!("invocation {id}: cannot record failure: {error}");
     }
@@ -184,6 +217,7 @@ fn fail(db: &IntentDb, id: &str, reason: &str) -> Finished {
 /// @state with this invocation's id, and only then marks it completed.
 #[allow(clippy::too_many_arguments)]
 async fn execute(
+    host: Arc<Host>,
     live: &mut Option<Live>,
     db: &Rc<IntentDb>,
     bundle: &str,
@@ -197,32 +231,42 @@ async fn execute(
 ) -> Finished {
     let id = invocation.id.clone();
     if invocation.digest != digest {
-        return fail(db, &id, "bundle digest mismatch");
+        return fail(db, &id, "bundle digest mismatch", None);
     }
     let Some(seed) = invocation.seed.as_deref().and_then(|seed| <[u8; 32]>::try_from(seed).ok()) else {
-        return fail(db, &id, "invocation has no seed");
+        return fail(db, &id, "invocation has no seed", None);
     };
     let args: Value = serde_json::from_str(&invocation.args).unwrap_or(Value::Null);
     let recorded = match db.load_journal(&id) {
         Ok(recorded) => recorded,
-        Err(error) => return fail(db, &id, &format!("cannot read journal: {error}")),
+        Err(error) => return fail(db, &id, &format!("cannot read journal: {error}"), None),
     };
     if live.is_none() {
-        match Live::open(bundle, key, path, env.clone(), external.clone()).await {
+        match Live::open(host, bundle, key, path, env.clone(), external.clone()).await {
             Ok(opened) => {
                 version.store(opened.version, Ordering::Relaxed);
                 *live = Some(opened);
             }
-            Err(error) => return fail(db, &id, &error.to_string()),
+            Err(error) => return fail(db, &id, &error.to_string(), None),
         }
     }
     let Some(loaded) = live.as_mut() else {
-        return fail(db, &id, "actor isolate missing");
+        return fail(db, &id, "actor isolate missing", None);
     };
+    let initial_state = match loaded.isolate.capture() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return fail(db, &id, &error.to_string(), None),
+    };
+    let start_version = loaded.version;
     let result = loaded
         .isolate
         .invoke(&invocation.action, &args, db.clone(), id.clone(), seed, recorded)
         .await;
+    {
+        let segment = loaded.binding.segment.borrow();
+        loaded.version = segment.version;
+        loaded.committed = segment.snapshot.clone();
+    }
     match result.outcome {
         Outcome::Completed(value) => match complete(loaded, db, &id, value.clone(), &result.buffered) {
             Ok(()) => {
@@ -233,15 +277,27 @@ async fn execute(
             }
             Err(error) => {
                 loaded.rollback();
+                if loaded.version > start_version {
+                    if let Err(error) = loaded.store.commit(&loaded.isolate.overlay(),loaded.version + 1,&initial_state,"") {
+                        return fail(db, &id, &format!("action rollback failed: {error}"), None);
+                    }
+                    version.store(loaded.version + 1,Ordering::Relaxed);
+                }
                 *live = None;
-                fail(db, &id, &error.to_string())
+                fail(db, &id, &error.to_string(), None)
             }
         },
-        Outcome::Failed(reason) => {
+        Outcome::Failed(reason, name) => {
             // The isolate may hold uncommitted @state; the next request rebuilds it from the store.
             loaded.rollback();
+            if loaded.version > start_version {
+                if let Err(error) = loaded.store.commit(&loaded.isolate.overlay(),loaded.version + 1,&initial_state,"") {
+                    return fail(db, &id, &format!("action rollback failed: {error}"), None);
+                }
+                version.store(loaded.version + 1,Ordering::Relaxed);
+            }
             *live = None;
-            fail(db, &id, &reason)
+            fail(db, &id, &reason, name.as_deref())
         }
     }
 }

@@ -77,8 +77,9 @@ fn arguments() -> Result<Arguments, AnyError> {
     if apps.is_empty() {
         return Err("at least one --app APP_ID=BUNDLE_PATH is required".into());
     }
-    let Some(data_dir) = data_dir else {
-        return Err("--data-dir DIR is required".into());
+    let data_dir = match data_dir {
+        Some(dir) => dir,
+        None => return Err("--data-dir DIR is required".into()),
     };
     if let Some(unknown) = env.keys().find(|app_id| !apps.contains_key(*app_id)) {
         return Err(format!("--env names unknown app {unknown}").into());
@@ -97,5 +98,6 @@ async fn main() -> Result<(), AnyError> {
     host.env = env;
     host.modules = modules;
     let host = Arc::new(host);
+    host.start().await?;
     http::serve(address, host).await
 }
