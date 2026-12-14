@@ -1,6 +1,6 @@
 import { Actor, action, actor, state } from "@mekakucity/actors";
 import { expect, test } from "vitest";
-import { InMemoryActorRuntime } from "../src/index.js";
+import { InMemoryActorRuntime } from "../src/in-memory.js";
 
 @actor("days/private-state/TodoList")
 class TodoList extends Actor<TodoList, {}> {

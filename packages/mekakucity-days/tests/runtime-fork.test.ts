@@ -1,6 +1,6 @@
 import { Actor, ActorKilledError, ActorRuntimeError, action, actor, state, type ActorRef } from "@mekakucity/actors";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { InMemoryActorRuntime } from "../src/index.js";
+import { InMemoryActorRuntime } from "../src/in-memory.js";
 
 const constructed: string[] = [];
 let pingCalls = 0;

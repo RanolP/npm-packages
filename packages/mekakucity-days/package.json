@@ -3,13 +3,13 @@
   "version": "0.5.0",
   "description": "In-memory development runtime for @mekakucity/actors",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/in-memory.js",
+  "types": "./dist/in-memory.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "default": "./dist/index.js"
+      "types": "./dist/in-memory.d.ts",
+      "import": "./dist/in-memory.js",
+      "default": "./dist/in-memory.js"
     },
     "./testing": {
       "types": "./dist/testing.d.ts",
@@ -23,8 +23,8 @@
     "directory": "packages/mekakucity-days"
   },
   "scripts": {
-    "build": "tsdown",
-    "test": "vitest run --passWithNoTests"
+    "build": "rm -rf .fixture-build && tsc -p tsconfig.fixture.json && tsdown && rm -rf .fixture-build",
+    "test": "sh -c 'pnpm build && ./node_modules/.bin/vitest run && cargo test' --"
   },
   "author": "RanolP <me@ranolp.dev>",
   "license": "MIT",
@@ -50,6 +50,7 @@
   "keywords": [
     "actor",
     "actor-model",
+    "v8",
     "development-runtime"
   ]
 }

@@ -1,7 +1,7 @@
 import { actorRuntimeConformance } from "@mekakucity/verify";
 import { actorEffectConformance } from "@mekakucity/verify/effect";
 import { Actor, ActorRuntime, actor, state } from "@mekakucity/actors";
-import { InMemoryActorRuntime } from "../src/index.js";
+import { InMemoryActorRuntime } from "../src/in-memory.js";
 import { inMemoryActorRuntimeTestHooks } from "../src/testing.js";
 import { expect, test } from "vitest";
 
