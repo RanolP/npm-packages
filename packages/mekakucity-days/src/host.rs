@@ -517,7 +517,7 @@ impl Host {
         self.db().by_idempotency_key(key)
     }
 
-    /// Waits for an invocation another request is running.
+    /// Waits for an invocation another request (or startup recovery) is running.
     async fn await_finished(&self, id: &str) -> JsonResponse {
         loop {
             match self.invocation(id) {
@@ -689,15 +689,64 @@ impl Host {
     }
 
     /// Starts a fresh invocation with the same action and args as a finished one.
+    pub(crate) async fn retry(self: &Arc<Self>, id: &str) -> JsonResponse {
+        let old = match self.invocation(id) {
+            Ok(Some(old)) => old,
+            Ok(None) => return error(StatusCode::NOT_FOUND, json!({ "error": "unknown invocation", "id": id })),
+            Err(failure) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "intent.db read failed", "message": failure.to_string() }),
+                );
+            }
+        };
+        if old.status == "pending" {
+            return error(StatusCode::CONFLICT, json!({ "error": "invocation is still pending", "id": id }));
+        }
+        let args: Value = serde_json::from_str(&old.args).unwrap_or(Value::Null);
+        match self.create(&old.app, &old.actor_type, &old.actor_id, &old.action, &args, None) {
+            Ok((invocation, _)) => self.run(invocation).await,
+            Err(failure) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "cannot create invocation", "message": failure.to_string() }),
+            ),
+        }
+    }
+
     fn fail_pending(&self, id: &str, reason: &str) -> Result<(), AnyError> {
         let body = json!({ "error": "actor action failed", "message": reason }).to_string();
         self.db().finish(id, "failed", Some(reason), Some((500, &body)))
     }
 
-    /// Startup: starts the scheduler for detached sends that are already due.
-    pub(crate) async fn start(self: &Arc<Self>) -> Result<(), AnyError> {
+    /// Startup: closes the gap between an actor commit and its status update, fails what cannot
+    /// resume, and queues the rest on their actors in creation order before any request is served.
+    pub(crate) async fn recover(self: &Arc<Self>) -> Result<(), AnyError> {
         let _ready = self.db().ready_detached()?;
         self.start_detached();
+        let pending = self.db().pending()?;
+        for invocation in pending {
+            if !self.apps.contains_key(&invocation.app) {
+                self.fail_pending(&invocation.id, "unknown app")?;
+                continue;
+            }
+            if invocation.response_status.is_some() {
+                let key = (invocation.app.clone(), invocation.actor_type.clone(), invocation.actor_id.clone());
+                let stored = Store::open(&store_path(&self.active_dir(), &key))?.load()?;
+                if stored.and_then(|stored| stored.last_invocation_id).as_deref() == Some(invocation.id.as_str()) {
+                    self.db().finish(&invocation.id, "completed", None, None)?;
+                    continue;
+                }
+            }
+            if invocation.recovery_count >= 3 {
+                self.fail_pending(&invocation.id, "crash recovery limit")?;
+                continue;
+            }
+            self.db().set_recovery_count(&invocation.id, invocation.recovery_count + 1)?;
+            // The worker finishes the invocation in intent.db; nobody waits on its reply.
+            if let Err(failure) = self.submit(invocation.clone()).await {
+                eprintln!("cannot resume invocation {}: {failure}", invocation.id);
+            }
+        }
         Ok(())
     }
 }

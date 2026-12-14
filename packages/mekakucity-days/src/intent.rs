@@ -227,6 +227,13 @@ impl IntentDb {
             .optional()?)
     }
 
+    pub(crate) fn pending(&self) -> Result<Vec<Invocation>, AnyError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {COLUMNS} FROM invocations WHERE status = 'pending' ORDER BY created_ms, id"
+        ))?;
+        let rows = statement.query_map([], invocation_from)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
 
     pub(crate) fn load_journal(&self, id: &str) -> Result<Vec<Entry>, AnyError> {
         let mut statement = self.connection.prepare(
@@ -428,6 +435,12 @@ impl IntentDb {
         Ok(())
     }
 
+    pub(crate) fn set_recovery_count(&self, id: &str, count: i64) -> Result<(), AnyError> {
+        self.sync(true)?;
+        self.connection
+            .execute("UPDATE invocations SET recovery_count = ?2 WHERE id = ?1", params![id, count])?;
+        Ok(())
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {

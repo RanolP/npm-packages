@@ -123,7 +123,7 @@ async fn main() -> Result<(), AnyError> {
     host.modules = modules;
     host.test_mode = test_mode;
     let host = Arc::new(host);
-    host.start().await?;
+    host.recover().await?;
     let served = match (frame_out, entry) {
         (Some(frame_out), Some(entry)) => {
             // An entry failure must end the process nonzero with the error and stack on stderr.

@@ -28,6 +28,7 @@ pub(crate) async fn serve(address: SocketAddr, host: Arc<Host>) -> Result<(), An
         .route("/_debug/stats", get(stats))
         .route("/_days/invocations", get(invocations_by_key))
         .route("/_days/invocations/{id}", get(invocation))
+        .route("/_days/invocations/{id}/retry", post(retry))
         .with_state(host);
 
     loop {
@@ -103,6 +104,9 @@ async fn invocations_by_key(
     }
 }
 
+async fn retry(State(host): State<Arc<Host>>, Path(id): Path<String>) -> Response {
+    respond(host.retry(&id).await)
+}
 
 async fn invoke(
     State(host): State<Arc<Host>>,

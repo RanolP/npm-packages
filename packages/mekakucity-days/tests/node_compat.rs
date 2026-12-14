@@ -1,7 +1,7 @@
 //! End-to-end checks: node built-ins inside an actor bundle. Each check prints one "ok" line.
 mod common;
 
-use common::{Server, check};
+use common::{Server, check, request_with};
 use std::path::{Path, PathBuf};
 
 fn node_bundle() -> PathBuf {
@@ -37,6 +37,50 @@ fn a_files_survive_kill_9() {
     let server = spawn(&dir, &[]);
     let after = server.post(&format!("{FILES}/a/readNotes")).body;
     check("a) same content and listing after kill -9 and restart", &before, &after);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Regression caught: async fs ops resolving in an order that differs between runs or after a
+// crash replay, which would make journaled/replayed actions diverge from the first execution.
+#[test]
+fn e_async_fs_resolution_order_is_deterministic() {
+    let mut orders = Vec::new();
+    for run in 0..3 {
+        let dir = data_dir(&format!("e{run}"));
+        let server = spawn(&dir, &[]);
+        let response = server.post(&format!("{FILES}/a/mixed"));
+        assert_eq!(response.status, 200, "{}", response.body);
+        orders.push(response.body);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    check("e) 30 mixed fs.promises ops, run 2 order equals run 1", &orders[0], &orders[1]);
+    check("e) 30 mixed fs.promises ops, run 3 order equals run 1", &orders[0], &orders[2]);
+
+    let dir = data_dir("e-replay");
+    let mut server = spawn(&dir, &[]);
+    let address = server.address;
+    let path = format!("{FILES}/a/mixedSlow");
+    std::thread::spawn(move || {
+        let _ = request_with(address, "POST", &path, "[]", &[("Idempotency-Key", "k-mixed")]);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    server.kill();
+    let server = spawn(&dir, &[]);
+    let mut stored = serde_json::Value::Null;
+    for _ in 0..100 {
+        let response = server.get("/_days/invocations?idempotencyKey=k-mixed");
+        if response.status == 200 {
+            stored = serde_json::from_str(&response.body).unwrap();
+            if stored["status"] != "pending" {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    check("e) replayed invocation status", "completed", stored["status"].as_str().unwrap_or("?"));
+    check("e) order after kill-during-timer replay equals first run", &orders[0], &stored["response"]["body"].to_string());
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -86,7 +130,114 @@ fn b_throwing_action_leaves_no_file_and_no_journal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn start_in_background(server: &Server, path: String, body: &str, key: &str) {
+    let (address, body, key) = (server.address, body.to_owned(), key.to_owned());
+    std::thread::spawn(move || {
+        let _ = request_with(address, "POST", &path, &body, &[("Idempotency-Key", &key)]);
+    });
+}
+
+fn wait_for_completion(server: &Server, key: &str) -> serde_json::Value {
+    let mut stored = serde_json::Value::Null;
+    for _ in 0..100 {
+        let response = server.get(&format!("/_days/invocations?idempotencyKey={key}"));
+        if response.status == 200 {
+            stored = serde_json::from_str(&response.body).unwrap();
+            if stored["status"] != "pending" {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    stored
+}
+
+// Regression caught: a replayed action applying its file write a second time, or never committing
+// it (overlay writes are not journaled; replay must rebuild them from a rolled-back start).
+#[test]
+fn c_file_write_replays_exactly_once() {
+    let dir = data_dir("c");
+    let mut server = spawn(&dir, &[]);
+    assert_eq!(server.post(&format!("{FILES}/a/writeNotes")).status, 200);
+    let before = version(&server);
+    start_in_background(&server, format!("{FILES}/a/writeThenWait"), "[]", "k-c");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    server.kill();
+    let server = spawn(&dir, &[]);
+    let done = wait_for_completion(&server, "k-c");
+    check("c) replayed invocation status", "completed", done["status"].as_str().unwrap_or("?"));
+    let read = server.post(&format!("{FILES}/a/readC"));
+    check("c) file exists once with the right content", r#"{"content":"line\n","version":1}"#, &read.body);
+    check("c) actor version advanced by exactly 1", &(before.parse::<u64>().unwrap() + 1).to_string(), &version(&server));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Accepts connections and keeps each request body.
+fn body_sink() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/sink", listener.local_addr().unwrap());
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let Ok(read) = stream.read(&mut chunk) else { break };
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if rest.len() >= length || read == 0 {
+                        seen.lock().unwrap().push(rest.to_owned());
+                        break;
+                    }
+                }
+                if read == 0 {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    (url, bodies)
+}
+
+// Regression caught: node:crypto reading OS entropy (replay would produce different bytes) or a
+// hash binding that disagrees with the real digest.
+#[test]
+fn d_crypto_digest_and_seeded_random_survive_replay() {
+    let dir = data_dir("d");
+    let (url, bodies) = body_sink();
+    let mut server = spawn(&dir, &[]);
+    start_in_background(&server, format!("{FILES}/a/hashAndRandom"), &format!("[\"{url}\"]"), "k-d");
+    for _ in 0..50 {
+        if !bodies.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let before = bodies.lock().unwrap().first().cloned().expect("action reached its fetch");
+    server.kill();
+    let server = spawn(&dir, &[]);
+    let done = wait_for_completion(&server, "k-d");
+    let result = &done["response"]["body"];
+    check(
+        "d) sha256(\"days\") equals the known digest",
+        "ab51004e9d71a485f160f655fb9e72bcdef8f5ca4178b26938b49471456fd11c",
+        result["digest"].as_str().unwrap_or("?"),
+    );
+    check("d) randomBytes(16) before kill equals after replay", &before, result["random"].as_str().unwrap_or("?"));
+    check("d) the fetch was not re-sent", "1", &bodies.lock().unwrap().len().to_string());
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 /// Runs a case in real node 24.22.1 (through mise) and returns everything it printed.
 fn node_stdout(case_name: &str) -> String {
