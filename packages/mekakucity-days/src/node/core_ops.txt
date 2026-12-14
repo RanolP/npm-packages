@@ -1,0 +1,9 @@
+op_close
+op_get_extras_binding_object
+op_import_sync
+op_import_sync_with_source
+op_lazy_load_esm
+op_pipe
+op_read_all
+op_set_captured_bootstrap
+op_write_all

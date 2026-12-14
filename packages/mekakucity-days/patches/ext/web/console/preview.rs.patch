@@ -1,0 +1,9 @@
+--- a/src/node/ported/preview.rs
++++ b/src/node/ported/preview.rs
+@@ -1,4 +1,5 @@
+-// Copyright 2018-2026 the Deno authors. MIT license.
++// Ported from denoland/deno ext/web/console/preview.rs at commit 15e499e04b45 (MIT license, Copyright 2018-2026 the Deno authors).
++// days-owned copy: edited only for module paths, visibility and error types.
+ use deno_core::op2;
+ use deno_core::v8;
+ 
