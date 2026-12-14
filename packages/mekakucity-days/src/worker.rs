@@ -261,7 +261,7 @@ impl ModuleLoader for WorkerLoader {
 }
 
 pub(crate) fn options(snapshot: Option<&'static [u8]>) -> RuntimeOptions {
-    let mut extensions = vec![crate::invocation::extension(), crate::modules::extension(), crate::workflow::extension()];
+    let mut extensions = vec![crate::invocation::extension(), crate::process::extension(), crate::modules::extension(), crate::workflow::extension()];
     extensions.extend(crate::node::extensions());
     let wrappers = Rc::new(RefCell::new(HashMap::new()));
     wrappers.borrow_mut().insert(wrapper_specifier(CLOUDFLARE_WORKERS), CLOUDFLARE_WORKERS_SOURCE.to_owned());
@@ -278,7 +278,7 @@ pub(crate) fn put_state(state: &mut deno_core::OpState, config: WorkerConfig, st
     let shared: Shared = Rc::new(RefCell::new(None));
     state.put(shared);
     state.put(NodeEnv(config.vars.clone()));
-    state.put(External::new(None, None));
+    state.put(External::new(None, &[], None));
     let mut worker = WorkerState::default();
     worker.config = config;
     state.put(worker);

@@ -12,6 +12,7 @@ mod isolate;
 mod journal;
 mod modules;
 mod node;
+mod process;
 mod store;
 mod test_stdio;
 mod worker;
@@ -36,6 +37,7 @@ struct Arguments {
     data_dir: PathBuf,
     idle: Duration,
     modules: HashMap<String, PathBuf>,
+    path_allow: Vec<PathBuf>,
     workers: HashMap<String, PathBuf>,
     vars: HashMap<String, HashMap<String, String>>,
     test_mode: bool,
@@ -58,6 +60,7 @@ fn arguments() -> Result<Arguments, AnyError> {
     let mut apps = HashMap::new();
     let mut env: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut modules: HashMap<String, PathBuf> = HashMap::new();
+    let mut path_allow: Vec<PathBuf> = Vec::new();
     let mut args = env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -107,6 +110,9 @@ fn arguments() -> Result<Arguments, AnyError> {
                 let (name, text) = assignment.split_once('=').ok_or("--var requires APP_ID:KEY=VALUE")?;
                 vars.entry(app_id.to_owned()).or_default().insert(name.to_owned(), text.to_owned());
             }
+            "--path-allow" => {
+                path_allow.push(PathBuf::from(args.next().ok_or("--path-allow requires a directory")?));
+            }
             _ => return Err(format!("unknown argument {argument}").into()),
         }
     }
@@ -132,7 +138,7 @@ fn arguments() -> Result<Arguments, AnyError> {
     if let Some(unknown) = modules.keys().find(|app_id| !apps.contains_key(*app_id)) {
         return Err(format!("--modules names unknown app {unknown}").into());
     }
-    Ok(Arguments { listen, apps, env, data_dir, idle, modules, workers, vars, test_mode, test_stdio, entry, temp_data })
+    Ok(Arguments { listen, apps, env, data_dir, idle, modules, path_allow, workers, vars, test_mode, test_stdio, entry, temp_data })
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -140,7 +146,7 @@ async fn main() -> Result<(), AnyError> {
     if env::args().nth(1).as_deref() == Some("__snapshot") {
         return heap::snapshot_child(env::args().skip(2).collect()).await;
     }
-    let Arguments { listen: address, apps, env, data_dir, idle, modules, workers, mut vars, test_mode, test_stdio, entry, temp_data } = arguments()?;
+    let Arguments { listen: address, apps, env, data_dir, idle, modules, path_allow, workers, mut vars, test_mode, test_stdio, entry, temp_data } = arguments()?;
     // Claim stdout before anything can print to it.
     let frame_out = if test_stdio { Some(test_stdio::claim_stdout()?) } else { None };
     fs::create_dir_all(&data_dir)?;
@@ -151,6 +157,7 @@ async fn main() -> Result<(), AnyError> {
     let mut host = Host::new(apps, data_dir.clone(), idle)?;
     host.env = env;
     host.modules = modules;
+    host.path_allow = path_allow;
     host.test_mode = test_mode;
     let cell = Arc::new(OnceLock::<Weak<Host>>::new());
     for (app_id, dir) in workers {

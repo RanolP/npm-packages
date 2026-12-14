@@ -37,3 +37,9 @@ zstd = "=0.13.2"
 
 [dev-dependencies]
 socket2 = "=0.6.5"
+
+# Needs ffmpeg and node 24.22.1 on the host; `pnpm run e2e` runs it by name.
+[[test]]
+name = "external"
+path = "tests/external.rs"
+test = false

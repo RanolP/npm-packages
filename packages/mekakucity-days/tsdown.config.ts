@@ -62,4 +62,16 @@ export default defineConfig([
     noExternal: [/@mekakucity\/actors/],
     plugins: [nodeScheme],
   },
+  {
+    entry: { external: "./.fixture-build/fixtures/external/index.js" },
+    outDir: "./fixtures/external/dist",
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+    dts: false,
+    sourcemap: false,
+    external: [/^node:/],
+    noExternal: [/@mekakucity\/actors/],
+    plugins: [nodeScheme],
+  },
 ]);

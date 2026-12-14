@@ -182,7 +182,7 @@ async fn run_actor_worker(
     if let Err(error) = std::fs::create_dir_all(&scratch) {
         eprintln!("actor worker cannot create scratch dir {}: {error}", scratch.display());
     }
-    let external = External::new(host.modules.get(&key.0).map(PathBuf::as_path), Some(scratch));
+    let external = External::new(host.modules.get(&key.0).map(PathBuf::as_path), &host.path_allow, Some(scratch));
     let mut live: Option<Live> = None;
     loop {
         let command = match tokio::time::timeout(host.idle, receiver.recv()).await {

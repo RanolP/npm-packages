@@ -1,5 +1,6 @@
 use crate::intent::{IntentDb, now_ms};
 use crate::journal::{Entry, Journal, Step, hash_parts};
+use crate::process::{ProcDone, ProcState};
 use deno_core::{OpState, extension, op2};
 use deno_error::JsErrorBox;
 use http_body_util::{BodyExt, Full};
@@ -49,6 +50,7 @@ enum FetchState {
 
 pub(crate) enum Done {
     Fetch(FetchDone),
+    Proc(ProcDone),
 }
 
 pub(crate) struct FetchDone {
@@ -73,6 +75,7 @@ pub(crate) struct Ctx {
     fetches: HashMap<u64, FetchState>,
     bodies: HashMap<u64, Vec<u8>>,
     pub(crate) sender: mpsc::UnboundedSender<Done>,
+    pub(crate) procs: HashMap<u64, ProcState>,
     client: Client,
     failure: Option<String>,
     pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -80,6 +83,8 @@ pub(crate) struct Ctx {
 
 impl Drop for Ctx {
     fn drop(&mut self) {
+        // A process still running when the invocation ends (failure, restart) must not outlive it.
+        self.kill_running();
         for task in &self.tasks {
             task.abort();
         }
@@ -233,6 +238,7 @@ impl Ctx {
                 self.bodies.insert(id, head.blob.clone());
                 Ok(fetch_event(id, head.result.as_deref().unwrap_or("{}")))
             }
+            "proc_chunk" | "proc_exit" => self.replay_proc(head),
             other => Err(format!(
                 "nondeterminism at seq {}: expected {other}, got a wait for the next event",
                 head.seq
@@ -904,6 +910,7 @@ pub(crate) fn begin(shared: &Shared, start: Start) -> mpsc::UnboundedReceiver<Do
         fetches: HashMap::new(),
         bodies: HashMap::new(),
         sender,
+        procs: HashMap::new(),
         client: start.client,
         failure: None,
         tasks: Vec::new(),
@@ -970,8 +977,9 @@ pub(crate) async fn next_event(
                 }
             }
             let in_flight = ctx.fetches.values().any(|state| matches!(state, FetchState::InFlight));
+            let in_flight = in_flight || ctx.procs_running();
             if earliest.is_none() && !in_flight {
-                return Err("action is waiting on nothing: no timer or fetch can wake it".to_owned());
+                return Err("action is waiting on nothing: no timer, fetch or process can wake it".to_owned());
             }
             earliest.map(|(_, deadline)| Duration::from_millis((deadline - now).max(0) as u64))
         };
@@ -987,6 +995,7 @@ pub(crate) async fn next_event(
         let ctx = guard.as_mut().ok_or("no running invocation")?;
         return match done {
             Done::Fetch(done) => ctx.live_fetch_done(done),
+            Done::Proc(done) => ctx.live_proc_done(done),
         };
     }
 }

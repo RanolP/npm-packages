@@ -46,6 +46,8 @@ pub(crate) struct Host {
     pub(crate) env: HashMap<String, HashMap<String, String>>,
     /// Read-only npm package directory per app, from --modules APP_ID=DIR.
     pub(crate) modules: HashMap<String, PathBuf>,
+    /// Directories child processes may run from and see on PATH, from --path-allow.
+    pub(crate) path_allow: Vec<PathBuf>,
     /// Cloudflare Worker apps, from --worker APP_ID=DIR.
     pub(crate) web: HashMap<String, crate::worker::WorkerApp>,
 }
@@ -129,6 +131,7 @@ impl Host {
             intent: StdMutex::new(intent),
             env: HashMap::new(),
             modules: HashMap::new(),
+            path_allow: Vec::new(),
             web: HashMap::new(),
         })
     }
@@ -223,7 +226,7 @@ impl Host {
             app_id.to_owned(),
             bundle.to_owned(),
             self.env.get(app_id).cloned().unwrap_or_default(),
-            External::new(self.modules.get(app_id).map(PathBuf::as_path), None),
+            External::new(self.modules.get(app_id).map(PathBuf::as_path), &self.path_allow, None),
         )
             .map_err(|error| error.to_string())?;
         workers.insert(app_id.to_owned(), worker.clone());
@@ -728,6 +731,9 @@ impl Host {
         self.start_detached();
         let pending = self.db().pending()?;
         for invocation in pending {
+            // A child the killed host left running must not outlive the invocation that spawned it, whatever
+            // happens to the invocation next.
+            crate::process::kill_orphans(&self.db(), &invocation.id);
             if !self.apps.contains_key(&invocation.app) {
                 self.fail_pending(&invocation.id, "unknown app")?;
                 continue;

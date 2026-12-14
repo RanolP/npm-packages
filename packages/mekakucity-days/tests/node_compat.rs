@@ -392,14 +392,14 @@ fn i_webcrypto_unsupported_calls_still_throw_by_name() {
 }
 
 // Regression caught: node:child_process failing at import (breaking every bundle that merely
-// references it) or spawn quietly doing nothing instead of throwing.
+// references it) or spawn quietly doing nothing instead of naming the missing --path-allow entry.
 #[test]
 fn g_child_process_imports_and_spawn_throws() {
     let dir = data_dir("g");
     let server = spawn(&dir, &[]);
     let result = actor_result(&server, "childProcessStub");
     check("g) node:child_process imports (spawn is a function)", "function", result["imported"].as_str().unwrap_or("?"));
-    check("g) spawn throws not supported", "true", &result["message"].as_str().unwrap_or("").contains("child_process.spawn is not supported").to_string());
+    check("g) spawn of a command outside --path-allow throws", "true", &result["message"].as_str().unwrap_or("").contains("not found in --path-allow").to_string());
     let stubs = actor_result(&server, "unsupportedStubs");
     check("g) http.request and net.connect throw not supported", "true", &stubs.as_array().unwrap().iter().all(|m| m.as_str().unwrap_or("").contains("not supported")).to_string());
     drop(server);

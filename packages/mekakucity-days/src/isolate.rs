@@ -42,7 +42,7 @@ impl Isolate {
     }
 
     async fn load_bound(bundle: &str, connection: Rc<Connection>, env: HashMap<String,String>, external: External, binding: Option<invocation::ActorBinding>) -> Result<Self,AnyError> {
-        let mut extensions = vec![invocation::extension(), modules::extension()];
+        let mut extensions = vec![invocation::extension(), crate::process::extension(), modules::extension()];
         extensions.extend(crate::node::extensions());
         let wrappers = Rc::new(RefCell::new(HashMap::new()));
         let has_modules = external.modules.is_some();

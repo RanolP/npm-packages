@@ -140,5 +140,5 @@
       globalThis.__kProcEvent?.(event);
     }
   };
-  globalThis.__kReset = () => { timers.clear(); pending.clear(); };
+  globalThis.__kReset = () => { timers.clear(); pending.clear(); globalThis.__kProcReset?.(); };
 })();

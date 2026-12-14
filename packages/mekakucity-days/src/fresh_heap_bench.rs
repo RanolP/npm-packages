@@ -16,7 +16,7 @@ use std::time::Instant;
 const N: usize = 20;
 
 fn exts() -> Vec<deno_core::Extension> {
-    let mut e = vec![crate::invocation::extension(), crate::modules::extension(), crate::workflow::extension()];
+    let mut e = vec![crate::invocation::extension(), crate::process::extension(), crate::modules::extension(), crate::workflow::extension()];
     e.extend(crate::node::extensions());
     e
 }
@@ -31,7 +31,7 @@ fn put_state(state: &mut deno_core::OpState, config: WorkerConfig) {
     let shared: Shared = Rc::new(RefCell::new(None));
     state.put(shared);
     state.put(NodeEnv(config.vars.clone()));
-    state.put(External::new(None, None));
+    state.put(External::new(None, &[], None));
     let mut w = WorkerState::default();
     w.config = config;
     state.put(w);

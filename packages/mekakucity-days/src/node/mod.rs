@@ -46,7 +46,7 @@ pub(crate) fn extensions() -> Vec<Extension> {
     // Modules that need sockets or processes import fine and throw a named error when called.
     esm.retain(|file| !STUBBED.contains(&&*file.specifier));
     esm.retain(|file| file.specifier != "ext:deno_web/01_console.js" && file.specifier != "ext:deno_node/internal/util/inspect.mjs");
-    esm.push(ExtensionFileSource::new("node:child_process", ascii_str_include!("js/stubs/child_process.js")));
+    esm.push(ExtensionFileSource::new("node:child_process", ascii_str_include!("js/child_process.js")));
     esm.push(ExtensionFileSource::new("node:module", ascii_str_include!("js/module.js")));
     esm.push(ExtensionFileSource::new("node:cluster", ascii_str_include!("js/stubs/cluster.js")));
     esm.push(ExtensionFileSource::new("node:dgram", ascii_str_include!("js/stubs/dgram.js")));
