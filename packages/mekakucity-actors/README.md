@@ -4,7 +4,7 @@
 
 ## Install the contract and a runtime
 
-Install this package with a runtime implementation. `@mekakucity/days` is the in-memory runtime for local development and tests.
+Install this package with a runtime implementation. `@mekakucity/days` runs actors for tests, each in its own V8 isolate.
 
 ```sh
 pnpm add @mekakucity/actors @mekakucity/days
@@ -22,7 +22,7 @@ Create one runtime and open its transaction context with `runtime.run(...)`. The
 
 ```ts
 import { Actor, action, actor, state } from "@mekakucity/actors";
-import { InMemoryActorRuntime } from "@mekakucity/days";
+import { DaysRuntime } from "@mekakucity/days";
 
 @actor("counter")
 class Counter extends Actor<Counter, { initial: number }> {
@@ -34,7 +34,8 @@ class Counter extends Actor<Counter, { initial: number }> {
   }
 }
 
-const runtime = new InMemoryActorRuntime();
+// days bundles the modules that define the actors into its actor isolates.
+const runtime = await DaysRuntime.start({ entries: ["./src/counter.ts"] });
 
 await runtime.run(async () => {
   const counter = await Actor.spawn(Counter, { initial: 0 });
@@ -109,7 +110,6 @@ Augment `ActorContext` with application-owned values, then configure the runtime
 
 ```ts
 import type { ActorContextProvider } from "@mekakucity/actors";
-import { InMemoryActorRuntime } from "@mekakucity/days";
 
 declare module "@mekakucity/actors" {
   interface ActorContext {
@@ -126,7 +126,8 @@ const contextProvider: ActorContextProvider<{ requestId: string }> = {
   }),
 };
 
-const runtime = new InMemoryActorRuntime({ contextProvider });
+// Pass the provider to a runtime that accepts one, such as createActorHost({ contextProvider })
+// from @mekakucity/durable-object. @mekakucity/days has no context provider.
 ```
 
 An actor reads the current invocation through `this.ctx`. The value is cached only for that invocation and is never stored in actor state or snapshots. Nested actor calls preserve the outer carried value without calling `carry()` again. Detached actions receive `undefined` as their carried value.
@@ -170,7 +171,7 @@ this.asRef.add.schedule({ after: { ms: 1000 } }).runDetached(1);
 
 A schedule accepts exactly one of `after.ms` or `at`. `after.ms` is measured from the sending segment's commit. A date in the past becomes eligible immediately. Scheduled messages use the same outbox and rollback rules as other detached messages, and `runDetached(...)` returns `void`.
 
-Plain `runDetached(...)` is exactly `schedule({ after: { ms: 0 } }).runDetached(...)`, and runtimes order messages to one target by due time and then send order. `@mekakucity/days` keeps pending schedules only in memory, while `@mekakucity/durable-object` persists them.
+Plain `runDetached(...)` is exactly `schedule({ after: { ms: 0 } }).runDetached(...)`, and runtimes order messages to one target by due time and then send order. `@mekakucity/days` keeps pending schedules only in the test process's memory, while `@mekakucity/durable-object` persists them.
 
 ## External I/O
 
@@ -230,7 +231,7 @@ await runtime.run(async () => {
 });
 ```
 
-Orders are named by order ID so the payment gateway can find them in a later transaction. The authorization request leaves the outbox only after the checkout transaction commits. The payment result is applied in its own transaction. Using the order ID as an idempotency key makes redelivery safe for a runtime that supports it. `@mekakucity/days` attempts each detached message once; if its handler fails, it discards the delivery's uncommitted work, releases the message's references, and does not retry.
+Orders are named by order ID so the payment gateway can find them in a later transaction. The authorization request leaves the outbox only after the checkout transaction commits. The payment result is applied in its own transaction. Using the order ID as an idempotency key makes redelivery safe for a runtime that supports it. `@mekakucity/days` attempts each detached message once; if its handler fails, it discards the delivery's uncommitted work and does not retry.
 
 Use `orNull()` for optional lookups, `orThrow()` when a missing actor should fail with an optional custom error, and `orSpawn()` to create a missing named actor.
 
