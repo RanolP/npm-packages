@@ -26,11 +26,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: days-*
-          path: binaries
+          path: ${{ runner.temp }}/binaries
       - name: Place the days binaries in their platform packages
         run: |
           for platform in darwin-arm64 linux-x64 linux-arm64; do
-            install -m 755 "binaries/days-$platform/days" "packages/mekakucity-days-$platform/days"
+            install -m 755 "$RUNNER_TEMP/binaries/days-$platform/days" "packages/mekakucity-days-$platform/days"
           done
       - name: Create Release Pull Request
         uses: changesets/action@v1
