@@ -1,0 +1,78 @@
+import type { ActorDescriptor, ActorDetachedSchedule } from "@mekakucity/actors";
+import type { Encoded } from "./codec.js";
+
+/**
+ * Lines between the test process and the days host. Every `body`, `value` and `error` is codec-encoded.
+ *
+ * - test process → host: {@link InvokeLine}, {@link ResetLine}, {@link ReplyLine}
+ * - host → test process: {@link DoneLine}, {@link RequestLine}
+ */
+export interface InvokeLine {
+  readonly t: "invoke";
+  readonly id: number;
+  /** Routes the line to this actor's isolate; the host starts one on first use. */
+  readonly actor: string;
+  readonly body: Encoded;
+}
+
+export interface ResetLine {
+  readonly t: "reset";
+  readonly id: number;
+}
+
+export type DoneLine =
+  | { readonly t: "done"; readonly id: number; readonly ok: true; readonly value?: Encoded }
+  | { readonly t: "done"; readonly id: number; readonly ok: false; readonly error: Encoded };
+
+export interface RequestLine {
+  readonly t: "req";
+  readonly id: number;
+  readonly actor: string;
+  readonly body: Encoded;
+}
+
+export type ReplyLine =
+  | { readonly t: "reply"; readonly id: number; readonly ok: true; readonly value: Encoded }
+  | { readonly t: "reply"; readonly id: number; readonly ok: false; readonly error: Encoded };
+
+export type StateData = Record<string, unknown>;
+
+/**
+ * What an isolate runs. `init` constructs the actor first, restoring `snapshot` when given; an invoke with
+ * `init` and no `action` answers with the new actor's state.
+ */
+export interface InvokeBody {
+  readonly type: string;
+  readonly init?: { readonly input: unknown; readonly snapshot: StateData | null };
+  readonly action?: string;
+  readonly args?: readonly unknown[];
+}
+
+/** What an isolate asks the test process for while one of its actions runs. */
+export type HostRequest =
+  | { readonly op: "commit"; readonly state: StateData }
+  | { readonly op: "spawn"; readonly type: string; readonly input: unknown; readonly key: string | null }
+  | { readonly op: "resolve"; readonly type: string; readonly key: string }
+  | { readonly op: "call"; readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[] }
+  | { readonly op: "read"; readonly target: ActorDescriptor }
+  | {
+    readonly op: "detach";
+    readonly target: ActorDescriptor;
+    readonly action: string;
+    readonly args: readonly unknown[];
+    readonly schedule: ActorDetachedSchedule;
+  };
+
+/** An actor's committed state: the answer to `spawn`, `resolve` and `read`. */
+export interface ActorView {
+  readonly id: string;
+  readonly version: number;
+  readonly snapshot: StateData;
+}
+
+/** The answer to `call`: the result, then the callee's state after the action. */
+export interface CallReply {
+  readonly value: unknown;
+  readonly version: number;
+  readonly snapshot: StateData;
+}

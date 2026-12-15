@@ -1,14 +1,18 @@
-interface DenoCore {
-  readonly AsyncVariable: new <Value>() => {
-    enter(value: Value): unknown;
-    get(): Value | undefined;
-  };
-  setAsyncContext(context: unknown): void;
+// `node:async_hooks` inside an actor isolate: the AsyncLocalStorage that @mekakucity/actors needs, on deno_core's
+// async context variables.
+interface AsyncVariable<Value> {
+  enter(value: Value): unknown;
+  get(): Value | undefined;
 }
 
-declare const Deno: { readonly core: DenoCore };
+declare const Deno: {
+  readonly core: {
+    readonly AsyncVariable: new <Value>() => AsyncVariable<Value>;
+    setAsyncContext(context: unknown): void;
+  };
+};
 
-class AsyncLocalStorageImpl<Value> {
+export class AsyncLocalStorage<Value> {
   readonly #variable = new Deno.core.AsyncVariable<Value | undefined>();
 
   run<Result, Args extends unknown[]>(store: Value, callback: (...args: Args) => Result, ...args: Args): Result {
@@ -20,10 +24,6 @@ class AsyncLocalStorageImpl<Value> {
     }
   }
 
-  getStore(): Value | undefined {
-    return this.#variable.get();
-  }
-
   exit<Result, Args extends unknown[]>(callback: (...args: Args) => Result, ...args: Args): Result {
     const previous = this.#variable.enter(undefined);
     try {
@@ -32,6 +32,8 @@ class AsyncLocalStorageImpl<Value> {
       Deno.core.setAsyncContext(previous);
     }
   }
-}
 
-export const AsyncLocalStorage = AsyncLocalStorageImpl;
+  getStore(): Value | undefined {
+    return this.#variable.get();
+  }
+}
