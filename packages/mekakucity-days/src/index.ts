@@ -1,2 +1,2 @@
-export { InMemoryActorRuntime } from "./in-memory-actor-runtime.js";
-export type { InMemoryActorRuntimeOptions } from "./in-memory-actor-runtime.js";
+export { DaysRuntime } from "./runtime.js";
+export type { DaysRuntimeOptions } from "./runtime.js";

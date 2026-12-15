@@ -1,0 +1,33 @@
+name: Days binaries
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - packages/mekakucity-days/Cargo.*
+      - packages/mekakucity-days/host/**
+      - .github/workflows/days-binaries.yml
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            os: macos-15
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+        working-directory: packages/mekakucity-days
+      - uses: actions/upload-artifact@v4
+        with:
+          name: days-${{ matrix.platform }}
+          path: packages/mekakucity-days/target/release/days
+          if-no-files-found: error
