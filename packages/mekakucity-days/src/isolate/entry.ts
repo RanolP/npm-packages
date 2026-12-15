@@ -13,12 +13,14 @@ import {
   resolveDueAt,
   type ActorConstructor,
   type ActorContext,
+  type ActorContextProvider,
   type ActorDescriptor,
   type ActorDetachedSchedule,
   type ActorInput,
   type ActorRef,
 } from "@mekakucity/actors";
 import {
+  ActorInvocationContext,
   actorClassOf,
   actorClassOrThrow,
   actorRefSurfaceFor,
@@ -47,6 +49,16 @@ const request = async (body: HostRequest): Promise<unknown> => {
   throw decode(reply.error, errorClasses);
 };
 
+/** The provider `useDays({ context })` bundled in, if any. */
+const contextProvider = (): ActorContextProvider | undefined => {
+  const context = (globalThis as { __daysContext?: { module: string; export: string; provider?: Partial<ActorContextProvider> } }).__daysContext;
+  if (!context) return undefined;
+  if (typeof context.provider?.build !== "function") {
+    throw new ActorRuntimeError(`${context.module} has no ActorContextProvider export "${context.export}"`);
+  }
+  return context.provider as ActorContextProvider;
+};
+
 const fieldsOf = (data: StateData): Map<string, string> =>
   new Map(Object.entries(data).map(([key, value]) => [key, JSON.stringify(encode(value))]));
 
@@ -56,13 +68,21 @@ class IsolateActorRuntime extends ActorRuntime {
   readonly #instance: Actor<unknown, unknown>;
   readonly #refs = new WeakSet<object>();
   readonly #snapshots = new Map<string, { version: number; data: StateData }>();
-  readonly #turn = new AsyncLocalStorage<true>();
+  readonly #provider = contextProvider();
+  /** The invocation whose code is running, for `this.ctx`. */
+  readonly #turn = new AsyncLocalStorage<ActorInvocationContext>();
+  /** Invocations of the running action that have not settled, its top-level one first. */
+  readonly #open = new Set<ActorInvocationContext>();
   /** Per-field encodings of the last committed state, to tell whether a commit changes anything. */
   #committed: Map<string, string>;
+  #version: number;
+  /** Fields the running action has committed. */
+  #changed = new Set<string>();
 
-  constructor(type: string, id: string, input: unknown, snapshot: StateData | null) {
+  constructor(type: string, id: string, input: unknown, snapshot: StateData | null, version: number) {
     super();
     this.#self = { type, id };
+    this.#version = version;
     const Type = actorClassOrThrow(type);
     if (actorTypeIdOrThrow(Type) !== type) throw new ActorRuntimeError(`Actor type mismatch for ${type}`);
     this.#instance = this.withActiveRuntime(() => new Type(this.#hydrate(input)));
@@ -74,20 +94,31 @@ class IsolateActorRuntime extends ActorRuntime {
     return createSnapshot(this.#record()).data as StateData;
   }
 
-  /** The top-level action of an invoke. A failure restores the state the action started from. */
-  async invoke(actionName: string, args: readonly unknown[]): Promise<unknown> {
+  /**
+   * The top-level action of an invoke. A failure restores the state the action started from. Its transaction
+   * hooks run once it settled: afterCommit after the final commit, onRollback after the restore.
+   */
+  async invoke(actionName: string, args: readonly unknown[], carried: unknown, origin: ActorDescriptor | undefined): Promise<unknown> {
     const entry = this.state();
+    const invocation = new ActorInvocationContext(carried, this.#provider, this.#self, origin);
+    this.#open.add(invocation);
+    this.#changed = new Set();
+    let result: unknown;
     try {
-      const value = await this.#runAction(actionName, args);
-      const result = this.#cloneResult(actionName, value);
+      const value = await this.#runAction(invocation, actionName, args);
+      result = this.#cloneResult(actionName, value);
       await this.#commit();
-      return result;
     } catch (error) {
+      this.#open.delete(invocation);
       restoreState(this.#record(), entry, (value) => this.#hydrate(value));
       // Persists the restored state only if the action committed before a call out.
       await this.#commit();
+      await this.run(() => invocation.afterRollback(error));
       throw error;
     }
+    this.#open.delete(invocation);
+    await this.run(() => invocation.afterCommit(this.#version, [...this.#changed]));
+    return result;
   }
 
   run<Result>(work: () => Result | Promise<Result>): Promise<Awaited<Result>> {
@@ -95,21 +126,21 @@ class IsolateActorRuntime extends ActorRuntime {
   }
 
   async spawn<T extends Actor<unknown, unknown>>(Type: ActorConstructor<T>, input: ActorInput<T>, key?: string): Promise<ActorRef<T>> {
-    await this.#commit();
+    await this.#commitSegment();
     const type = actorTypeIdOrThrow(Type);
     const view = await request({ op: "spawn", type, input, key: key ?? null }) as ActorView;
     return this.#remember<T>({ type, id: view.id }, view);
   }
 
   async resolve<T extends Actor<unknown, unknown>>(Type: ActorConstructor<T>, key: string): Promise<ActorRef<T> | null> {
-    await this.#commit();
+    await this.#commitSegment();
     const type = actorTypeIdOrThrow(Type);
     const view = await request({ op: "resolve", type, key }) as ActorView | null;
     return view && this.#remember<T>({ type, id: view.id }, view);
   }
 
   async refreshValues<T extends Actor<unknown, unknown>>(ref: ActorRef<T> | ActorDescriptor): Promise<ActorRef<T>> {
-    await this.#commit();
+    await this.#commitSegment();
     const target = { type: ref.type, id: ref.id };
     const view = await request({ op: "read", target }) as ActorView;
     this.observeRead(target, view.version);
@@ -122,15 +153,16 @@ class IsolateActorRuntime extends ActorRuntime {
   }
 
   actorContextOf(instance: object): ActorContext {
-    if (instance !== this.#instance || !this.#turn.getStore()) throw new ActorContextUnavailableError();
-    throw new ActorContextUnavailableError("days has no ActorContextProvider");
+    const invocation = this.#turn.getStore();
+    if (instance !== this.#instance || !invocation) throw new ActorContextUnavailableError();
+    return invocation.get();
   }
 
   async invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[]): Promise<unknown> {
     if (this.#isSelf(ref)) {
       return this.invokeLocalAction(this.#instance, actionName, args, () => this.#method(actionName).apply(this.#instance, this.#hydrate(args)));
     }
-    await this.#commit();
+    await this.#commitSegment();
     const target = { type: ref.type, id: ref.id };
     const reply = await request({ op: "call", target, action: actionName, args: this.#cloneArgs(args) }) as CallReply;
     this.#snapshots.set(this.#key(target), { version: reply.version, data: reply.snapshot });
@@ -138,20 +170,36 @@ class IsolateActorRuntime extends ActorRuntime {
     return this.#hydrate(reply.value);
   }
 
-  // A same-actor call is a sub-transaction: its failure restores the state it started from.
+  /**
+   * A same-actor call is a sub-transaction: its failure restores the state it started from. With a context
+   * provider it gets its own invocation: its onRollback hooks run when it fails, and its other hooks join the
+   * caller's when it succeeds.
+   */
   invokeLocalAction(_instance: object, _actionName: string, _args: unknown[], run: () => unknown): unknown {
     const saved = this.state();
-    const fail = (error: unknown): never => {
+    const parent = this.#turn.getStore();
+    const child = this.#provider && parent && new ActorInvocationContext(parent.carried, this.#provider, this.#self, parent.origin);
+    if (child) this.#open.add(child);
+    const fail = (error: unknown): never | Promise<never> => {
       restoreState(this.#record(), saved, (value) => this.#hydrate(value));
-      throw error;
+      if (!child) throw error;
+      this.#open.delete(child);
+      return child.afterRollback(error).then(() => { throw error; });
+    };
+    const succeed = (value: unknown): unknown => {
+      if (child) {
+        this.#open.delete(child);
+        child.mergeHooksInto(parent!);
+      }
+      return value;
     };
     let result: unknown;
     try {
-      result = run();
+      result = child ? this.#turn.run(child, run) : run();
     } catch (error) {
       return fail(error);
     }
-    return result instanceof Promise ? result.catch(fail) : result;
+    return result instanceof Promise ? result.then(succeed, fail) : succeed(result);
   }
 
   runDetached(ref: ActorDescriptor, actionName: string, args: unknown[], schedule: ActorDetachedSchedule): void {
@@ -175,9 +223,9 @@ class IsolateActorRuntime extends ActorRuntime {
     return deepFreeze(this.#hydrate(structuredClone(snapshot.data[key])));
   }
 
-  #runAction(actionName: string, args: readonly unknown[]): Promise<unknown> {
+  #runAction(invocation: ActorInvocationContext, actionName: string, args: readonly unknown[]): Promise<unknown> {
     const method = this.#method(actionName);
-    return this.run(() => this.#turn.run(true, () => method.apply(this.#instance, this.#hydrate([...args]))));
+    return this.run(() => this.#turn.run(invocation, () => method.apply(this.#instance, this.#hydrate([...args]))));
   }
 
   #method(actionName: string): (...args: unknown[]) => unknown {
@@ -208,7 +256,15 @@ class IsolateActorRuntime extends ActorRuntime {
     if (changed.length === 0) return;
     const version = await request({ op: "commit", state: data }) as number;
     this.#committed = next;
+    this.#version = version;
+    for (const key of changed) this.#changed.add(key);
     this.emitCommit({ actor: { ...this.#self }, version, changed });
+  }
+
+  /** The commit before a call out: hooks the open invocations registered so far run once it is done. */
+  async #commitSegment(): Promise<void> {
+    await this.#commit();
+    await ActorInvocationContext.afterSegmentCommit([...this.#open], this.#version, [...this.#changed]);
   }
 
   #record() {
@@ -250,9 +306,9 @@ class IsolateActorRuntime extends ActorRuntime {
 let runtime: IsolateActorRuntime | undefined;
 
 const run = async (actor: string, body: InvokeBody): Promise<unknown> => {
-  if (body.init) runtime = new IsolateActorRuntime(body.type, actor, body.init.input, body.init.snapshot);
+  if (body.init) runtime = new IsolateActorRuntime(body.type, actor, body.init.input, body.init.snapshot, body.init.version);
   if (!runtime) throw new ActorRuntimeError(`Actor ${actor} is not loaded in its isolate`);
-  return body.action === undefined ? runtime.state() : runtime.invoke(body.action, body.args ?? []);
+  return body.action === undefined ? runtime.state() : runtime.invoke(body.action, body.args ?? [], body.carried, body.origin);
 };
 
 const handle = async (text: string): Promise<string> => {

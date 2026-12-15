@@ -52,8 +52,26 @@ await runtime.run(async () => { /* spawn and call actors */ });
 
 `runtime.fork()` switches to a copy of the committed state and `runtime.drop()` returns to the state before it.
 
+## Give actors `this.ctx`
+
+Pass the app's `ActorContextProvider` and the module that exports it:
+
+```ts
+import { actorContextProvider } from "../src/actor-context.js";
+
+const days = useDays({
+  entry: "./src/actors.ts",
+  context: { provider: actorContextProvider, module: "./src/actor-context.ts", export: "actorContextProvider" },
+});
+```
+
+- `provider.carry()` runs in the test process when a test calls an actor, so it sees the test's async context, such as the current caller.
+- `module` is bundled into the actor isolates, and its `export` builds `this.ctx` there from the carried value. It must be the same provider as `provider`.
+- A call from one actor to another carries the same value. A detached action gets no carried value, and its `origin` is its own actor.
+- `afterCommit` hooks run after the commit they belong to, and `onRollback` hooks after the state is restored. The hooks of a failed same-actor call roll back with it.
+
 ## What an actor isolate has
 
-`structuredClone`, `setTimeout`/`setInterval`, `console` (written to stderr), `crypto.getRandomValues` and `crypto.randomUUID`, and `TextEncoder`/`TextDecoder`. Importing any other `node:*` module fails when the actors are bundled. `this.ctx` throws `ActorContextUnavailableError`: days has no `ActorContextProvider`.
+`structuredClone`, `setTimeout`/`setInterval`, `console` (written to stderr), `crypto.getRandomValues` and `crypto.randomUUID`, and `TextEncoder`/`TextDecoder`. Importing any other `node:*` module fails when the actors are bundled. `this.ctx` throws `ActorContextUnavailableError` unless `useDays` gets a `context`.
 
 State lives in the test process's memory. Nothing survives the process, and detached messages run on its timers.
