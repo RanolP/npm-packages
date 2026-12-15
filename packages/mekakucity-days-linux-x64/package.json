@@ -1,6 +1,6 @@
 {
   "name": "@mekakucity/days-linux-x64",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "description": "days host binary for linux-x64",
   "license": "MIT",
   "repository": {
@@ -8,8 +8,16 @@
     "url": "https://github.com/RanolP/npm-packages",
     "directory": "packages/mekakucity-days-linux-x64"
   },
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "libc": ["glibc"],
-  "files": ["days"]
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "days"
+  ]
 }

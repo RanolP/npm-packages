@@ -1,6 +1,6 @@
 {
   "name": "@mekakucity/days",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "description": "Runs @mekakucity/actors with one V8 isolate per actor, for tests",
   "type": "module",
   "main": "./dist/index.js",

@@ -1,5 +1,19 @@
 # @mekakucity/days
 
+## 1.0.0
+
+### Major Changes
+
+- e22a892: Replace the in-memory runtime with `DaysRuntime`, which runs every actor in its own V8 isolate of a days host process. The host ships as prebuilt binaries for darwin-arm64, linux-x64 and linux-arm64 in the optional `@mekakucity/days-<platform>` packages.
+
+  `InMemoryActorRuntime` and `@mekakucity/days/testing` are removed. In vitest, call `useDays({ entry })` from `@mekakucity/days/vitest` in a test file: each test runs on a copy of the file's `beforeAll` state, dropped afterwards. Actor isolates provide `structuredClone`, timers, `console`, `crypto.getRandomValues`/`randomUUID` and `TextEncoder`/`TextDecoder`; other `node:*` imports fail when the actors are bundled.
+
+### Patch Changes
+
+- 0ddc3a5: Run after-commit hooks registered before a segment commit once, right after that segment commits, so notifications emitted before a call to another actor, a spawn, a named lookup or a refresh reach subscribers before the action returns instead of all at once after its final commit.
+
+  `@mekakucity/days`, `@mekakucity/durable-object` and `@mekakucity/verify` now require `@mekakucity/actors` 0.7.2 or later, because the runtimes call the new `ActorInvocationContext.afterSegmentCommit`.
+
 ## 0.5.0
 
 ### Minor Changes

@@ -1,5 +1,19 @@
 # @mekakucity/durable-object
 
+## 0.5.0
+
+### Minor Changes
+
+- 0c7705a: Add `registerWireError` so a thrown error of a registered class is rebuilt with its prototype and allowlisted fields when it crosses an isolate boundary.
+
+### Patch Changes
+
+- 3e8559f: Reject the invoke waiting on delivery when the outbox drain itself fails on a storage error, instead of leaving it to hang until the handler's budget runs out.
+- d8ad183: Read the first outbox row without leaving a storage list cursor open, which made the next write fail with "database is locked" on SQLite-backed storage.
+- 0ddc3a5: Run after-commit hooks registered before a segment commit once, right after that segment commits, so notifications emitted before a call to another actor, a spawn, a named lookup or a refresh reach subscribers before the action returns instead of all at once after its final commit.
+
+  `@mekakucity/days`, `@mekakucity/durable-object` and `@mekakucity/verify` now require `@mekakucity/actors` 0.7.2 or later, because the runtimes call the new `ActorInvocationContext.afterSegmentCommit`.
+
 ## 0.4.3
 
 ### Patch Changes
