@@ -1,5 +1,11 @@
 # @mekakucity/days
 
+## 1.1.0
+
+### Minor Changes
+
+- 52bfe5e: `useDays({ context })` gives actors `this.ctx` from an `ActorContextProvider`, with its transaction hooks.
+
 ## 1.0.0
 
 ### Major Changes
