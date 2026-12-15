@@ -11,6 +11,7 @@ import {
   resolveDueAt,
   type ActorConstructor,
   type ActorContext,
+  type ActorContextProvider,
   type ActorDescriptor,
   type ActorDetachedSchedule,
   type ActorInput,
@@ -32,7 +33,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { daysBinary } from "./binary.js";
-import { bundleActors } from "./bundle.js";
+import { bundleActors, type BundledContext } from "./bundle.js";
 import { DaysHost } from "./host.js";
 import type { ActorView, CallReply, HostRequest, InvokeBody, StateData } from "./protocol.js";
 
@@ -41,6 +42,16 @@ export interface DaysRuntimeOptions {
   readonly entries: readonly string[];
   /** The days host binary; defaults to the one built for this package. */
   readonly binary?: string;
+  /** Gives actors `this.ctx`. */
+  readonly context?: DaysContextOptions;
+}
+
+/**
+ * The ActorContextProvider of the actors. `provider.carry()` runs in the test process, where calls start;
+ * `build()` runs in the actor isolates, from the `export` of `module`, which is bundled with the actors.
+ */
+export interface DaysContextOptions extends BundledContext {
+  readonly provider: ActorContextProvider;
 }
 
 interface StoredActor {
@@ -83,10 +94,17 @@ interface Root {
   readonly own: Detached[];
 }
 
+/** Where a call chain started, for the callee's ActorContextProvider. */
+interface Chain {
+  readonly actors: ReadonlySet<string>;
+  readonly carried: unknown;
+  readonly origin: ActorDescriptor | undefined;
+}
+
 /** The action an actor is running. Its messages reach the root only if it commits. */
 interface Frame {
   readonly root: Root;
-  readonly chain: ReadonlySet<string>;
+  readonly chain: Chain;
   readonly outbox: { readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[]; readonly schedule: ActorDetachedSchedule }[];
 }
 
@@ -111,25 +129,28 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   readonly #refs = new WeakSet<object>();
   readonly #snapshots = new Map<string, { version: number; data: StateData }>();
   readonly #deliveries = new Set<Promise<unknown>>();
+  readonly #provider: ActorContextProvider | undefined;
   #timer: NodeJS.Timeout | undefined;
   #sequence = 0;
 
-  private constructor(binary: string, bundle: string, directory: string) {
+  private constructor(binary: string, bundle: string, directory: string, provider: ActorContextProvider | undefined) {
     super();
     this.#directory = directory;
+    this.#provider = provider;
     this.#host = new DaysHost(binary, bundle, (actor, request) => this.#answer(actor, request));
   }
 
   static async start(options: DaysRuntimeOptions): Promise<DaysRuntime> {
     const directory = await mkdtemp(join(tmpdir(), "days-"));
     const bundle = join(directory, "actors.js");
+    const { context } = options;
     try {
-      await bundleActors(options.entries, bundle);
+      await bundleActors(options.entries, bundle, context && { module: context.module, export: context.export });
     } catch (error) {
       await rm(directory, { recursive: true, force: true });
       throw error;
     }
-    return new DaysRuntime(options.binary ?? daysBinary(), bundle, directory);
+    return new DaysRuntime(options.binary ?? daysBinary(), bundle, directory, context?.provider);
   }
 
   /** Runs `work` as one root: detached messages it sends are delivered after it returns, and dropped if it throws. */
@@ -183,7 +204,12 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[]): Promise<unknown> {
     return this.run(async () => {
       const target = { type: ref.type, id: ref.id };
-      const reply = await this.#call(this.#root(`Call actor action ${actionName}`), new Set(), target, actionName, cloneArgs(args));
+      const root = this.#root(`Call actor action ${actionName}`);
+      const carried = this.#provider && cloneOrThrow(
+        this.#provider.carry(),
+        (cause) => new ActorRuntimeError("Actor context carried value must be structuredClone-serializable", { cause }),
+      );
+      const reply = await this.#call(root, { actors: new Set(), carried, origin: undefined }, target, actionName, cloneArgs(args));
       this.#snapshots.set(namedKey(target.type, target.id), { version: reply.version, data: reply.snapshot });
       this.observeRead(target, reply.version);
       return this.#hydrate(reply.value);
@@ -264,7 +290,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     const store = this.#store;
     const id = `actor_${store.nextId++}`;
     const cloned = cloneOrThrow(input, (cause) => new ActorRuntimeError("Actor input must be structuredClone-serializable", { cause }));
-    const snapshot = await this.#host.invoke(id, { type, init: { input: cloned, snapshot: null } }) as StateData;
+    const snapshot = await this.#host.invoke(id, { type, init: { input: cloned, snapshot: null, version: 0 } }) as StateData;
     this.#loaded.add(id);
     store.actors.set(id, { type, input: cloned, snapshot, version: 0 });
     if (key !== null) store.named.set(namedKey(type, key), id);
@@ -289,19 +315,20 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   }
 
   /** Runs one action in the target's mailbox. Joins the mailbox synchronously, so callers keep their order. */
-  #call(root: Root, chain: ReadonlySet<string>, target: ActorDescriptor, action: string, args: readonly unknown[]): Promise<CallReply> {
+  #call(root: Root, chain: Chain, target: ActorDescriptor, action: string, args: readonly unknown[]): Promise<CallReply> {
     try {
       this.#stored(target);
     } catch (error) {
       return Promise.reject(error);
     }
-    if (chain.has(target.id)) return Promise.reject(new ActorReentrancyError(target.id));
+    if (chain.actors.has(target.id)) return Promise.reject(new ActorReentrancyError(target.id));
     return this.#enqueue(target.id, async () => {
       const stored = this.#stored(target);
-      const frame: Frame = { root, chain: new Set([...chain, target.id]), outbox: [] };
+      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]) }, outbox: [] };
       this.#frames.set(target.id, frame);
       try {
-        const value = await this.#invoke(target.id, stored, { type: target.type, action, args });
+        const { carried, origin } = chain;
+        const value = await this.#invoke(target.id, stored, { type: target.type, action, args, carried, origin });
         const committedAt = Date.now();
         for (const message of frame.outbox) {
           root.committed.push({ ...message, dueAt: resolveDueAt(message.schedule, committedAt) });
@@ -316,7 +343,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
 
   async #invoke(id: string, stored: StoredActor, body: InvokeBody): Promise<unknown> {
     if (!this.#loaded.has(id)) {
-      await this.#host.invoke(id, { type: stored.type, init: { input: stored.input, snapshot: stored.snapshot } });
+      await this.#host.invoke(id, { type: stored.type, init: { input: stored.input, snapshot: stored.snapshot, version: stored.version } });
       this.#loaded.add(id);
     }
     return this.#host.invoke(id, body);
@@ -382,7 +409,9 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     store.pending = store.pending.slice(due.length);
     for (const message of due) {
       const root: Root = { committed: [], own: [] };
-      const delivery = this.#call(root, new Set(), message.target, message.action, message.args)
+      // A detached action carries no context, and starts a chain that originates at its actor.
+      const chain: Chain = { actors: new Set(), carried: undefined, origin: message.target };
+      const delivery = this.#call(root, chain, message.target, message.action, message.args)
         // A failed delivery is dropped; messages its action committed before failing still go out.
         .then(() => this.#schedule(root.committed), () => this.#schedule(root.committed))
         .finally(() => this.#deliveries.delete(delivery));

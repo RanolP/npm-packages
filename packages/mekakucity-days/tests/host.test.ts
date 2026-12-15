@@ -29,13 +29,13 @@ afterAll(() => host.close());
 
 test("constructs an actor, runs an action and commits the changed state", async () => {
   requests.length = 0;
-  expect(await host.invoke("a", { type, init: { input: { start: 1 }, snapshot: null } })).toEqual({ count: 1 });
+  expect(await host.invoke("a", { type, init: { input: { start: 1 }, snapshot: null, version: 0 } })).toEqual({ count: 1 });
   expect(await host.invoke("a", { type, action: "add", args: [2] })).toBe(3);
   expect(requests).toEqual([["a", { op: "commit", state: { count: 3 } }]]);
 });
 
 test("commits before a call out and restores the entry state when an action fails", async () => {
-  await host.invoke("b", { type, init: { input: { start: 0 }, snapshot: { count: 5 } } });
+  await host.invoke("b", { type, init: { input: { start: 0 }, snapshot: { count: 5 }, version: 0 } });
   requests.length = 0;
   const peer = { type, id: "c" };
   expect(await host.invoke("b", { type, action: "addAcross", args: [1, peer] })).toBe(40);
@@ -51,8 +51,8 @@ test("commits before a call out and restores the entry state when an action fail
 });
 
 test("runs each actor in its own isolate until a reset", async () => {
-  await host.invoke("d", { type, init: { input: { start: 0 }, snapshot: null } });
-  await host.invoke("e", { type, init: { input: { start: 0 }, snapshot: null } });
+  await host.invoke("d", { type, init: { input: { start: 0 }, snapshot: null, version: 0 } });
+  await host.invoke("e", { type, init: { input: { start: 0 }, snapshot: null, version: 0 } });
   expect(await host.invoke("d", { type, action: "evaluations", args: [] })).toBe(1);
   expect(await host.invoke("e", { type, action: "evaluations", args: [] })).toBe(1);
 

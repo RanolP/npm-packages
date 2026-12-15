@@ -38,14 +38,17 @@ export type ReplyLine =
 export type StateData = Record<string, unknown>;
 
 /**
- * What an isolate runs. `init` constructs the actor first, restoring `snapshot` when given; an invoke with
- * `init` and no `action` answers with the new actor's state.
+ * What an isolate runs. `init` constructs the actor first, restoring `snapshot` at `version` when given; an
+ * invoke with `init` and no `action` answers with the new actor's state. `carried` and `origin` are what the
+ * isolate's ActorContextProvider builds `this.ctx` from.
  */
 export interface InvokeBody {
   readonly type: string;
-  readonly init?: { readonly input: unknown; readonly snapshot: StateData | null };
+  readonly init?: { readonly input: unknown; readonly snapshot: StateData | null; readonly version: number };
   readonly action?: string;
   readonly args?: readonly unknown[];
+  readonly carried?: unknown;
+  readonly origin?: ActorDescriptor;
 }
 
 /** What an isolate asks the test process for while one of its actions runs. */
