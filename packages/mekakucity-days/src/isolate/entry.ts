@@ -10,6 +10,7 @@ import {
   ActorRuntimeError,
   ActorSelfRefUnavailableError,
   ActorSnapshotUnavailableError,
+  ActorStateSerializationError,
   resolveDueAt,
   type ActorConstructor,
   type ActorContext,
@@ -33,6 +34,7 @@ import {
   hydrateActorRefs,
   isActorDescriptor,
   metadataFor,
+  readState,
   restoreState,
 } from "@mekakucity/actors/runtime";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -59,8 +61,6 @@ const contextProvider = (): ActorContextProvider | undefined => {
   return context.provider as ActorContextProvider;
 };
 
-const fieldsOf = (data: StateData): Map<string, string> =>
-  new Map(Object.entries(data).map(([key, value]) => [key, JSON.stringify(encode(value))]));
 
 /** The ActorRuntime of the one actor this isolate hosts. */
 class IsolateActorRuntime extends ActorRuntime {
@@ -73,8 +73,11 @@ class IsolateActorRuntime extends ActorRuntime {
   readonly #turn = new AsyncLocalStorage<ActorInvocationContext>();
   /** Invocations of the running action that have not settled, its top-level one first. */
   readonly #open = new Set<ActorInvocationContext>();
-  /** Per-field encodings of the last committed state, to tell whether a commit changes anything. */
-  #committed: Map<string, string>;
+  /**
+   * The state values of the last commit. State values are frozen and change by assignment only, so a field
+   * changed exactly when its value is no longer the same object.
+   */
+  #committed: StateData;
   #version: number;
   /** Fields the running action has committed. */
   #changed = new Set<string>();
@@ -87,7 +90,7 @@ class IsolateActorRuntime extends ActorRuntime {
     if (actorTypeIdOrThrow(Type) !== type) throw new ActorRuntimeError(`Actor type mismatch for ${type}`);
     this.#instance = this.withActiveRuntime(() => new Type(this.#hydrate(input)));
     if (snapshot) restoreState(this.#record(), snapshot, (value) => this.#hydrate(value));
-    this.#committed = fieldsOf(this.state());
+    this.#committed = this.#values();
   }
 
   state(): StateData {
@@ -99,7 +102,7 @@ class IsolateActorRuntime extends ActorRuntime {
    * hooks run once it settled: afterCommit after the final commit, onRollback after the restore.
    */
   async invoke(actionName: string, args: readonly unknown[], carried: unknown, origin: ActorDescriptor | undefined): Promise<unknown> {
-    const entry = this.state();
+    const entry = this.#values();
     const invocation = new ActorInvocationContext(carried, this.#provider, this.#self, origin);
     this.#open.add(invocation);
     this.#changed = new Set();
@@ -110,7 +113,7 @@ class IsolateActorRuntime extends ActorRuntime {
       await this.#commit();
     } catch (error) {
       this.#open.delete(invocation);
-      restoreState(this.#record(), entry, (value) => this.#hydrate(value));
+      restoreState(this.#record(), entry, (value) => value);
       // Persists the restored state only if the action committed before a call out.
       await this.#commit();
       await this.run(() => invocation.afterRollback(error));
@@ -176,12 +179,12 @@ class IsolateActorRuntime extends ActorRuntime {
    * caller's when it succeeds.
    */
   invokeLocalAction(_instance: object, _actionName: string, _args: unknown[], run: () => unknown): unknown {
-    const saved = this.state();
+    const saved = this.#values();
     const parent = this.#turn.getStore();
     const child = this.#provider && parent && new ActorInvocationContext(parent.carried, this.#provider, this.#self, parent.origin);
     if (child) this.#open.add(child);
     const fail = (error: unknown): never | Promise<never> => {
-      restoreState(this.#record(), saved, (value) => this.#hydrate(value));
+      restoreState(this.#record(), saved, (value) => value);
       if (!child) throw error;
       this.#open.delete(child);
       return child.afterRollback(error).then(() => { throw error; });
@@ -247,14 +250,16 @@ class IsolateActorRuntime extends ActorRuntime {
     return cloneOrThrow(args, (cause) => new ActorRuntimeError("Actor action arguments must be structuredClone-serializable", { cause }));
   }
 
-  /** Persists the current state if it changed since the last commit, and reports the new version. */
+  /** Persists the fields that changed since the last commit, and reports the new version. */
   async #commit(): Promise<void> {
-    const data = this.state();
-    const next = fieldsOf(data);
-    const changed = [...new Set([...next.keys(), ...this.#committed.keys()])]
-      .filter((key) => next.get(key) !== this.#committed.get(key));
+    const next = this.#values();
+    const changed = Object.keys(next).filter((key) => next[key] !== this.#committed[key]);
     if (changed.length === 0) return;
-    const version = await request({ op: "commit", state: data }) as number;
+    const fields = cloneOrThrow(
+      Object.fromEntries(changed.map((key) => [key, next[key]])),
+      (cause) => new ActorStateSerializationError(this.#self.id, cause),
+    );
+    const version = await request({ op: "commit", changed: fields }) as number;
     this.#committed = next;
     this.#version = version;
     for (const key of changed) this.#changed.add(key);
@@ -265,6 +270,11 @@ class IsolateActorRuntime extends ActorRuntime {
   async #commitSegment(): Promise<void> {
     await this.#commit();
     await ActorInvocationContext.afterSegmentCommit([...this.#open], this.#version, [...this.#changed]);
+  }
+
+  /** The current state values, uncloned. */
+  #values(): StateData {
+    return readState(this.#record());
   }
 
   #record() {

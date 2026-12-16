@@ -370,7 +370,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
         const stored = this.#store.actors.get(actor);
         if (!stored) throw new ActorKilledError(actor);
         const version = stored.version + 1;
-        this.#store.actors.set(actor, { ...stored, snapshot: request.state, version });
+        this.#store.actors.set(actor, { ...stored, snapshot: { ...stored.snapshot, ...request.changed }, version });
         return version;
       }
       case "spawn":

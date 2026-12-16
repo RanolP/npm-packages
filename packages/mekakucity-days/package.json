@@ -29,7 +29,7 @@
   "author": "RanolP <me@ranolp.dev>",
   "license": "MIT",
   "peerDependencies": {
-    "@mekakucity/actors": ">=0.7.2 <1",
+    "@mekakucity/actors": ">=0.8.0 <1",
     "vitest": "^4.1.0"
   },
   "peerDependenciesMeta": {
