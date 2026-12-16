@@ -1,0 +1,146 @@
+import * as Actors from "@mekakucity/actors";
+import { ActorRuntimeError } from "@mekakucity/actors";
+import { DatabaseSync } from "node:sqlite";
+import { decode, encode, errorClassesOf, type Encoded } from "./codec.js";
+import type { StateData } from "./protocol.js";
+import type { DaysStore, Delivery, StoredActor, StoreWrite } from "./store.js";
+
+const errorClasses = errorClassesOf(Actors);
+
+const pack = (value: unknown): string => JSON.stringify(encode(value));
+const unpack = (text: string): unknown => decode(JSON.parse(text) as Encoded, errorClasses);
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
+  INSERT OR IGNORE INTO meta (key, value) VALUES ('next_id', 1);
+  CREATE TABLE IF NOT EXISTS actors (id TEXT PRIMARY KEY, type TEXT NOT NULL, input TEXT NOT NULL, version INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS fields (
+    actor TEXT NOT NULL REFERENCES actors (id), key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (actor, key)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS named (type TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (type, key)) STRICT;
+  CREATE TABLE IF NOT EXISTS pending (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, due_at INTEGER NOT NULL,
+    target_type TEXT NOT NULL, target_id TEXT NOT NULL, action TEXT NOT NULL, args TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS pending_by_due ON pending (due_at, sequence);
+`;
+
+interface ActorRow { type: string; input: string; version: number }
+interface FieldRow { key: string; value: string }
+interface PendingRow { sequence: number; due_at: number; target_type: string; target_id: string; action: string; args: string }
+
+/**
+ * Keeps actors and queued detached messages in a SQLite file, so they survive the process. Every commit writes
+ * only the fields that changed, in one transaction with the messages it queues. A message stays queued until
+ * its delivery settles, so a message in flight when the process stops is delivered again after it restarts.
+ *
+ * One runtime at a time may open a file: the store caches what it read and does not see other writers.
+ */
+export class SqliteStore implements DaysStore {
+  readonly #db: DatabaseSync;
+  readonly #actors = new Map<string, StoredActor>();
+  #pending: readonly Delivery[] | undefined;
+
+  private constructor(db: DatabaseSync) {
+    this.#db = db;
+  }
+
+  /** Opens `path`, creating the file and its tables if needed. */
+  static open(path: string): SqliteStore {
+    const db = new DatabaseSync(path);
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    db.exec(schema);
+    return new SqliteStore(db);
+  }
+
+  actor(id: string): StoredActor | undefined {
+    const cached = this.#actors.get(id);
+    if (cached) return cached;
+    const row = this.#db.prepare("SELECT type, input, version FROM actors WHERE id = ?").get(id) as ActorRow | undefined;
+    if (!row) return undefined;
+    const fields = this.#db.prepare("SELECT key, value FROM fields WHERE actor = ?").all(id) as unknown as FieldRow[];
+    const snapshot: StateData = Object.fromEntries(fields.map((field) => [field.key, unpack(field.value)]));
+    const actor: StoredActor = { type: row.type, input: unpack(row.input), snapshot, version: row.version };
+    this.#actors.set(id, actor);
+    return actor;
+  }
+
+  named(type: string, key: string): string | undefined {
+    const row = this.#db.prepare("SELECT id FROM named WHERE type = ? AND key = ?").get(type, key) as { id: string } | undefined;
+    return row?.id;
+  }
+
+  newId(): string {
+    const row = this.#db.prepare("UPDATE meta SET value = value + 1 WHERE key = 'next_id' RETURNING value - 1 AS id").get() as { id: number };
+    return `actor_${row.id}`;
+  }
+
+  create(id: string, actor: Omit<StoredActor, "version">, key: string | null): void {
+    this.#transaction(() => {
+      this.#db.prepare("INSERT INTO actors (id, type, input, version) VALUES (?, ?, ?, 0)").run(id, actor.type, pack(actor.input));
+      this.#writeFields(id, actor.snapshot);
+      if (key !== null) this.#db.prepare("INSERT OR REPLACE INTO named (type, key, id) VALUES (?, ?, ?)").run(actor.type, key, id);
+    });
+    this.#actors.set(id, { ...actor, version: 0 });
+  }
+
+  write({ commit, send = [], settle }: StoreWrite): readonly number[] {
+    const stored = commit && this.actor(commit.actor);
+    if (commit && !stored) throw new ActorRuntimeError(`Cannot commit unknown actor ${commit.actor}`);
+    const sequences = this.#transaction(() => {
+      if (commit) {
+        this.#db.prepare("UPDATE actors SET version = ? WHERE id = ?").run(commit.version, commit.actor);
+        this.#writeFields(commit.actor, commit.changed);
+      }
+      if (settle !== undefined) this.#db.prepare("DELETE FROM pending WHERE sequence = ?").run(settle);
+      const insert = this.#db.prepare(
+        "INSERT INTO pending (due_at, target_type, target_id, action, args) VALUES (?, ?, ?, ?, ?) RETURNING sequence",
+      );
+      return send.map((message) => {
+        const row = insert.get(message.dueAt, message.target.type, message.target.id, message.action, pack(message.args)) as { sequence: number };
+        return row.sequence;
+      });
+    });
+    if (commit && stored) {
+      this.#actors.set(commit.actor, { ...stored, snapshot: { ...stored.snapshot, ...commit.changed }, version: commit.version });
+    }
+    if (send.length > 0 || settle !== undefined) this.#pending = undefined;
+    return sequences;
+  }
+
+  pending(): readonly Delivery[] {
+    this.#pending ??= (this.#db.prepare("SELECT * FROM pending ORDER BY due_at, sequence").all() as unknown as PendingRow[]).map((row) => ({
+      sequence: row.sequence,
+      dueAt: row.due_at,
+      target: { type: row.target_type, id: row.target_id },
+      action: row.action,
+      args: unpack(row.args) as unknown[],
+    }));
+    return this.#pending;
+  }
+
+  fork(): DaysStore {
+    throw new ActorRuntimeError("SqliteStore cannot fork: use MemoryStore for tests that fork");
+  }
+
+  close(): void {
+    if (this.#db.isOpen) this.#db.close();
+  }
+
+  #writeFields(actor: string, fields: StateData): void {
+    const upsert = this.#db.prepare("INSERT OR REPLACE INTO fields (actor, key, value) VALUES (?, ?, ?)");
+    for (const [key, value] of Object.entries(fields)) upsert.run(actor, key, pack(value));
+  }
+
+  #transaction<Result>(work: () => Result): Result {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+}

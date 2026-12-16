@@ -54,6 +54,23 @@ await runtime.run(async () => { /* spawn and call actors */ });
 
 `runtime.fork()` switches to a copy of the committed state and `runtime.drop()` returns to the state before it.
 
+## Choose where state lives
+
+`DaysRuntime.start` takes a `store`. `MemoryStore`, the default, keeps everything in the process. `SqliteStore` keeps committed actors, named bindings and queued detached messages in a SQLite file:
+
+```ts
+import { DaysRuntime } from "@mekakucity/days";
+import { SqliteStore } from "@mekakucity/days/sqlite";
+
+await using runtime = await DaysRuntime.start({ entries: ["./src/actors.ts"], store: SqliteStore.open("./days.db") });
+```
+
+- A runtime started on the same file continues where the previous one stopped: actors come back at their last commit, and messages it left queued are delivered.
+- A message leaves the file only when its delivery settles, so one that was running when the process stopped runs again.
+- Only one runtime may open a file at a time. The runtime closes its store when disposed.
+- `SqliteStore` cannot fork, so `useDays` keeps using memory.
+- Timers inside actor isolates and `afterCommit` hooks do not survive a restart.
+
 ## Give actors `this.ctx`
 
 Pass the app's `ActorContextProvider` and the module that exports it:
@@ -76,4 +93,4 @@ const days = useDays({
 
 `structuredClone`, `setTimeout`/`setInterval`, `console` (written to stderr), `crypto.getRandomValues` and `crypto.randomUUID`, and `TextEncoder`/`TextDecoder`. Importing any other `node:*` module fails when the actors are bundled. `this.ctx` throws `ActorContextUnavailableError` unless `useDays` gets a `context`.
 
-State lives in the test process's memory. Nothing survives the process, and detached messages run on its timers.
+With the default `MemoryStore`, state lives in the process's memory. Nothing survives the process, and detached messages run on its timers.

@@ -33,6 +33,7 @@ import { daysBinary } from "./binary.js";
 import { cachedBundle, type BundledContext } from "./bundle.js";
 import { DaysHost } from "./host.js";
 import type { ActorView, CallReply, HostRequest, InvokeBody, StateData } from "./protocol.js";
+import { MemoryStore, type DaysStore, type Detached, type StoredActor } from "./store.js";
 
 export interface DaysRuntimeOptions {
   /** Modules that define the actor classes. They are bundled into every actor isolate. */
@@ -41,6 +42,11 @@ export interface DaysRuntimeOptions {
   readonly binary?: string;
   /** Gives actors `this.ctx`. */
   readonly context?: DaysContextOptions;
+  /**
+   * Where committed actors and queued detached messages live; defaults to a {@link MemoryStore}. The runtime
+   * closes it when disposed. Pass a `SqliteStore` to keep them across restarts.
+   */
+  readonly store?: DaysStore;
 }
 
 /**
@@ -49,38 +55,6 @@ export interface DaysRuntimeOptions {
  */
 export interface DaysContextOptions extends BundledContext {
   readonly provider: ActorContextProvider;
-}
-
-interface StoredActor {
-  readonly type: string;
-  readonly input: unknown;
-  readonly snapshot: StateData;
-  readonly version: number;
-}
-
-interface Detached {
-  readonly target: ActorDescriptor;
-  readonly action: string;
-  readonly args: readonly unknown[];
-  readonly dueAt: number;
-}
-
-interface Delivery extends Detached {
-  readonly sequence: number;
-}
-
-/** Committed actors, named bindings and detached messages not yet delivered. Entries are never mutated. */
-class Store {
-  constructor(
-    readonly actors = new Map<string, StoredActor>(),
-    readonly named = new Map<string, string>(),
-    public pending: readonly Delivery[] = [],
-    public nextId = 1,
-  ) {}
-
-  fork(): Store {
-    return new Store(new Map(this.actors), new Map(this.named), this.pending, this.nextId);
-  }
 }
 
 /** Code outside any actor: a `run()` call, or one detached delivery. */
@@ -117,7 +91,7 @@ const cloneArgs = (args: readonly unknown[]): unknown[] =>
  */
 export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   readonly #host: DaysHost;
-  readonly #stores: Store[] = [new Store()];
+  readonly #stores: DaysStore[];
   /** Actors whose isolate holds their committed state. */
   readonly #loaded = new Set<string>();
   /** Actors whose isolate ran code during the current fork; `drop()` forgets their isolates. */
@@ -128,21 +102,25 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   readonly #refs = new WeakSet<object>();
   readonly #snapshots = new Map<string, { version: number; data: StateData }>();
   readonly #deliveries = new Set<Promise<unknown>>();
+  /** Sequences of the queued messages being delivered; they leave the store once their delivery settles. */
+  readonly #inFlight = new Set<number>();
   readonly #provider: ActorContextProvider | undefined;
   #timer: NodeJS.Timeout | undefined;
-  #sequence = 0;
 
-  private constructor(binary: string, bundle: string, provider: ActorContextProvider | undefined) {
+  private constructor(binary: string, bundle: string, provider: ActorContextProvider | undefined, store: DaysStore) {
     super();
     this.#provider = provider;
+    this.#stores = [store];
     this.#host = new DaysHost(binary, bundle, (actor, request) => this.#answer(actor, request));
+    // Messages a previous runtime left queued in the store.
+    this.#arm();
   }
 
   static async start(options: DaysRuntimeOptions): Promise<DaysRuntime> {
     const { context } = options;
     const binary = options.binary ?? daysBinary();
     const bundle = await cachedBundle(options.entries, binary, context && { module: context.module, export: context.export });
-    return new DaysRuntime(binary, bundle, context?.provider);
+    return new DaysRuntime(binary, bundle, context?.provider, options.store ?? new MemoryStore());
   }
 
   /** Runs `work` as one root: detached messages it sends are delivered after it returns, and dropped if it throws. */
@@ -249,7 +227,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     while (this.#mailboxes.size > 0 || this.#deliveries.size > 0) {
       await Promise.allSettled([...this.#mailboxes.values(), ...this.#deliveries]);
     }
-    this.#stores.pop();
+    this.#stores.pop()!.close();
     const touched = [...this.#touched];
     this.#touched.clear();
     for (const id of touched) this.#loaded.delete(id);
@@ -265,14 +243,15 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     return deepFreeze(this.#hydrate(structuredClone(snapshot.data[key])));
   }
 
-  /** Stops deliveries and the host process. */
+  /** Stops deliveries and the host process, then closes the store. */
   async [Symbol.asyncDispose](): Promise<void> {
     clearTimeout(this.#timer);
     this.#timer = undefined;
     await this.#host.close();
+    for (const store of this.#stores.splice(0).reverse()) store.close();
   }
 
-  get #store(): Store {
+  get #store(): DaysStore {
     return this.#stores[this.#stores.length - 1]!;
   }
 
@@ -284,19 +263,18 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
 
   async #spawn(type: string, input: unknown, key: string | null): Promise<ActorView> {
     const store = this.#store;
-    const id = `actor_${store.nextId++}`;
+    const id = store.newId();
     const cloned = cloneOrThrow(input, (cause) => new ActorRuntimeError("Actor input must be structuredClone-serializable", { cause }));
     this.#touch(id);
     const snapshot = await this.#host.invoke(id, { type, init: { input: cloned, snapshot: null, version: 0 } }) as StateData;
     this.#loaded.add(id);
-    store.actors.set(id, { type, input: cloned, snapshot, version: 0 });
-    if (key !== null) store.named.set(namedKey(type, key), id);
+    store.create(id, { type, input: cloned, snapshot }, key);
     return { id, version: 0, snapshot };
   }
 
   #resolve(type: string, key: string): ActorView | null {
-    const id = this.#store.named.get(namedKey(type, key));
-    const stored = id === undefined ? undefined : this.#store.actors.get(id);
+    const id = this.#store.named(type, key);
+    const stored = id === undefined ? undefined : this.#store.actor(id);
     return id === undefined || !stored ? null : { id, version: stored.version, snapshot: stored.snapshot };
   }
 
@@ -306,7 +284,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   }
 
   #stored(target: ActorDescriptor): StoredActor {
-    const stored = this.#store.actors.get(target.id);
+    const stored = this.#store.actor(target.id);
     if (!stored || stored.type !== target.type) throw new ActorKilledError(target.id);
     return stored;
   }
@@ -367,10 +345,10 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     if (!frame) throw new NoActiveTransactionError(`Actor ${actor} ${request.op} outside an action`);
     switch (request.op) {
       case "commit": {
-        const stored = this.#store.actors.get(actor);
+        const stored = this.#store.actor(actor);
         if (!stored) throw new ActorKilledError(actor);
         const version = stored.version + 1;
-        this.#store.actors.set(actor, { ...stored, snapshot: { ...stored.snapshot, ...request.changed }, version });
+        this.#store.write({ commit: { actor, changed: request.changed, version } });
         return version;
       }
       case "spawn":
@@ -389,33 +367,37 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
 
   #schedule(messages: readonly Detached[]): void {
     if (messages.length === 0) return;
-    const store = this.#store;
-    store.pending = [...store.pending, ...messages.map((message) => ({ ...message, sequence: this.#sequence++ }))]
-      .sort((left, right) => left.dueAt - right.dueAt || left.sequence - right.sequence);
+    this.#store.write({ send: messages });
     this.#arm();
   }
 
   #arm(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    const next = this.#store.pending[0];
+    const next = this.#store.pending().find((message) => !this.#inFlight.has(message.sequence));
     if (!next) return;
     this.#timer = setTimeout(() => this.#deliverDue(), Math.max(0, next.dueAt - Date.now()));
     this.#timer.unref();
   }
 
   #deliverDue(): void {
-    const store = this.#store;
     const now = Date.now();
-    const due = store.pending.filter((message) => message.dueAt <= now);
-    store.pending = store.pending.slice(due.length);
+    const due = this.#store.pending().filter((message) => message.dueAt <= now && !this.#inFlight.has(message.sequence));
     for (const message of due) {
+      this.#inFlight.add(message.sequence);
       const root: Root = { committed: [], own: [] };
       // A detached action carries no context, and starts a chain that originates at its actor.
       const chain: Chain = { actors: new Set(), carried: undefined, origin: message.target };
+      // A failed delivery is dropped; messages its action committed before failing still go out. Either way the
+      // message leaves the store together with the messages it caused, so a restart never delivers it twice
+      // once it settled.
+      const settle = () => {
+        this.#inFlight.delete(message.sequence);
+        this.#store.write({ send: root.committed, settle: message.sequence });
+        this.#arm();
+      };
       const delivery = this.#call(root, chain, message.target, message.action, message.args)
-        // A failed delivery is dropped; messages its action committed before failing still go out.
-        .then(() => this.#schedule(root.committed), () => this.#schedule(root.committed))
+        .then(settle, settle)
         .finally(() => this.#deliveries.delete(delivery));
       this.#deliveries.add(delivery);
     }
