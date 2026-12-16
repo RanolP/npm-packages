@@ -71,5 +71,36 @@ export const stateAndGenericsSuite = (factory: () => ActorRuntime, hooks?: Actor
       expect(await ref.echo("a")).toBe("a");
     });
   });
+
+  it("state changes by assignment only: changing a state value in place throws and keeps the state", async (runtime) => {
+    @actor("verify/state-and-generics/InPlace")
+    class InPlace extends Actor<InPlace, { items: string[] }> {
+      @state accessor items = this.input.items;
+      @state accessor tags = new Map<string, number>([["a", 1]]);
+      @state accessor #hidden = { count: 0 };
+      @action async pushInPlace() { this.items.push("x"); }
+      @action async editNested() { (this.items as unknown as { length: number }).length = 0; }
+      @action async tagInPlace() { this.tags.set("b", 2); }
+      @action async hideInPlace() { this.#hidden.count += 1; }
+      @action async reassign() {
+        this.items = [...this.items, "y"];
+        this.tags = new Map([...this.tags, ["b", 2]]);
+        this.#hidden = { count: this.#hidden.count + 1 };
+        return this.#hidden.count;
+      }
+    }
+
+    await runtime.run(async () => {
+      const ref = await Actor.spawn(InPlace, { items: ["a"] });
+      await expect(ref.pushInPlace()).rejects.toThrow(TypeError);
+      await expect(ref.editNested()).rejects.toThrow(TypeError);
+      await expect(ref.tagInPlace()).rejects.toThrow(TypeError);
+      await expect(ref.hideInPlace()).rejects.toThrow(TypeError);
+      expect(await ref.reassign()).toBe(1);
+      await Actor.refreshValues(ref);
+      expect(ref.items).toEqual(["a", "y"]);
+      expect([...ref.tags]).toEqual([["a", 1], ["b", 2]]);
+    });
+  });
   });
 };

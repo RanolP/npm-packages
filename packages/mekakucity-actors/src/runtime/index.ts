@@ -11,6 +11,7 @@ export {
   changedStateFields,
   cloneState,
   createSnapshot,
+  readState,
   restoreSnapshotData,
   restoreState,
   stateFields,

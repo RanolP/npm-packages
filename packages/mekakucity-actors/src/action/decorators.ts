@@ -1,6 +1,7 @@
 import { ActorRuntime } from "../runtime/actor-runtime.js";
 import { ActorRuntimeError } from "../runtime/errors.js";
 import type { Cloneable, StructuredCloneable } from "../ref/types.js";
+import { freezeState } from "../state/freeze.js";
 
 export interface ActorMetadata {
   readonly state: Set<string>;
@@ -78,8 +79,12 @@ export const privateStateAccessorsFor = (
   return result;
 };
 
+/**
+ * Marks a persisted state field. Values assigned to it, including its initial value, are deep-frozen: state
+ * changes by assignment only, so a runtime can tell changed fields apart by reference.
+ */
 export const state = <This extends object, Value>(
-  _value: ClassAccessorDecoratorTarget<This, Value>,
+  target: ClassAccessorDecoratorTarget<This, Value>,
   context: ClassAccessorDecoratorContext<This, Value>,
 ): ClassAccessorDecoratorResult<This, Value> => {
   const metadataObject = metadataObjectOf(context);
@@ -103,7 +108,12 @@ export const state = <This extends object, Value>(
   } else {
     metadataForObject(metadataObject).state.add(key);
   }
-  return {};
+  return {
+    init: (value) => freezeState(value),
+    set(value) {
+      target.set.call(this, freezeState(value));
+    },
+  };
 };
 
 // ActorRef calls an action with the ref, not the actor, as `this`, so an explicit `this` parameter is rejected here.
