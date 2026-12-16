@@ -3,47 +3,86 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { daysBinary } from "../src/binary.js";
 
-type Reply =
-  | { id: number; t: "response"; status: number; headers: [string, string][]; body: string }
+type Line =
+  | { id: number; t: "response"; status: number; headers: [string, string][] }
+  | { id: number; t: "chunk"; body: string }
+  | { id: number; t: "end" }
   | { id: number; t: "deployed" }
   | { id: number; t: "removed"; existed: boolean }
   | { id: number; t: "error"; message: string };
 
+/** A message's last line; for a request that ends, its head with the whole body. */
+type Reply =
+  | { id: number; t: "response"; status: number; headers: [string, string][]; body: string }
+  | Exclude<Line, { t: "response" | "chunk" | "end" }>;
+
 const fixture = fileURLToPath(new URL("./fixtures/app", import.meta.url));
 
-/** A `days --apps` process. `send` writes one message and resolves with the reply that carries its id. */
+/** A `days --apps` process. Each message gets the lines that carry its id. */
 const apps = () => {
   const child = spawn(daysBinary(), ["--apps"], { stdio: ["pipe", "pipe", "inherit"] });
-  const waiting = new Map<number, (reply: Reply) => void>();
+  const listeners = new Map<number, (line: Line) => void>();
+  // Ids of the messages answered, in the order their last line arrived.
   const order: number[] = [];
-  createInterface({ input: child.stdout }).on("line", (line) => {
-    const reply: Reply = JSON.parse(line);
-    order.push(reply.id);
-    waiting.get(reply.id)?.(reply);
+  createInterface({ input: child.stdout }).on("line", (text) => {
+    const line: Line = JSON.parse(text);
+    if (line.t !== "response" && line.t !== "chunk") order.push(line.id);
+    listeners.get(line.id)?.(line);
   });
   let next = 0;
-  const send = (message: Record<string, unknown>) => {
+  const write = (message: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  const open = (message: Record<string, unknown>) => {
     const id = next++;
-    const reply = new Promise<Reply>((resolve) => waiting.set(id, resolve));
-    child.stdin.write(`${JSON.stringify({ ...message, id })}\n`);
-    return reply;
+    const lines: Line[] = [];
+    const waiters = new Set<() => void>();
+    listeners.set(id, (line) => {
+      lines.push(line);
+      for (const wake of waiters) wake();
+      waiters.clear();
+    });
+    write({ ...message, id });
+    const until = async <T>(found: () => T | undefined): Promise<T> => {
+      for (;;) {
+        const value = found();
+        if (value !== undefined) return value;
+        await new Promise<void>((wake) => waiters.add(wake));
+      }
+    };
+    const received = () =>
+      Buffer.concat(lines.flatMap((line) => (line.t === "chunk" ? [Buffer.from(line.body, "base64")] : [])));
+    const done = until((): Reply | undefined => {
+      const last = lines.at(-1);
+      if (last === undefined || last.t === "response" || last.t === "chunk") return undefined;
+      if (last.t !== "end") return last;
+      const head = lines[0] as Extract<Line, { t: "response" }>;
+      return { ...head, body: received().toString("base64") };
+    });
+    return {
+      id,
+      done,
+      /** Resolves once the body received so far contains `text`. */
+      receives: (text: string) => until(() => (received().toString().includes(text) ? true : undefined)),
+      abort: () => write({ t: "abort", app: message.app, id }),
+    };
   };
+  const stream = (app: string, path: string, { method = "GET", body }: { method?: string; body?: string } = {}) =>
+    open({
+      t: "request",
+      app,
+      method,
+      url: `http://app.local${path}`,
+      headers: [],
+      body: body === undefined ? null : Buffer.from(body).toString("base64"),
+    });
   return {
     order,
-    deploy: (app: string, env: Record<string, string>, dir = fixture) => send({ t: "deploy", app, dir, env }),
-    request: (app: string, path: string, { method = "GET", body }: { method?: string; body?: string } = {}) =>
-      send({
-        t: "request",
-        app,
-        method,
-        url: `http://app.local${path}`,
-        headers: [],
-        body: body === undefined ? null : Buffer.from(body).toString("base64"),
-      }),
-    remove: (app: string) => send({ t: "remove", app }),
+    deploy: (app: string, env: Record<string, string>, dir = fixture) => open({ t: "deploy", app, dir, env }).done,
+    request: (...args: Parameters<typeof stream>) => stream(...args).done,
+    stream,
+    remove: (app: string) => open({ t: "remove", app }).done,
     async [Symbol.asyncDispose]() {
       child.stdin.end();
       expect(await new Promise((resolve) => child.on("close", resolve))).toBe(0);
@@ -137,4 +176,77 @@ test("an app's fetch goes out through the host", async () => {
     server.closeAllConnections();
     server.close();
   }
+});
+
+/** A local upstream server for the app's fetch. `closed` lists the paths whose connection dropped before the
+ * response finished. */
+const upstream = async (handle: (path: string, response: import("node:http").ServerResponse) => void) => {
+  const closed: string[] = [];
+  const seen: string[] = [];
+  const server = createServer((request, response) => {
+    const path = request.url ?? "";
+    seen.push(path);
+    response.on("close", () => {
+      if (!response.writableFinished) closed.push(path);
+    });
+    handle(path, response);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    closed,
+    seen,
+    [Symbol.dispose]() {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+};
+
+test("an upstream response streams through the app to the controller as it arrives", async () => {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  using server = await upstream(async (_path, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write("data: one\n\n");
+    await released;
+    response.end("data: two\n\n");
+  });
+  await using days = apps();
+  await days.deploy("a", {});
+  const call = days.stream("a", `/proxy?to=${encodeURIComponent(`${server.origin}/events`)}`);
+  // The upstream has not finished, so this part can only have arrived as a stream.
+  await call.receives("data: one");
+  release();
+  const reply = await call.done;
+  expect(text(reply)).toBe("data: one\n\ndata: two\n\n");
+  expect(reply).toMatchObject({ status: 200, headers: expect.arrayContaining([["content-type", "text/event-stream"]]) });
+});
+
+test("aborting a request cancels the app's upstream fetch, before and after its headers", async () => {
+  using server = await upstream((path, response) => {
+    if (path === "/body") {
+      response.writeHead(200);
+      response.write("start");
+    }
+    // Otherwise it never answers.
+  });
+  await using days = apps();
+  await days.deploy("a", {});
+  const proxy = (path: string) => days.stream("a", `/proxy?to=${encodeURIComponent(`${server.origin}${path}`)}`);
+
+  const streaming = proxy("/body");
+  await streaming.receives("start");
+  streaming.abort();
+  expect(await streaming.done).toEqual({ id: streaming.id, t: "error", message: "The request was aborted" });
+  await vi.waitFor(() => expect(server.closed).toContain("/body"));
+
+  const waiting = proxy("/head");
+  await vi.waitFor(() => expect(server.seen).toContain("/head"));
+  waiting.abort();
+  expect(await waiting.done).toEqual({ id: waiting.id, t: "error", message: "The request was aborted" });
+  await vi.waitFor(() => expect(server.closed).toContain("/head"));
+
+  // The app keeps serving.
+  expect(text(await days.request("a", "/hello?id=x"))).toBe("hello, undefined from x");
 });

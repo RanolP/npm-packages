@@ -28,6 +28,10 @@ export default {
           return Response.json({ error: String(error) }, { status: 502 });
         }
       }
+      if (url.pathname === "/proxy") {
+        const upstream = await fetch(url.searchParams.get("to"), { signal: request.signal });
+        return new Response(upstream.body, { status: upstream.status, headers: upstream.headers });
+      }
       if (url.pathname === "/throw") throw new Error("handler failed");
       return env.ASSETS.fetch(request);
     });

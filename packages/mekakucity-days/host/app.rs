@@ -104,6 +104,26 @@ impl ModuleLoader for Loader {
 
 type Output = mpsc::UnboundedSender<String>;
 
+/// reqwest's Display leaves out the cause, such as a refused connection.
+fn describe(error: reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    message
+}
+
+/// A response body as reqwest receives it. Dropping it drops the connection.
+struct HttpBody(reqwest::Response);
+
+impl extensions::FetchBody for HttpBody {
+    fn next(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<u8>>, String>> + '_>> {
+        Box::pin(async move { Ok(self.0.chunk().await.map_err(describe)?.map(|chunk| chunk.to_vec())) })
+    }
+}
+
 /// Sends an app's outbound `fetch` calls with reqwest. Each app thread has its own client, because a client's
 /// pooled connections belong to the tokio runtime that opened them.
 struct Http(reqwest::Client);
@@ -115,16 +135,6 @@ impl extensions::Fetcher for Http {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<extensions::FetchResponse, String>>>> {
         let client = self.0.clone();
         Box::pin(async move {
-            // reqwest's Display leaves out the cause, such as a refused connection.
-            let describe = |error: reqwest::Error| {
-                let mut message = error.to_string();
-                let mut source = std::error::Error::source(&error);
-                while let Some(cause) = source {
-                    message.push_str(&format!(": {cause}"));
-                    source = cause.source();
-                }
-                message
-            };
             let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|error| error.to_string())?;
             let mut builder = client.request(method, &request.url);
             for (name, value) in &request.headers {
@@ -135,19 +145,17 @@ impl extensions::Fetcher for Http {
             }
             let response = builder.send().await.map_err(describe)?;
             let status = response.status();
-            let url = response.url().to_string();
             let headers = response
                 .headers()
                 .iter()
                 .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
                 .collect();
-            let body = response.bytes().await.map_err(describe)?.to_vec();
             Ok(extensions::FetchResponse {
                 status: status.as_u16(),
                 status_text: status.canonical_reason().unwrap_or("").to_owned(),
-                url,
+                url: response.url().to_string(),
                 headers,
-                body: body.into(),
+                body: Box::new(HttpBody(response)),
             })
         })
     }
@@ -196,20 +204,31 @@ enum Event {
     Loaded { app: String, generation: u64, id: Value, result: Result<(), String> },
 }
 
-/// One version of an app: its isolate's thread takes request lines from `requests`.
+/// One version of an app: its isolate's thread takes request lines from `requests`, and the ids of requests to
+/// abort from `aborts`.
 struct Version {
     generation: u64,
     requests: mpsc::UnboundedSender<String>,
+    aborts: mpsc::UnboundedSender<String>,
+}
+
+/// Aborts the request with the id `id` (JSON) if this isolate is still serving it.
+fn abort(runtime: &mut JsRuntime, id: &str) {
+    if let Err(error) = runtime.execute_script("<days:app-abort>", format!("globalThis.__daysApp.abort({id})")) {
+        eprintln!("days: could not abort request {id}: {error}");
+    }
 }
 
 /// Runs one app version on the current thread: loads it, reports the load as `Event::Loaded`, then serves
-/// request lines until `requests` closes, and finishes the requests in flight before it returns.
+/// request lines until `requests` closes, and finishes the requests in flight before it returns. Aborts reach
+/// it until then.
 async fn serve(
     dir: PathBuf,
     vars: String,
     output: Output,
     loaded: impl FnOnce(Result<(), String>),
     mut requests: mpsc::UnboundedReceiver<String>,
+    mut aborts: mpsc::UnboundedReceiver<String>,
 ) {
     let mut runtime = match load(&dir, &vars, output.clone()).await {
         Ok(runtime) => {
@@ -226,47 +245,65 @@ async fn serve(
             return;
         }
     };
+    // The event loop has nothing left to do until JS runs again.
+    let mut idle = false;
     loop {
-        let line = tokio::select! {
+        tokio::select! {
             biased;
-            line = requests.recv() => line,
+            line = requests.recv() => {
+                let Some(line) = line else { break };
+                idle = false;
+                let call = match serde_json::to_string(&line) {
+                    Ok(line) => format!("globalThis.__daysApp.serve(globalThis.__daysAppMain, {line})"),
+                    Err(error) => {
+                        let _ = output.send(error_line(&line, &error.to_string()));
+                        continue;
+                    }
+                };
+                if let Err(error) = runtime.execute_script("<days:app-request>", call) {
+                    let _ = output.send(error_line(&line, &error.to_string()));
+                }
+            }
+            Some(id) = aborts.recv() => {
+                idle = false;
+                abort(&mut runtime, &id);
+            }
+            result = runtime.run_event_loop(PollEventLoopOptions::default()), if !idle => {
+                if let Err(error) = result {
+                    eprintln!("days: app event loop failed: {error}");
+                }
+                idle = true;
+            }
+        }
+    }
+    loop {
+        tokio::select! {
+            biased;
+            Some(id) = aborts.recv() => abort(&mut runtime, &id),
             result = runtime.run_event_loop(PollEventLoopOptions::default()) => {
                 if let Err(error) = result {
                     eprintln!("days: app event loop failed: {error}");
                 }
-                requests.recv().await
+                break;
             }
-        };
-        let Some(line) = line else { break };
-        let call = match serde_json::to_string(&line) {
-            Ok(line) => format!("globalThis.__daysApp.serve(globalThis.__daysAppMain, {line})"),
-            Err(error) => {
-                let _ = output.send(error_line(&line, &error.to_string()));
-                continue;
-            }
-        };
-        if let Err(error) = runtime.execute_script("<days:app-request>", call) {
-            let _ = output.send(error_line(&line, &error.to_string()));
         }
-    }
-    if let Err(error) = runtime.run_event_loop(PollEventLoopOptions::default()).await {
-        eprintln!("days: app event loop failed: {error}");
     }
 }
 
 /// Starts an app version on its own thread.
 fn spawn(app: String, generation: u64, id: Value, dir: PathBuf, vars: String, output: Output, events: mpsc::UnboundedSender<Event>) -> Result<Version, Box<dyn Error>> {
-    let (requests, receiver) = mpsc::unbounded_channel();
+    let (requests, request_receiver) = mpsc::unbounded_channel();
+    let (aborts, abort_receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name(format!("days-app-{app}")).spawn(move || {
         let loaded = move |result| {
             let _ = events.send(Event::Loaded { app, generation, id, result });
         };
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(serve(dir, vars, output, loaded, receiver)),
+            Ok(runtime) => runtime.block_on(serve(dir, vars, output, loaded, request_receiver, abort_receiver)),
             Err(error) => loaded(Err(format!("could not start the app thread: {error}"))),
         }
     })?;
-    Ok(Version { generation, requests })
+    Ok(Version { generation, requests, aborts })
 }
 
 pub async fn run() -> Result<(), Box<dyn Error>> {
@@ -290,6 +327,9 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     // Versions serving requests, and versions still loading to replace them.
     let mut live: HashMap<String, Version> = HashMap::new();
     let mut loading: HashMap<String, Version> = HashMap::new();
+    // Every version of each app whose thread still runs, replaced or removed ones too, since their requests in
+    // flight can still be aborted.
+    let mut abortable: HashMap<String, Vec<mpsc::UnboundedSender<String>>> = HashMap::new();
     let mut generation = 0;
     // Deploys not yet answered. Once stdin closes, days still answers them before it exits.
     let mut unanswered = 0;
@@ -336,6 +376,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                         generation += 1;
                         unanswered += 1;
                         let version = spawn(app.clone(), generation, id, PathBuf::from(dir), vars, output.clone(), events_in.clone())?;
+                        abortable.entry(app.clone()).or_default().push(version.aborts.clone());
                         // The live version keeps serving until this one loads. A first version queues requests.
                         if live.contains_key(&app) {
                             loading.insert(app, version);
@@ -347,6 +388,13 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                         Some(version) if version.requests.send(line.clone()).is_ok() => {}
                         _ => output.send(error_line(&line, &format!("No app {app} is deployed")))?,
                     },
+                    // The request's own reply lines answer it, so an abort has no reply of its own.
+                    Some("abort") => {
+                        if let Some(versions) = abortable.get_mut(&app) {
+                            let id = id.to_string();
+                            versions.retain(|aborts| aborts.send(id.clone()).is_ok());
+                        }
+                    }
                     Some("remove") => {
                         let removed = live.remove(&app).is_some() | loading.remove(&app).is_some();
                         output.send(json!({ "id": id, "t": "removed", "existed": removed }).to_string())?;
@@ -382,7 +430,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     }
     // Closing every app's requests lets its thread finish what is in flight; the writer stops once they all
     // dropped their output.
-    drop((live, loading, output));
+    drop((live, loading, abortable, output));
     writer.await?;
     Ok(())
 }

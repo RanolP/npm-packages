@@ -2,9 +2,12 @@
 //! isolate from it, so both compile this file. The snapshot carries the extensions' JavaScript: deno_core reads
 //! it from the crates' source directories, which exist only where the binary was built.
 
-use deno_core::{JsBuffer, OpState, ToJsBuffer, op2};
+use deno_core::{
+    AsyncRefCell, CancelFuture, CancelHandle, JsBuffer, OpState, RcRef, Resource, ResourceId, ToJsBuffer, op2,
+};
 use deno_error::JsErrorBox;
 use sha2::Digest;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
@@ -52,14 +55,17 @@ pub struct FetchRequest {
     pub body: Option<JsBuffer>,
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+/// The rest of a response body, read one chunk at a time; `None` once it ends.
+pub trait FetchBody {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + '_>>;
+}
+
 pub struct FetchResponse {
     pub status: u16,
     pub status_text: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: ToJsBuffer,
+    pub body: Box<dyn FetchBody>,
 }
 
 /// Sends an app's outbound requests. The host puts one in each app isolate's state; build.rs never fetches, so
@@ -70,12 +76,74 @@ pub trait Fetcher {
 
 pub type SharedFetcher = Rc<dyn Fetcher>;
 
+/// A response body being read. Closing it cancels the read in progress and drops the connection.
+struct BodyResource {
+    body: AsyncRefCell<Box<dyn FetchBody>>,
+    cancel: CancelHandle,
+}
+
+impl Resource for BodyResource {
+    fn name(&self) -> Cow<'_, str> {
+        "appFetchBody".into()
+    }
+
+    fn close(self: Rc<Self>) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchHead {
+    status: u16,
+    status_text: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: ResourceId,
+}
+
+fn aborted() -> JsErrorBox {
+    JsErrorBox::generic("The fetch was aborted")
+}
+
+/// A handle `op_app_fetch` gives up on when JS closes it, for a signal that aborts before the headers arrive.
+#[op2(fast)]
+#[smi]
+fn op_app_fetch_cancel_handle(state: &mut OpState) -> ResourceId {
+    state.resource_table.add(CancelHandle::new())
+}
+
+/// Sends the request and resolves with its response head; the body stays in the resource `body`.
 #[op2]
 #[serde]
-async fn op_app_fetch(state: Rc<RefCell<OpState>>, #[serde] request: FetchRequest) -> Result<FetchResponse, JsErrorBox> {
-    let fetcher = state.borrow().try_borrow::<SharedFetcher>().cloned();
+async fn op_app_fetch(
+    state: Rc<RefCell<OpState>>,
+    #[serde] request: FetchRequest,
+    #[smi] cancel: ResourceId,
+) -> Result<FetchHead, JsErrorBox> {
+    let (fetcher, cancel) = {
+        let state = state.borrow();
+        (state.try_borrow::<SharedFetcher>().cloned(), state.resource_table.get::<CancelHandle>(cancel))
+    };
     let fetcher = fetcher.ok_or_else(|| JsErrorBox::type_error("This isolate cannot fetch"))?;
-    fetcher.fetch(request).await.map_err(JsErrorBox::type_error)
+    let cancel = cancel.map_err(|_| aborted())?;
+    let response = fetcher.fetch(request).or_cancel(cancel).await.map_err(|_| aborted())?.map_err(JsErrorBox::type_error)?;
+    let body = state.borrow_mut().resource_table.add(BodyResource {
+        body: AsyncRefCell::new(response.body),
+        cancel: CancelHandle::new(),
+    });
+    Ok(FetchHead { status: response.status, status_text: response.status_text, url: response.url, headers: response.headers, body })
+}
+
+/// The next chunk of a response body, or `null` once it ends.
+#[op2]
+#[serde]
+async fn op_app_fetch_read(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> Result<Option<ToJsBuffer>, JsErrorBox> {
+    let resource = state.borrow().resource_table.get::<BodyResource>(rid).map_err(|_| aborted())?;
+    let cancel = RcRef::map(&resource, |resource| &resource.cancel);
+    let mut body = RcRef::map(&resource, |resource| &resource.body).borrow_mut().await;
+    let chunk = body.next().or_cancel(cancel).await.map_err(|_| aborted())?.map_err(JsErrorBox::type_error)?;
+    Ok(chunk.map(Into::into))
 }
 
 // Headers, Request, Response and their body mixin, copied from deno_fetch; see host/app/fetch/LICENSE. The
@@ -97,7 +165,7 @@ deno_core::extension!(
 deno_core::extension!(
     days_app,
     deps = [deno_webidl, deno_web, deno_crypto, deno_fetch],
-    ops = [op_app_respond, op_app_digest, op_app_asset, op_app_fetch],
+    ops = [op_app_respond, op_app_digest, op_app_asset, op_app_fetch_cancel_handle, op_app_fetch, op_app_fetch_read],
     js = [dir "host/app", "globals.js"],
 );
 
