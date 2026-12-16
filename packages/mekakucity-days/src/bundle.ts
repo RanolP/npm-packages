@@ -1,4 +1,8 @@
 import { build, type Plugin } from "esbuild";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/ ships with the package, so this resolves from both src/*.ts and dist/*.js.
@@ -30,8 +34,9 @@ export interface BundledContext {
 /**
  * Bundles the actor modules at `entries` with the days isolate entry into one script for the days host. The
  * isolate entry comes first: it installs the decorator metadata polyfill before any actor class is defined.
+ * Answers with the script and the files it was built from.
  */
-export const bundleActors = async (entries: readonly string[], outfile: string, context?: BundledContext): Promise<void> => {
+const buildBundle = async (entries: readonly string[], context?: BundledContext): Promise<{ text: string; inputs: string[] }> => {
   const modules = [source("isolate/entry.ts"), ...entries, ...(context ? [context.module] : [])];
   // Namespace imports keep every module, even from a package marked side-effect free.
   const contents = [
@@ -41,16 +46,75 @@ export const bundleActors = async (entries: readonly string[], outfile: string, 
       ? [`globalThis.__daysContext = { ...${JSON.stringify(context)}, provider: m${modules.length - 1}[${JSON.stringify(context.export)}] };`]
       : []),
   ].join("\n");
-  await build({
-    stdin: { contents, resolveDir: process.cwd(), sourcefile: "days-actors.js", loader: "js" },
+  const result = await build({
+    stdin: { contents, resolveDir: process.cwd(), sourcefile: "<days-actors>", loader: "js" },
+    absWorkingDir: process.cwd(),
     bundle: true,
     format: "iife",
     platform: "neutral",
     mainFields: ["module", "main"],
     conditions: ["import", "module", "default"],
     target: "es2022",
-    outfile,
+    write: false,
+    metafile: true,
     plugins: [nodeBuiltins],
     logLevel: "silent",
   });
+  return {
+    text: result.outputFiles[0]!.text,
+    // The generated entry (`<days-actors>`) is not a file; it follows from `entries` and `context`.
+    inputs: Object.keys(result.metafile.inputs).filter((path) => !path.startsWith("<")).map((path) => resolve(path)),
+  };
+};
+
+/** Bundles the actor modules into `outfile`. */
+export const bundleActors = async (entries: readonly string[], outfile: string, context?: BundledContext): Promise<void> => {
+  await writeFile(outfile, (await buildBundle(entries, context)).text);
+};
+
+const cacheDirectory = join(tmpdir(), "mekakucity-days");
+
+const digest = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 32);
+
+/** Changes when the file is rewritten; throws when it is gone. */
+const fingerprint = async (path: string): Promise<string> => {
+  const stats = await stat(path);
+  return `${stats.size}:${stats.mtimeMs}`;
+};
+
+const writeWhole = async (path: string, data: string): Promise<void> => {
+  const partial = `${path}.${randomUUID()}`;
+  await writeFile(partial, data);
+  await rename(partial, path);
+};
+
+interface Manifest {
+  readonly bundle: string;
+  /** Fingerprints of the files the bundle was built from. */
+  readonly inputs: Record<string, string>;
+}
+
+/**
+ * The bundle of the actor modules for `binary`, from a cache in the temp directory while none of the files it
+ * was built from changed. Bundles are named by their content and binary, so the days host can keep the V8
+ * snapshot of each one next to it.
+ */
+export const cachedBundle = async (entries: readonly string[], binary: string, context?: BundledContext): Promise<string> => {
+  await mkdir(cacheDirectory, { recursive: true });
+  const host = `${binary}\0${await fingerprint(binary)}`;
+  const manifestPath = join(cacheDirectory, `${digest(JSON.stringify({ entries, context, host }))}.json`);
+  const manifest = await readFile(manifestPath, "utf8").then((text) => JSON.parse(text) as Manifest, () => undefined);
+  if (manifest) {
+    const paths = [manifest.bundle, ...Object.keys(manifest.inputs)];
+    const current = await Promise.all(paths.map((path) => fingerprint(path).catch(() => undefined)));
+    if (current[0] !== undefined && paths.slice(1).every((path, index) => current[index + 1] === manifest.inputs[path])) {
+      return manifest.bundle;
+    }
+  }
+  const { text, inputs } = await buildBundle(entries, context);
+  const bundle = join(cacheDirectory, `${digest(`${host}\0${text}`)}.js`);
+  const prints = await Promise.all(inputs.map(fingerprint));
+  if (!(await fingerprint(bundle).then(() => true, () => false))) await writeWhole(bundle, text);
+  await writeWhole(manifestPath, JSON.stringify({ bundle, inputs: Object.fromEntries(inputs.map((path, index) => [path, prints[index]])) } satisfies Manifest));
+  return bundle;
 };

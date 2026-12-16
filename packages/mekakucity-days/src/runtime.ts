@@ -29,11 +29,8 @@ import {
   isActorDescriptor,
 } from "@mekakucity/actors/runtime";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { daysBinary } from "./binary.js";
-import { bundleActors, type BundledContext } from "./bundle.js";
+import { cachedBundle, type BundledContext } from "./bundle.js";
 import { DaysHost } from "./host.js";
 import type { ActorView, CallReply, HostRequest, InvokeBody, StateData } from "./protocol.js";
 
@@ -120,7 +117,6 @@ const cloneArgs = (args: readonly unknown[]): unknown[] =>
  */
 export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   readonly #host: DaysHost;
-  readonly #directory: string;
   readonly #stores: Store[] = [new Store()];
   /** Actors whose isolate holds their committed state. */
   readonly #loaded = new Set<string>();
@@ -136,24 +132,17 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   #timer: NodeJS.Timeout | undefined;
   #sequence = 0;
 
-  private constructor(binary: string, bundle: string, directory: string, provider: ActorContextProvider | undefined) {
+  private constructor(binary: string, bundle: string, provider: ActorContextProvider | undefined) {
     super();
-    this.#directory = directory;
     this.#provider = provider;
     this.#host = new DaysHost(binary, bundle, (actor, request) => this.#answer(actor, request));
   }
 
   static async start(options: DaysRuntimeOptions): Promise<DaysRuntime> {
-    const directory = await mkdtemp(join(tmpdir(), "days-"));
-    const bundle = join(directory, "actors.js");
     const { context } = options;
-    try {
-      await bundleActors(options.entries, bundle, context && { module: context.module, export: context.export });
-    } catch (error) {
-      await rm(directory, { recursive: true, force: true });
-      throw error;
-    }
-    return new DaysRuntime(options.binary ?? daysBinary(), bundle, directory, context?.provider);
+    const binary = options.binary ?? daysBinary();
+    const bundle = await cachedBundle(options.entries, binary, context && { module: context.module, export: context.export });
+    return new DaysRuntime(binary, bundle, context?.provider);
   }
 
   /** Runs `work` as one root: detached messages it sends are delivered after it returns, and dropped if it throws. */
@@ -276,12 +265,11 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     return deepFreeze(this.#hydrate(structuredClone(snapshot.data[key])));
   }
 
-  /** Stops deliveries and the host process, and removes the bundle. */
+  /** Stops deliveries and the host process. */
   async [Symbol.asyncDispose](): Promise<void> {
     clearTimeout(this.#timer);
     this.#timer = undefined;
     await this.#host.close();
-    await rm(this.#directory, { recursive: true, force: true });
   }
 
   get #store(): Store {

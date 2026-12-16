@@ -38,7 +38,7 @@ test("starts from the beforeAll state again", () => days().run(async () => {
 - `useDays` bundles the `entry` modules into the actor isolates and starts one host for the file.
 - Writes from `beforeAll` form the file's base state. Every test runs on a copy of it that is dropped when the test ends, passed or failed. Tests in one file must not run concurrently.
 - Module-level variables are not actor state. When a test ends, days drops the isolates of the actors that ran during it, and their next isolate starts with the modules as freshly evaluated. Actors the test did not run keep their isolates. Keep state that tests rely on in `@state` fields.
-- The host keeps a few isolates loaded with the bundle ahead of use, so only the first actor of a file waits for one to load.
+- The host keeps a few isolates loaded with the bundle ahead of use, so only the first actor of a file waits for one to load. Isolates start from a V8 snapshot of the evaluated modules, so values made while a module evaluates, such as a random id, are the same in every isolate; make them on first use instead. Modules that leave a timer running when they load cannot be snapshotted, and every isolate evaluates them instead, which is slower.
 - `days().run(work)` makes the runtime current for `work` as one root: detached messages it sends go out after `work` returns, and are dropped if it throws.
 
 Test files run in Node, so vite must lower decorator syntax for them. Vite 6 and 7 do; on Vite 8, add a transform that lowers decorators (for example an esbuild plugin) to the vitest config.
