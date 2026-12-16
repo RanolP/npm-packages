@@ -1,15 +1,17 @@
-//! `days --apps` serves many Worker-style app bundles from one process. Each deployed app version runs in its
-//! own isolate on its own thread. The controller writes one message per line on stdin; days answers one line per
-//! message on stdout, in the order they finish, with the message's `id`:
+//! `days --apps --listen <app.sock> --admin <admin.sock>` serves many Worker-style app bundles from one process.
+//! Each deployed app version runs in its own isolate on its own thread.
 //!
-//! - `{"t":"deploy","id":N,"app":NAME,"dir":DIR,"env":{...}}` loads `DIR/index.js` (assets in `DIR/assets`) and
-//!   answers `{"id":N,"t":"deployed"}`. A redeploy keeps the running version serving until the new one loads, and
-//!   if the new one fails to load, the old one stays.
-//! - `{"t":"request","id":N,"app":NAME,"method":"GET","url":...,"headers":[[name,value]],"body":base64|null}`
-//!   answers `{"id":N,"t":"response","status":200,"headers":[[name,value]],"body":base64}`. Requests sent before
-//!   an app's first version loads wait for it.
-//! - `{"t":"remove","id":N,"app":NAME}` answers `{"id":N,"t":"removed","existed":bool}`. Requests in flight finish.
-//! - Anything that fails answers `{"id":N,"t":"error","message":...}`.
+//! Both sockets speak HTTP/1.1 and HTTP/2 without TLS (h2c).
+//!
+//! - The app socket sends `/apps/<name>/...` to app `<name>`, with the URL unchanged. Bodies stream both ways, and
+//!   the connection's (HTTP/1.1) or stream's (HTTP/2) flow control holds an app to the pace its client reads. A
+//!   client that goes away aborts its request's `signal`.
+//! - The admin socket, readable only by its owner, manages apps:
+//!   - `PUT /apps/<name>` with `{"dir": DIR, "env": {...}}` loads `DIR/index.js` (assets in `DIR/assets`) and
+//!     answers once it loaded. A redeploy keeps the running version serving until the new one loads, and keeps it
+//!     when the new one fails. Requests sent before an app's first version loads wait for it.
+//!   - `DELETE /apps/<name>` removes the app; requests in flight finish.
+//!   - `GET /apps` lists the deployed apps.
 //!
 //! Isolates start from a snapshot of deno's web APIs and the Node and `cloudflare:workers` shims in
 //! `host/app/globals.js`, which build.rs makes.
@@ -22,13 +24,23 @@ use deno_core::{
     ResolutionKind, RuntimeOptions, resolve_import, v8,
 };
 use deno_error::JsErrorBox;
+use extensions::Reply;
+use http_body_util::BodyExt;
+use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::error::Error;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::rc::Rc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use tokio::net::UnixListener;
+use tokio::sync::{mpsc, oneshot};
 
 static SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.snapshot"));
 
@@ -102,8 +114,6 @@ impl ModuleLoader for Loader {
     }
 }
 
-type Output = mpsc::UnboundedSender<String>;
-
 /// reqwest's Display leaves out the cause, such as a refused connection.
 fn describe(error: reqwest::Error) -> String {
     let mut message = error.to_string();
@@ -118,7 +128,7 @@ fn describe(error: reqwest::Error) -> String {
 /// A response body as reqwest receives it. Dropping it drops the connection.
 struct HttpBody(reqwest::Response);
 
-impl extensions::FetchBody for HttpBody {
+impl extensions::BodySource for HttpBody {
     fn next(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<u8>>, String>> + '_>> {
         Box::pin(async move { Ok(self.0.chunk().await.map_err(describe)?.map(|chunk| chunk.to_vec())) })
     }
@@ -162,7 +172,7 @@ impl extensions::Fetcher for Http {
 }
 
 /// Starts an isolate for the app in `dir` with `vars` as its `env`.
-async fn load(dir: &Path, vars: &str, output: Output) -> Result<JsRuntime, Box<dyn Error>> {
+async fn load(dir: &Path, vars: &str) -> Result<JsRuntime, Box<dyn Error>> {
     let dir = std::fs::canonicalize(dir)?;
     let mut runtime = JsRuntime::try_new(RuntimeOptions {
         extensions: extensions::extensions(),
@@ -170,7 +180,6 @@ async fn load(dir: &Path, vars: &str, output: Output) -> Result<JsRuntime, Box<d
         module_loader: Some(Rc::new(Loader)),
         ..Default::default()
     })?;
-    runtime.op_state().borrow_mut().put::<extensions::Responses>(output);
     let http: extensions::SharedFetcher = Rc::new(Http(reqwest::Client::builder().build()?));
     runtime.op_state().borrow_mut().put(http);
 
@@ -193,244 +202,364 @@ async fn load(dir: &Path, vars: &str, output: Output) -> Result<JsRuntime, Box<d
     Ok(runtime)
 }
 
-/// An `error` line answering the message `line`.
-fn error_line(line: &str, message: &str) -> String {
-    let id = serde_json::from_str::<Value>(line).ok().and_then(|value| value.get("id").cloned()).unwrap_or(Value::Null);
-    json!({ "id": id, "t": "error", "message": message }).to_string()
+/// An incoming request body, as JS reads it.
+struct IncomingBody(Incoming);
+
+impl extensions::BodySource for IncomingBody {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + '_>> {
+        Box::pin(async move {
+            while let Some(frame) = self.0.frame().await {
+                if let Ok(data) = frame.map_err(|error| error.to_string())?.into_data() {
+                    return Ok(Some(data.to_vec()));
+                }
+            }
+            Ok(None)
+        })
+    }
 }
 
-enum Event {
-    Line(String),
-    Loaded { app: String, generation: u64, id: Value, result: Result<(), String> },
+/// A request for an app version's thread. `gone` resolves once the client no longer waits for the answer.
+struct Job {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Option<Incoming>,
+    reply: oneshot::Sender<Reply>,
+    chunks: mpsc::Sender<extensions::Chunk>,
+    gone: oneshot::Receiver<()>,
 }
 
-/// One version of an app: its isolate's thread takes request lines from `requests`, and the ids of requests to
-/// abort from `aborts`.
-struct Version {
-    generation: u64,
-    requests: mpsc::UnboundedSender<String>,
-    aborts: mpsc::UnboundedSender<String>,
+/// Hands `job` to the app's fetch handler as request `id`.
+fn start(runtime: &mut JsRuntime, id: u32, job: Job, aborts: &mpsc::UnboundedSender<u32>) {
+    let Job { method, url, headers, body, reply, chunks, gone } = job;
+    let aborts = aborts.clone();
+    tokio::spawn(async move {
+        let _ = gone.await;
+        let _ = aborts.send(id);
+    });
+    let rid = {
+        let state = runtime.op_state();
+        let mut state = state.borrow_mut();
+        state.borrow_mut::<extensions::Exchanges>().0.insert(id, extensions::Exchange { reply: Some(reply), body: chunks });
+        body.map(|body| extensions::add_body(&mut state, Box::new(IncomingBody(body))))
+    };
+    let call = format!(
+        "globalThis.__daysApp.serve(globalThis.__daysAppMain, {id}, {}, {}, {}, {})",
+        json!(method),
+        json!(url),
+        json!(headers),
+        json!(rid)
+    );
+    if let Err(error) = runtime.execute_script("<days:app-request>", call) {
+        let exchange = runtime.op_state().borrow_mut().borrow_mut::<extensions::Exchanges>().0.remove(&id);
+        if let Some(reply) = exchange.and_then(|exchange| exchange.reply) {
+            let _ = reply.send(Reply::Error(error.to_string()));
+        }
+    }
 }
 
-/// Aborts the request with the id `id` (JSON) if this isolate is still serving it.
-fn abort(runtime: &mut JsRuntime, id: &str) {
+/// Aborts request `id` if the app is still answering it.
+fn abort(runtime: &mut JsRuntime, id: u32) {
     if let Err(error) = runtime.execute_script("<days:app-abort>", format!("globalThis.__daysApp.abort({id})")) {
         eprintln!("days: could not abort request {id}: {error}");
     }
 }
 
-/// Runs one app version on the current thread: loads it, reports the load as `Event::Loaded`, then serves
-/// request lines until `requests` closes, and finishes the requests in flight before it returns. Aborts reach
-/// it until then.
-async fn serve(
-    dir: PathBuf,
-    vars: String,
-    output: Output,
-    loaded: impl FnOnce(Result<(), String>),
-    mut requests: mpsc::UnboundedReceiver<String>,
-    mut aborts: mpsc::UnboundedReceiver<String>,
-) {
-    let mut runtime = match load(&dir, &vars, output.clone()).await {
+/// Runs one app version on the current thread: loads it, reports the load on `loaded`, then serves jobs until
+/// `jobs` closes, and finishes the requests in flight before it returns.
+async fn serve(dir: PathBuf, vars: String, loaded: oneshot::Sender<Result<(), String>>, mut jobs: mpsc::UnboundedReceiver<Job>) {
+    let mut runtime = match load(&dir, &vars).await {
         Ok(runtime) => {
-            loaded(Ok(()));
+            let _ = loaded.send(Ok(()));
             runtime
         }
         Err(error) => {
             let error = error.to_string();
-            loaded(Err(error.clone()));
+            let _ = loaded.send(Err(error.clone()));
             // Requests sent while it loaded still get an answer.
-            while let Some(line) = requests.recv().await {
-                let _ = output.send(error_line(&line, &format!("The app did not load: {error}")));
+            while let Some(job) = jobs.recv().await {
+                let _ = job.reply.send(Reply::Error(format!("The app did not load: {error}")));
             }
             return;
         }
     };
+    let (aborts_in, mut aborts) = mpsc::unbounded_channel();
+    let mut next = 0u32;
+    let mut open = true;
     // The event loop has nothing left to do until JS runs again.
     let mut idle = false;
     loop {
         tokio::select! {
             biased;
-            line = requests.recv() => {
-                let Some(line) = line else { break };
+            job = jobs.recv(), if open => {
                 idle = false;
-                let call = match serde_json::to_string(&line) {
-                    Ok(line) => format!("globalThis.__daysApp.serve(globalThis.__daysAppMain, {line})"),
-                    Err(error) => {
-                        let _ = output.send(error_line(&line, &error.to_string()));
-                        continue;
+                match job {
+                    Some(job) => {
+                        next = next.wrapping_add(1);
+                        start(&mut runtime, next, job, &aborts_in);
                     }
-                };
-                if let Err(error) = runtime.execute_script("<days:app-request>", call) {
-                    let _ = output.send(error_line(&line, &error.to_string()));
+                    None => open = false,
                 }
             }
             Some(id) = aborts.recv() => {
                 idle = false;
-                abort(&mut runtime, &id);
+                abort(&mut runtime, id);
             }
             result = runtime.run_event_loop(PollEventLoopOptions::default()), if !idle => {
                 if let Err(error) = result {
                     eprintln!("days: app event loop failed: {error}");
                 }
-                idle = true;
-            }
-        }
-    }
-    loop {
-        tokio::select! {
-            biased;
-            Some(id) = aborts.recv() => abort(&mut runtime, &id),
-            result = runtime.run_event_loop(PollEventLoopOptions::default()) => {
-                if let Err(error) = result {
-                    eprintln!("days: app event loop failed: {error}");
+                if !open {
+                    break;
                 }
-                break;
+                idle = true;
             }
         }
     }
 }
 
 /// Starts an app version on its own thread.
-fn spawn(app: String, generation: u64, id: Value, dir: PathBuf, vars: String, output: Output, events: mpsc::UnboundedSender<Event>) -> Result<Version, Box<dyn Error>> {
-    let (requests, request_receiver) = mpsc::unbounded_channel();
-    let (aborts, abort_receiver) = mpsc::unbounded_channel();
+fn spawn(app: &str, dir: PathBuf, vars: String, loaded: oneshot::Sender<Result<(), String>>) -> std::io::Result<mpsc::UnboundedSender<Job>> {
+    let (jobs, receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name(format!("days-app-{app}")).spawn(move || {
-        let loaded = move |result| {
-            let _ = events.send(Event::Loaded { app, generation, id, result });
-        };
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(serve(dir, vars, output, loaded, request_receiver, abort_receiver)),
-            Err(error) => loaded(Err(format!("could not start the app thread: {error}"))),
+            Ok(runtime) => runtime.block_on(serve(dir, vars, loaded, receiver)),
+            Err(error) => {
+                let _ = loaded.send(Err(format!("could not start the app thread: {error}")));
+            }
         }
     })?;
-    Ok(Version { generation, requests, aborts })
+    Ok(jobs)
 }
 
-pub async fn run() -> Result<(), Box<dyn Error>> {
-    let (output, mut lines_out) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(line) = lines_out.recv().await {
-            let written = async {
-                stdout.write_all(line.as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await
-            };
-            if written.await.is_err() {
-                break;
-            }
-        }
-    });
+struct Version {
+    generation: u64,
+    jobs: mpsc::UnboundedSender<Job>,
+}
 
-    let (events_in, mut events) = mpsc::unbounded_channel::<Event>();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    // Versions serving requests, and versions still loading to replace them.
-    let mut live: HashMap<String, Version> = HashMap::new();
-    let mut loading: HashMap<String, Version> = HashMap::new();
-    // Every version of each app whose thread still runs, replaced or removed ones too, since their requests in
-    // flight can still be aborted.
-    let mut abortable: HashMap<String, Vec<mpsc::UnboundedSender<String>>> = HashMap::new();
-    let mut generation = 0;
-    // Deploys not yet answered. Once stdin closes, days still answers them before it exits.
-    let mut unanswered = 0;
-    let mut reading = true;
-    while reading || unanswered > 0 {
-        let event = tokio::select! {
-            line = lines.next_line(), if reading => match line? {
-                Some(line) => Event::Line(line),
-                None => {
-                    reading = false;
-                    continue;
-                }
-            },
-            Some(event) = events.recv() => event,
-        };
-        match event {
-            Event::Line(line) => {
-                let message: Value = match serde_json::from_str(&line) {
-                    Ok(message) => message,
-                    Err(error) => {
-                        output.send(error_line(&line, &format!("Not JSON: {error}")))?;
-                        continue;
-                    }
-                };
-                let id = message.get("id").cloned().unwrap_or(Value::Null);
-                let Some(app) = message.get("app").and_then(Value::as_str).map(str::to_owned) else {
-                    output.send(error_line(&line, "The message names no app"))?;
-                    continue;
-                };
-                match message.get("t").and_then(Value::as_str) {
-                    Some("deploy") => {
-                        let Some(dir) = message.get("dir").and_then(Value::as_str) else {
-                            output.send(error_line(&line, "A deploy needs a dir"))?;
-                            continue;
-                        };
-                        let vars = match message.get("env") {
-                            None => "{}".to_owned(),
-                            Some(Value::Object(vars)) => serde_json::to_string(vars)?,
-                            Some(_) => {
-                                output.send(error_line(&line, "A deploy's env must be an object"))?;
-                                continue;
-                            }
-                        };
-                        generation += 1;
-                        unanswered += 1;
-                        let version = spawn(app.clone(), generation, id, PathBuf::from(dir), vars, output.clone(), events_in.clone())?;
-                        abortable.entry(app.clone()).or_default().push(version.aborts.clone());
-                        // The live version keeps serving until this one loads. A first version queues requests.
-                        if live.contains_key(&app) {
-                            loading.insert(app, version);
-                        } else {
-                            live.insert(app, version);
-                        }
-                    }
-                    Some("request") => match live.get(&app) {
-                        Some(version) if version.requests.send(line.clone()).is_ok() => {}
-                        _ => output.send(error_line(&line, &format!("No app {app} is deployed")))?,
-                    },
-                    // The request's own reply lines answer it, so an abort has no reply of its own.
-                    Some("abort") => {
-                        if let Some(versions) = abortable.get_mut(&app) {
-                            let id = id.to_string();
-                            versions.retain(|aborts| aborts.send(id.clone()).is_ok());
-                        }
-                    }
-                    Some("remove") => {
-                        let removed = live.remove(&app).is_some() | loading.remove(&app).is_some();
-                        output.send(json!({ "id": id, "t": "removed", "existed": removed }).to_string())?;
-                    }
-                    _ => output.send(error_line(&line, "Unknown message type"))?,
-                }
-            }
-            Event::Loaded { app, generation, id, result } => {
-                unanswered -= 1;
-                let is = |versions: &HashMap<String, Version>| versions.get(&app).is_some_and(|version| version.generation == generation);
-                let (is_loading, is_live) = (is(&loading), is(&live));
-                let reply = match result {
-                    Ok(()) if is_loading || is_live => {
-                        if let Some(version) = loading.remove(&app) {
-                            live.insert(app, version);
-                        }
-                        json!({ "id": id, "t": "deployed" })
-                    }
-                    Ok(()) => json!({ "id": id, "t": "error", "message": "A later deploy or remove replaced this one" }),
-                    Err(message) => {
-                        if is_loading {
-                            loading.remove(&app);
-                        }
-                        if is_live {
-                            live.remove(&app);
-                        }
-                        json!({ "id": id, "t": "error", "message": message })
-                    }
-                };
-                output.send(reply.to_string())?;
-            }
+/// Versions serving requests, and versions still loading to replace them.
+#[derive(Default)]
+struct Apps {
+    live: HashMap<String, Version>,
+    loading: HashMap<String, Version>,
+    generation: u64,
+}
+
+type Shared = Arc<Mutex<Apps>>;
+
+/// A response body: whole, or streamed from the app's thread. Dropping a streamed one tells the app the client
+/// is gone.
+enum AppBody {
+    Full(Option<Bytes>),
+    Stream { chunks: mpsc::Receiver<extensions::Chunk>, _gone: oneshot::Sender<()> },
+}
+
+impl Body for AppBody {
+    type Data = Bytes;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        match self.get_mut() {
+            AppBody::Full(bytes) => Poll::Ready(bytes.take().map(|bytes| Ok(Frame::data(bytes)))),
+            AppBody::Stream { chunks, .. } => chunks
+                .poll_recv(cx)
+                .map(|chunk| chunk.map(|chunk| chunk.map(|bytes| Frame::data(Bytes::from(bytes))).map_err(Into::into))),
         }
     }
-    // Closing every app's requests lets its thread finish what is in flight; the writer stops once they all
-    // dropped their output.
-    drop((live, loading, abortable, output));
-    writer.await?;
+}
+
+fn text(status: StatusCode, body: impl Into<String>) -> Response<AppBody> {
+    let mut response = Response::new(AppBody::Full(Some(Bytes::from(body.into()))));
+    *response.status_mut() = status;
+    response
+}
+
+fn json_response(status: StatusCode, value: Value) -> Response<AppBody> {
+    let mut response = text(status, value.to_string());
+    response.headers_mut().insert(hyper::header::CONTENT_TYPE, hyper::header::HeaderValue::from_static("application/json"));
+    response
+}
+
+/// The app socket: runs `/apps/<name>/...` through app `<name>`.
+async fn handle(apps: Shared, request: Request<Incoming>) -> Result<Response<AppBody>, Infallible> {
+    let app = request.uri().path().strip_prefix("/apps/").and_then(|rest| rest.split('/').next()).unwrap_or("").to_owned();
+    let jobs = apps.lock().expect("apps").live.get(&app).map(|version| version.jobs.clone());
+    let Some(jobs) = jobs else {
+        return Ok(text(StatusCode::NOT_FOUND, format!("No app {app:?} is deployed\n")));
+    };
+    let (parts, body) = request.into_parts();
+    let host = parts
+        .headers
+        .get(hyper::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| parts.uri.authority().map(ToString::to_string))
+        .unwrap_or_else(|| "localhost".to_owned());
+    let url = format!("http://{host}{}", parts.uri.path_and_query().map_or("/", |path| path.as_str()));
+    let headers = parts
+        .headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+        .collect();
+    let body = (parts.method != Method::GET && parts.method != Method::HEAD && !body.is_end_stream()).then_some(body);
+    let (reply, replied) = oneshot::channel();
+    // Room for one chunk, so the app waits while the client is behind.
+    let (chunks, chunks_out) = mpsc::channel(1);
+    let (gone, gone_in) = oneshot::channel();
+    let job = Job { method: parts.method.to_string(), url, headers, body, reply, chunks, gone: gone_in };
+    if jobs.send(job).is_err() {
+        return Ok(text(StatusCode::SERVICE_UNAVAILABLE, format!("App {app:?} is shutting down\n")));
+    }
+    Ok(match replied.await {
+        Ok(Reply::Head { status, headers }) => {
+            let mut builder = Response::builder().status(status);
+            for (name, value) in headers {
+                builder = builder.header(name, value);
+            }
+            builder
+                .body(AppBody::Stream { chunks: chunks_out, _gone: gone })
+                .unwrap_or_else(|error| text(StatusCode::INTERNAL_SERVER_ERROR, format!("The app answered an invalid response: {error}\n")))
+        }
+        Ok(Reply::Error(message)) => {
+            eprintln!("days: app {app:?} failed to answer: {message}");
+            text(StatusCode::INTERNAL_SERVER_ERROR, "The app failed to answer\n")
+        }
+        Err(_) => text(StatusCode::INTERNAL_SERVER_ERROR, "The app stopped before it answered\n"),
+    })
+}
+
+/// Loads a version of `app` and makes it live once it loaded.
+async fn deploy(apps: &Shared, app: String, dir: PathBuf, vars: String) -> Result<(), (StatusCode, String)> {
+    let (loaded, load) = oneshot::channel();
+    let generation = {
+        let mut apps = apps.lock().expect("apps");
+        apps.generation += 1;
+        let generation = apps.generation;
+        let jobs = spawn(&app, dir, vars, loaded).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        let version = Version { generation, jobs };
+        // The live version keeps serving until this one loads. A first version queues requests.
+        if apps.live.contains_key(&app) {
+            apps.loading.insert(app.clone(), version);
+        } else {
+            apps.live.insert(app.clone(), version);
+        }
+        generation
+    };
+    let result = load.await.unwrap_or_else(|_| Err("the app thread stopped".to_owned()));
+    let mut apps = apps.lock().expect("apps");
+    let is = |versions: &HashMap<String, Version>| versions.get(&app).is_some_and(|version| version.generation == generation);
+    let (is_loading, is_live) = (is(&apps.loading), is(&apps.live));
+    match result {
+        Ok(()) if is_loading => {
+            let version = apps.loading.remove(&app).expect("loading version");
+            apps.live.insert(app, version);
+            Ok(())
+        }
+        Ok(()) if is_live => Ok(()),
+        Ok(()) => Err((StatusCode::CONFLICT, "A later deploy or remove replaced this one".to_owned())),
+        Err(message) => {
+            if is_loading {
+                apps.loading.remove(&app);
+            }
+            if is_live {
+                apps.live.remove(&app);
+            }
+            Err((StatusCode::UNPROCESSABLE_ENTITY, message))
+        }
+    }
+}
+
+async fn deploy_request(apps: &Shared, app: String, body: Incoming) -> Response<AppBody> {
+    let body = match body.collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": error.to_string() })),
+    };
+    let spec: Value = match serde_json::from_slice(&body) {
+        Ok(spec) => spec,
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("Not JSON: {error}") })),
+    };
+    let Some(dir) = spec.get("dir").and_then(Value::as_str) else {
+        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "A deploy needs a dir" }));
+    };
+    let vars = match spec.get("env") {
+        None => "{}".to_owned(),
+        Some(Value::Object(vars)) => Value::Object(vars.clone()).to_string(),
+        Some(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "A deploy's env must be an object" })),
+    };
+    match deploy(apps, app, PathBuf::from(dir), vars).await {
+        Ok(()) => json_response(StatusCode::OK, json!({ "deployed": true })),
+        Err((status, message)) => json_response(status, json!({ "error": message })),
+    }
+}
+
+/// The admin socket.
+async fn admin(apps: Shared, request: Request<Incoming>) -> Result<Response<AppBody>, Infallible> {
+    let path = request.uri().path().to_owned();
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let method = request.method().clone();
+    Ok(match (method, segments.as_slice()) {
+        (Method::GET, ["apps"]) => {
+            let mut names: Vec<String> = apps.lock().expect("apps").live.keys().cloned().collect();
+            names.sort();
+            json_response(StatusCode::OK, json!({ "apps": names }))
+        }
+        (Method::PUT, ["apps", name]) if !name.is_empty() => deploy_request(&apps, (*name).to_owned(), request.into_body()).await,
+        (Method::DELETE, ["apps", name]) => {
+            let existed = {
+                let mut apps = apps.lock().expect("apps");
+                apps.live.remove(*name).is_some() | apps.loading.remove(*name).is_some()
+            };
+            json_response(StatusCode::OK, json!({ "existed": existed }))
+        }
+        _ => text(StatusCode::NOT_FOUND, "Not found\n"),
+    })
+}
+
+/// Listens on `path`, replacing a socket file a previous run left behind.
+fn bind(path: &str) -> std::io::Result<UnixListener> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    UnixListener::bind(path)
+}
+
+/// Serves HTTP/1.1 or h2c on an accepted connection with `handler`.
+fn accept<F>(accepted: std::io::Result<(tokio::net::UnixStream, tokio::net::unix::SocketAddr)>, apps: &Shared, handler: fn(Shared, Request<Incoming>) -> F)
+where
+    F: Future<Output = Result<Response<AppBody>, Infallible>> + Send + 'static,
+{
+    let stream = match accepted {
+        Ok((stream, _)) => stream,
+        Err(error) => {
+            eprintln!("days: could not accept a connection: {error}");
+            return;
+        }
+    };
+    let apps = apps.clone();
+    tokio::spawn(async move {
+        let service = hyper::service::service_fn(move |request| handler(apps.clone(), request));
+        let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        // A client that hangs up mid-request ends its connection with an error; that is not days's.
+        let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+    });
+}
+
+pub async fn run(listen: &str, admin_path: &str) -> Result<(), Box<dyn Error>> {
+    let apps: Shared = Arc::default();
+    let app_listener = bind(listen)?;
+    let admin_listener = bind(admin_path)?;
+    std::fs::set_permissions(admin_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            accepted = app_listener.accept() => accept(accepted, &apps, handle),
+            accepted = admin_listener.accept() => accept(accepted, &apps, admin),
+            _ = terminate.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+    let _ = std::fs::remove_file(listen);
+    let _ = std::fs::remove_file(admin_path);
     Ok(())
 }
