@@ -48,8 +48,52 @@
   defineAll(load("ext:deno_fetch/21_formdata.js"), ["FormData"]);
   defineAll(load("ext:deno_fetch/23_request.js"), ["Request"]);
   defineAll(load("ext:deno_fetch/23_response.js"), ["Response"]);
-  define("fetch", async (input) => {
-    throw new TypeError(`App isolates cannot fetch yet: ${input instanceof Request ? input.url : String(input)}`);
+  // The host sends the request. The response body streams in as the host receives it; aborting the signal,
+  // or cancelling the body, drops the host's connection.
+  const nullBodyStatus = new Set([101, 103, 204, 205, 304]);
+  define("fetch", async (input, init) => {
+    const request = new Request(input, init);
+    const { signal } = request;
+    signal.throwIfAborted();
+    const body = request.body === null ? null : new Uint8Array(await request.arrayBuffer());
+    signal.throwIfAborted();
+    const cancel = core.ops.op_app_fetch_cancel_handle();
+    const giveUp = () => core.tryClose(cancel);
+    signal.addEventListener("abort", giveUp, { once: true });
+    let head;
+    try {
+      head = await core.ops.op_app_fetch({ method: request.method, url: request.url, headers: [...request.headers], body }, cancel);
+    } catch (error) {
+      throw signal.aborted ? signal.reason : error;
+    } finally {
+      signal.removeEventListener("abort", giveUp);
+      core.tryClose(cancel);
+    }
+    const rid = head.body;
+    const close = () => core.tryClose(rid);
+    signal.addEventListener("abort", close, { once: true });
+    const empty = nullBodyStatus.has(head.status) || request.method === "HEAD";
+    if (empty) close();
+    const stream = empty ? null : new ReadableStream({
+      async pull(controller) {
+        try {
+          const chunk = await core.ops.op_app_fetch_read(rid);
+          if (chunk === null) {
+            close();
+            controller.close();
+          } else {
+            controller.enqueue(chunk);
+          }
+        } catch (error) {
+          close();
+          controller.error(signal.aborted ? signal.reason : error);
+        }
+      },
+      cancel: close,
+    }, { highWaterMark: 0 });
+    const response = new Response(stream, { status: head.status, statusText: head.statusText, headers: head.headers });
+    Object.defineProperty(response, "url", { value: head.url, enumerable: true });
+    return response;
   });
   define("self", globalThis);
 
@@ -364,27 +408,47 @@
   };
 
   // A request line `{"id", "method", "url", "headers": [[name, value]], "body": base64 | null}` runs the app's
-  // fetch handler; `op_app_respond` writes `{"t":"response","id",status,headers,body}` or `{"t":"error",...}`.
+  // fetch handler. `op_app_respond` writes `{"t":"response",id,status,headers}`, then `{"t":"chunk",id,body}` for
+  // each piece of the body as the app produces it, then `{"t":"end",id}`; or `{"t":"error",id,message}` instead
+  // of whatever has not been written yet.
+  const inFlight = new Map();
   const serve = (main, line) => {
     const { id, method, url, headers, body } = JSON.parse(line);
     const respond = (value) => core.ops.op_app_respond(JSON.stringify({ id, ...value }));
+    const controller = new AbortController();
+    const { signal } = controller;
+    inFlight.set(id, controller);
     (async () => {
-      const request = new Request(url, { method, headers, body: body == null ? undefined : fromBase64(body) });
+      const request = new Request(url, { method, headers, body: body == null ? undefined : fromBase64(body), signal });
       const waiting = [];
       const ctx = { waitUntil: (promise) => waiting.push(promise), passThroughOnException() {}, props: {} };
       const response = await main.default.fetch(request, env, ctx);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      respond({ t: "response", status: response.status, headers: [...response.headers], body: toBase64(bytes) });
+      signal.throwIfAborted();
+      respond({ t: "response", status: response.status, headers: [...response.headers] });
+      if (response.body !== null) {
+        const reader = response.body.getReader();
+        signal.addEventListener("abort", () => reader.cancel(signal.reason).catch(() => {}), { once: true });
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          respond({ t: "chunk", body: toBase64(value) });
+        }
+      }
+      signal.throwIfAborted();
+      respond({ t: "end" });
       for (const result of await Promise.allSettled(waiting)) {
         if (result.status === "rejected") console.error("waitUntil rejected:", result.reason);
       }
-    })().catch((error) => respond({ t: "error", message: String(error?.stack ?? error) }));
+    })()
+      .catch((error) => respond({ t: "error", message: signal.aborted ? "The request was aborted" : String(error?.stack ?? error) }))
+      .finally(() => inFlight.delete(id));
   };
+  const abort = (id) => inFlight.get(id)?.abort(new DOMException("The request was aborted", "AbortError"));
 
   core.setUnhandledPromiseRejectionHandler((_promise, reason) => {
     console.error("Unhandled promise rejection in app isolate:", reason);
     return true;
   });
 
-  define("__daysApp", { boot, serve, modules });
+  define("__daysApp", { boot, serve, abort, modules });
 })();

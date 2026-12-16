@@ -103,13 +103,15 @@ With the default `MemoryStore`, state lives in the process's memory. Nothing sur
 | Message | Answer |
 | --- | --- |
 | `{"t":"deploy","id":1,"app":"a","dir":"/path","env":{"KEY":"value"}}` | `{"id":1,"t":"deployed"}` |
-| `{"t":"request","id":2,"app":"a","method":"GET","url":"http://host/path","headers":[["name","value"]],"body":null}` | `{"id":2,"t":"response","status":200,"headers":[["name","value"]],"body":"..."}` |
+| `{"t":"request","id":2,"app":"a","method":"GET","url":"http://host/path","headers":[["name","value"]],"body":null}` | `{"id":2,"t":"response","status":200,"headers":[["name","value"]]}`, then `{"id":2,"t":"chunk","body":"..."}` for each part of the body as the app produces it, then `{"id":2,"t":"end"}` |
+| `{"t":"abort","app":"a","id":2}` | none of its own: request 2 ends with an `error` |
 | `{"t":"remove","id":3,"app":"a"}` | `{"id":3,"t":"removed","existed":true}` |
 
-Bodies are base64. A message that fails answers `{"id":N,"t":"error","message":"..."}`, as does a request whose handler throws.
+Bodies are base64. A message that fails answers `{"id":N,"t":"error","message":"..."}`. A request whose handler throws, or that the controller aborts, ends with that line instead of whatever it has not sent yet.
 
 - A deploy loads `<dir>/index.js` and serves `<dir>/assets` as `ASSETS`. Requests sent before an app's first deploy loads wait for it.
 - A redeploy keeps the running version serving until the new one loads. When the new one fails to load, the old one stays.
 - A remove lets requests in flight finish.
+- An abort aborts the request's `signal` and cancels its response body, so an upstream `fetch` given that signal, or whose body the app returns, drops its connection.
 
-An app isolate has deno's web APIs (`fetch` throws for now), the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.
+An app isolate has deno's web APIs, a `fetch` the host sends over HTTP/1.1, HTTP/2 or HTTPS, whose response body streams in as it arrives, the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.
