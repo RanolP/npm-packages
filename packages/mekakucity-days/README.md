@@ -112,6 +112,7 @@ Bodies are base64. A message that fails answers `{"id":N,"t":"error","message":"
 - A deploy loads `<dir>/index.js` and serves `<dir>/assets` as `ASSETS`. Requests sent before an app's first deploy loads wait for it.
 - A redeploy keeps the running version serving until the new one loads. When the new one fails to load, the old one stays.
 - A remove lets requests in flight finish.
+- Body chunks wait while the controller is behind: once about 1 MiB of them is unread, an app produces its next chunk only after the controller reads more, and an upstream it streams from stops being read. Other lines never wait.
 - An abort aborts the request's `signal` and cancels its response body, so an upstream `fetch` given that signal, or whose body the app returns, drops its connection.
 
 An app isolate has deno's web APIs, a `fetch` the host sends over HTTP/1.1, HTTP/2 or HTTPS, whose response body streams in as it arrives, the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.
