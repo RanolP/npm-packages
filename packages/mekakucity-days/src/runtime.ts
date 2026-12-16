@@ -122,7 +122,10 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   readonly #host: DaysHost;
   readonly #directory: string;
   readonly #stores: Store[] = [new Store()];
+  /** Actors whose isolate holds their committed state. */
   readonly #loaded = new Set<string>();
+  /** Actors whose isolate ran code during the current fork; `drop()` forgets their isolates. */
+  readonly #touched = new Set<string>();
   readonly #mailboxes = new Map<string, Promise<unknown>>();
   readonly #frames = new Map<string, Frame>();
   readonly #roots = new AsyncLocalStorage<Root>();
@@ -248,16 +251,21 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     this.#stores.push(this.#store.fork());
   }
 
-  /** Waits for running actions, then drops the fork and every isolate that saw it. */
+  /**
+   * Waits for running actions, then drops the fork and the isolates of the actors that ran during it. The
+   * others keep theirs: nothing ran in them, so they still hold the state the fork started from.
+   */
   async drop(): Promise<void> {
     if (this.#stores.length === 1) throw new ActorRuntimeError("No fork to drop");
     while (this.#mailboxes.size > 0 || this.#deliveries.size > 0) {
       await Promise.allSettled([...this.#mailboxes.values(), ...this.#deliveries]);
     }
     this.#stores.pop();
-    this.#loaded.clear();
+    const touched = [...this.#touched];
+    this.#touched.clear();
+    for (const id of touched) this.#loaded.delete(id);
     this.#snapshots.clear();
-    await this.#host.reset();
+    await this.#host.forget(touched);
     this.#arm();
   }
 
@@ -290,6 +298,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     const store = this.#store;
     const id = `actor_${store.nextId++}`;
     const cloned = cloneOrThrow(input, (cause) => new ActorRuntimeError("Actor input must be structuredClone-serializable", { cause }));
+    this.#touch(id);
     const snapshot = await this.#host.invoke(id, { type, init: { input: cloned, snapshot: null, version: 0 } }) as StateData;
     this.#loaded.add(id);
     store.actors.set(id, { type, input: cloned, snapshot, version: 0 });
@@ -342,11 +351,16 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   }
 
   async #invoke(id: string, stored: StoredActor, body: InvokeBody): Promise<unknown> {
+    this.#touch(id);
     if (!this.#loaded.has(id)) {
       await this.#host.invoke(id, { type: stored.type, init: { input: stored.input, snapshot: stored.snapshot, version: stored.version } });
       this.#loaded.add(id);
     }
     return this.#host.invoke(id, body);
+  }
+
+  #touch(id: string): void {
+    if (this.#stores.length > 1) this.#touched.add(id);
   }
 
   #enqueue<Result>(id: string, work: () => Promise<Result>): Promise<Result> {

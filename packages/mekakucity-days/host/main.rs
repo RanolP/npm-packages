@@ -5,13 +5,17 @@
 //! - `{"t":"invoke","id":N,"actor":ID,...}` goes to that actor's isolate, which answers `{"t":"done","id":N,...}`.
 //! - An isolate's `op_days_request` writes `{"t":"req","id":R,"actor":ID,"body":...}`; the test process answers
 //!   `{"t":"reply","id":R,...}`.
-//! - `{"t":"reset","id":N}` drops every isolate and answers `{"t":"done","id":N,"ok":true}`.
+//! - `{"t":"forget","id":N,"actors":[ID...]}` drops the isolates of those actors and answers
+//!   `{"t":"done","id":N,"ok":true}`. A later invoke of one of them gets a fresh isolate.
+//!
+//! The host keeps a few isolates loaded with the bundle ahead of use, so a new actor does not wait for V8 to
+//! start and the bundle to run.
 
 use deno_core::{JsRuntime, OpState, PollEventLoopOptions, RuntimeOptions, op2, v8};
 use deno_error::JsErrorBox;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +25,9 @@ use tokio::sync::{mpsc, oneshot};
 
 type Output = mpsc::UnboundedSender<String>;
 
+/// Isolates kept loaded and waiting for an actor.
+const POOL_SIZE: usize = 4;
+
 #[derive(Default)]
 struct Requests {
     next: AtomicU64,
@@ -29,20 +36,29 @@ struct Requests {
 
 #[derive(Clone)]
 struct Link {
-    actor: String,
     output: Output,
     requests: Arc<Requests>,
+}
+
+/// The actor an isolate hosts, set when the pool hands the isolate out.
+struct Hosted(String);
+
+enum Command {
+    Assign(String),
+    Line(String),
 }
 
 /// Sends `body` (a JSON value) to the test process and resolves with its whole reply line.
 #[op2]
 #[string]
 async fn op_days_request(state: Rc<RefCell<OpState>>, #[string] body: String) -> Result<String, JsErrorBox> {
-    let link = state.borrow().borrow::<Link>().clone();
+    let (link, actor) = {
+        let state = state.borrow();
+        (state.borrow::<Link>().clone(), serde_json::to_string(&state.borrow::<Hosted>().0).map_err(JsErrorBox::from_err)?)
+    };
     let id = link.requests.next.fetch_add(1, Ordering::Relaxed);
     let (sender, receiver) = oneshot::channel();
     link.requests.pending.lock().expect("request table").insert(id, sender);
-    let actor = serde_json::to_string(&link.actor).map_err(JsErrorBox::from_err)?;
     link.output
         .send(format!("{{\"t\":\"req\",\"id\":{id},\"actor\":{actor},\"body\":{body}}}"))
         .map_err(|_| JsErrorBox::generic("days host output is closed"))?;
@@ -60,6 +76,7 @@ deno_core::extension!(
     options = { link: Link },
     state = |state, options| {
         state.put(options.link);
+        state.put(Hosted(String::new()));
     },
 );
 
@@ -94,9 +111,14 @@ fn failure(line: &str, message: &str) -> String {
     json!({ "t": "done", "id": id, "ok": false, "error": error }).to_string()
 }
 
-async fn run_actor(bundle: Arc<String>, link: Link, mut commands: mpsc::UnboundedReceiver<String>) {
+async fn run_actor(bundle: Arc<String>, link: Link, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
     let output = link.output.clone();
-    let mut loaded = load(&bundle, link).map_err(|error| error.to_string());
+    // One isolate loads at a time, in the order they were started, so the one needed first is not slowed
+    // down by the ones loading for later.
+    let mut loaded = {
+        let _turn = loading.lock().expect("loading lock");
+        load(&bundle, link).map_err(|error| error.to_string())
+    };
     loop {
         let line = match &mut loaded {
             // Timers the actor left running keep firing between invocations.
@@ -112,7 +134,16 @@ async fn run_actor(bundle: Arc<String>, link: Link, mut commands: mpsc::Unbounde
             },
             Err(_) => commands.recv().await,
         };
-        let Some(line) = line else { break };
+        let line = match line {
+            None => break,
+            Some(Command::Assign(actor)) => {
+                if let Ok(runtime) = &mut loaded {
+                    runtime.op_state().borrow_mut().put(Hosted(actor));
+                }
+                continue;
+            }
+            Some(Command::Line(line)) => line,
+        };
         let reply = match &mut loaded {
             Ok(runtime) => handle(runtime, &line).await.unwrap_or_else(|error| failure(&line, &error.to_string())),
             Err(error) => failure(&line, &format!("Could not load the actor bundle: {error}")),
@@ -123,15 +154,49 @@ async fn run_actor(bundle: Arc<String>, link: Link, mut commands: mpsc::Unbounde
     }
 }
 
-fn spawn_actor(bundle: Arc<String>, link: Link) -> Result<mpsc::UnboundedSender<String>, Box<dyn Error>> {
+/// Starts an isolate on its own thread. It loads the bundle at once and waits for `Command::Assign`.
+fn spawn_isolate(bundle: Arc<String>, link: Link, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
     let (sender, receiver) = mpsc::unbounded_channel();
-    std::thread::Builder::new().name(format!("days-actor-{}", link.actor)).spawn(move || {
+    std::thread::Builder::new().name("days-isolate".to_owned()).spawn(move || {
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run_actor(bundle, link, receiver)),
+            Ok(runtime) => runtime.block_on(run_actor(bundle, link, loading, receiver)),
             Err(error) => eprintln!("days: could not start an actor thread: {error}"),
         }
     })?;
     Ok(sender)
+}
+
+/// Isolates loading or loaded ahead of use. Taking one starts its replacement.
+struct Pool {
+    bundle: Arc<String>,
+    link: Link,
+    loading: Arc<Mutex<()>>,
+    idle: VecDeque<mpsc::UnboundedSender<Command>>,
+}
+
+impl Pool {
+    fn new(bundle: Arc<String>, link: Link) -> Result<Self, Box<dyn Error>> {
+        let mut pool = Pool { bundle, link, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
+        pool.fill()?;
+        Ok(pool)
+    }
+
+    fn fill(&mut self) -> Result<(), Box<dyn Error>> {
+        while self.idle.len() < POOL_SIZE {
+            self.idle.push_back(spawn_isolate(self.bundle.clone(), self.link.clone(), self.loading.clone())?);
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, actor: String) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
+        let sender = match self.idle.pop_front() {
+            Some(sender) => sender,
+            None => spawn_isolate(self.bundle.clone(), self.link.clone(), self.loading.clone())?,
+        };
+        sender.send(Command::Assign(actor)).map_err(|_| "isolate thread stopped")?;
+        self.fill()?;
+        Ok(sender)
+    }
 }
 
 fn bundle_path() -> Result<String, Box<dyn Error>> {
@@ -161,7 +226,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
 
     let requests = Arc::new(Requests::default());
-    let mut actors: HashMap<String, mpsc::UnboundedSender<String>> = HashMap::new();
+    let mut pool = Pool::new(bundle, Link { output: output.clone(), requests: requests.clone() })?;
+    let mut actors: HashMap<String, mpsc::UnboundedSender<Command>> = HashMap::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         let envelope: Value = serde_json::from_str(&line)?;
@@ -171,13 +237,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 let sender = match actors.get(&actor) {
                     Some(sender) => sender.clone(),
                     None => {
-                        let link = Link { actor: actor.clone(), output: output.clone(), requests: requests.clone() };
-                        let sender = spawn_actor(bundle.clone(), link)?;
+                        let sender = pool.take(actor.clone())?;
                         actors.insert(actor, sender.clone());
                         sender
                     }
                 };
-                sender.send(line).map_err(|_| "actor thread stopped")?;
+                sender.send(Command::Line(line)).map_err(|_| "actor thread stopped")?;
             }
             Some("reply") => {
                 let id = envelope.get("id").and_then(Value::as_u64).ok_or("reply without an id")?;
@@ -185,8 +250,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     let _ = sender.send(line);
                 }
             }
-            Some("reset") => {
-                actors.clear();
+            Some("forget") => {
+                for actor in envelope.get("actors").and_then(Value::as_array).ok_or("forget without actors")? {
+                    actors.remove(actor.as_str().ok_or("forget with a non-string actor")?);
+                }
                 output.send(json!({ "t": "done", "id": envelope.get("id"), "ok": true }).to_string())?;
             }
             _ => return Err(format!("unknown message: {line}").into()),

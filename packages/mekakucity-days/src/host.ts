@@ -53,9 +53,9 @@ export class DaysHost {
     return this.#send((id) => ({ t: "invoke", id, actor, body: encode(body) }));
   }
 
-  /** Drops every isolate. The next invoke of each actor must carry `init` again. */
-  async reset(): Promise<void> {
-    await this.#send((id) => ({ t: "reset", id }));
+  /** Drops the isolates of `actors`. The next invoke of each one must carry `init` again. */
+  async forget(actors: readonly string[]): Promise<void> {
+    if (actors.length > 0) await this.#send((id) => ({ t: "forget", id, actors }));
   }
 
   close(): Promise<void> {
