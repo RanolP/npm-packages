@@ -431,7 +431,8 @@
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          respond({ t: "chunk", body: toBase64(value) });
+          // Waits while the controller is behind, so the app reads no further ahead of it.
+          await core.ops.op_app_respond_chunk(JSON.stringify({ id, t: "chunk", body: toBase64(value) }));
         }
       }
       signal.throwIfAborted();

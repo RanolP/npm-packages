@@ -14,14 +14,43 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Where `op_app_respond` sends the lines an app isolate writes back to its controller.
-pub type Responses = tokio::sync::mpsc::UnboundedSender<String>;
+/// Bytes of response body lines that may wait to be written to the controller, across every app. A chunk takes
+/// its share until the writer has written it, so an app that produces body faster than the controller reads
+/// waits, and its upstream reads stop with it.
+pub const CHUNK_BUDGET: usize = 1 << 20;
+
+/// A line for the controller, with the share of `CHUNK_BUDGET` it holds until it is written.
+pub type Line = (String, Option<tokio::sync::OwnedSemaphorePermit>);
+
+/// Where app isolates send the lines for their controller. Lines other than body chunks are small and never wait,
+/// so answering a message never waits on the controller.
+#[derive(Clone)]
+pub struct Responses {
+    pub lines: tokio::sync::mpsc::UnboundedSender<Line>,
+    pub budget: Arc<tokio::sync::Semaphore>,
+}
+
+impl Responses {
+    pub fn send(&self, line: String) -> Result<(), tokio::sync::mpsc::error::SendError<Line>> {
+        self.lines.send((line, None))
+    }
+}
 
 #[op2(fast)]
 fn op_app_respond(state: &mut OpState, #[string] line: &str) {
     if let Some(responses) = state.try_borrow::<Responses>() {
         let _ = responses.send(line.to_owned());
     }
+}
+
+/// Sends a body chunk line once the controller has read enough of the ones before it.
+#[op2]
+async fn op_app_respond_chunk(state: Rc<RefCell<OpState>>, #[string] line: String) -> Result<(), JsErrorBox> {
+    let responses = state.borrow().try_borrow::<Responses>().cloned();
+    let responses = responses.ok_or_else(|| JsErrorBox::generic("This isolate has no controller"))?;
+    let share = line.len().clamp(1, CHUNK_BUDGET) as u32;
+    let permit = responses.budget.clone().acquire_many_owned(share).await.map_err(|_| JsErrorBox::generic("The controller output is closed"))?;
+    responses.lines.send((line, Some(permit))).map_err(|_| JsErrorBox::generic("The controller output is closed"))
 }
 
 /// `node:crypto` `createHash`, for the algorithms apps use.
@@ -165,7 +194,7 @@ deno_core::extension!(
 deno_core::extension!(
     days_app,
     deps = [deno_webidl, deno_web, deno_crypto, deno_fetch],
-    ops = [op_app_respond, op_app_digest, op_app_asset, op_app_fetch_cancel_handle, op_app_fetch, op_app_fetch_read],
+    ops = [op_app_respond, op_app_respond_chunk, op_app_digest, op_app_asset, op_app_fetch_cancel_handle, op_app_fetch, op_app_fetch_read],
     js = [dir "host/app", "globals.js"],
 );
 

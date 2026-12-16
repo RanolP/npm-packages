@@ -83,6 +83,9 @@ const apps = () => {
     request: (...args: Parameters<typeof stream>) => stream(...args).done,
     stream,
     remove: (app: string) => open({ t: "remove", app }).done,
+    /** Stops or resumes reading days's stdout, as a slow controller would. */
+    pause: () => child.stdout.pause(),
+    resume: () => child.stdout.resume(),
     async [Symbol.asyncDispose]() {
       child.stdin.end();
       expect(await new Promise((resolve) => child.on("close", resolve))).toBe(0);
@@ -250,3 +253,39 @@ test("aborting a request cancels the app's upstream fetch, before and after its 
   // The app keeps serving.
   expect(text(await days.request("a", "/hello?id=x"))).toBe("hello, undefined from x");
 });
+
+test("a controller that stops reading stops the app from reading its upstream", async () => {
+  let sent = 0;
+  const piece = Buffer.alloc(64 * 1024, "x");
+  using server = await upstream((_path, response) => {
+    response.writeHead(200);
+    // Writes for as long as the reader takes it.
+    const pump = () => {
+      while (response.write(piece)) sent += piece.length;
+      sent += piece.length;
+      response.once("drain", pump);
+    };
+    pump();
+  });
+  await using days = apps();
+  await days.deploy("a", {});
+  const call = days.stream("a", `/proxy?to=${encodeURIComponent(`${server.origin}/endless`)}`);
+  await call.receives("xxxx");
+  days.pause();
+  // The upstream stops once the buffers between it and the controller fill up. Without backpressure days keeps
+  // reading it into memory, and it never stops.
+  const stall = async () => {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const before = sent;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (sent === before) return sent;
+    }
+    throw new Error(`the upstream never stopped; it sent ${sent} bytes`);
+  };
+  const stalled = await stall();
+  expect(stalled).toBeLessThan(64 * 1024 * 1024);
+  days.resume();
+  await vi.waitFor(() => expect(sent).toBeGreaterThan(stalled + 4 * 1024 * 1024), { timeout: 5000 });
+  call.abort();
+  expect(await call.done).toMatchObject({ t: "error", message: "The request was aborted" });
+}, 20000);

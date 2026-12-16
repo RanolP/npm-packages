@@ -102,7 +102,7 @@ impl ModuleLoader for Loader {
     }
 }
 
-type Output = mpsc::UnboundedSender<String>;
+type Output = extensions::Responses;
 
 /// reqwest's Display leaves out the cause, such as a refused connection.
 fn describe(error: reqwest::Error) -> String {
@@ -170,7 +170,7 @@ async fn load(dir: &Path, vars: &str, output: Output) -> Result<JsRuntime, Box<d
         module_loader: Some(Rc::new(Loader)),
         ..Default::default()
     })?;
-    runtime.op_state().borrow_mut().put::<extensions::Responses>(output);
+    runtime.op_state().borrow_mut().put(output);
     let http: extensions::SharedFetcher = Rc::new(Http(reqwest::Client::builder().build()?));
     runtime.op_state().borrow_mut().put(http);
 
@@ -307,10 +307,12 @@ fn spawn(app: String, generation: u64, id: Value, dir: PathBuf, vars: String, ou
 }
 
 pub async fn run() -> Result<(), Box<dyn Error>> {
-    let (output, mut lines_out) = mpsc::unbounded_channel::<String>();
+    let (lines, mut lines_out) = mpsc::unbounded_channel::<extensions::Line>();
+    let output = extensions::Responses { lines, budget: std::sync::Arc::new(tokio::sync::Semaphore::new(extensions::CHUNK_BUDGET)) };
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some(line) = lines_out.recv().await {
+        // A chunk's share of the budget returns once its line is written, when `_share` drops.
+        while let Some((line, _share)) = lines_out.recv().await {
             let written = async {
                 stdout.write_all(line.as_bytes()).await?;
                 stdout.write_all(b"\n").await?;
