@@ -9,18 +9,69 @@ use deno_error::JsErrorBox;
 use sha2::Digest;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Where `op_app_respond` sends the lines an app isolate writes back to its controller.
-pub type Responses = tokio::sync::mpsc::UnboundedSender<String>;
+/// What an app answers a request with, before its body.
+pub enum Reply {
+    Head { status: u16, headers: Vec<(String, String)> },
+    /// The handler failed before it produced a response.
+    Error(String),
+}
+
+/// A piece of a response body, or the error that cuts it short.
+pub type Chunk = Result<Vec<u8>, String>;
+
+/// A request an app isolate is answering. The host reads `reply` for the head, then the body from the receiving end
+/// of `body`; a body sender with room for one chunk makes the app wait while the client reads slower than it writes.
+pub struct Exchange {
+    pub reply: Option<tokio::sync::oneshot::Sender<Reply>>,
+    pub body: tokio::sync::mpsc::Sender<Chunk>,
+}
+
+/// The requests an app isolate is answering, by id.
+#[derive(Default)]
+pub struct Exchanges(pub HashMap<u32, Exchange>);
+
+#[op2]
+fn op_app_respond_head(state: &mut OpState, #[smi] id: u32, #[smi] status: u32, #[serde] headers: Vec<(String, String)>) {
+    let reply = state.borrow_mut::<Exchanges>().0.get_mut(&id).and_then(|exchange| exchange.reply.take());
+    if let Some(reply) = reply {
+        let _ = reply.send(Reply::Head { status: status as u16, headers });
+    }
+}
+
+/// Sends a piece of the body once the client has taken the one before. Resolves `false` when the client is gone.
+#[op2]
+async fn op_app_respond_chunk(state: Rc<RefCell<OpState>>, #[smi] id: u32, #[buffer] chunk: JsBuffer) -> bool {
+    let body = state.borrow().borrow::<Exchanges>().0.get(&id).map(|exchange| exchange.body.clone());
+    match body {
+        Some(body) => body.send(Ok(chunk.to_vec())).await.is_ok(),
+        None => false,
+    }
+}
 
 #[op2(fast)]
-fn op_app_respond(state: &mut OpState, #[string] line: &str) {
-    if let Some(responses) = state.try_borrow::<Responses>() {
-        let _ = responses.send(line.to_owned());
+fn op_app_respond_end(state: &mut OpState, #[smi] id: u32) {
+    state.borrow_mut::<Exchanges>().0.remove(&id);
+}
+
+/// Fails the request: before its head, the host answers with an error status; after it, the body is cut short.
+#[op2]
+async fn op_app_respond_error(state: Rc<RefCell<OpState>>, #[smi] id: u32, #[string] message: String) {
+    let exchange = state.borrow_mut().borrow_mut::<Exchanges>().0.remove(&id);
+    if let Some(Exchange { reply, body }) = exchange {
+        match reply {
+            Some(reply) => {
+                let _ = reply.send(Reply::Error(message));
+            }
+            None => {
+                let _ = body.send(Err(message)).await;
+            }
+        }
     }
 }
 
@@ -55,8 +106,8 @@ pub struct FetchRequest {
     pub body: Option<JsBuffer>,
 }
 
-/// The rest of a response body, read one chunk at a time; `None` once it ends.
-pub trait FetchBody {
+/// A body read one chunk at a time, `None` once it ends: a fetch's response body, or an incoming request's.
+pub trait BodySource {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + '_>>;
 }
 
@@ -65,7 +116,7 @@ pub struct FetchResponse {
     pub status_text: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Box<dyn FetchBody>,
+    pub body: Box<dyn BodySource>,
 }
 
 /// Sends an app's outbound requests. The host puts one in each app isolate's state; build.rs never fetches, so
@@ -76,15 +127,20 @@ pub trait Fetcher {
 
 pub type SharedFetcher = Rc<dyn Fetcher>;
 
-/// A response body being read. Closing it cancels the read in progress and drops the connection.
+/// A body being read. Closing it cancels the read in progress and drops the connection.
 struct BodyResource {
-    body: AsyncRefCell<Box<dyn FetchBody>>,
+    body: AsyncRefCell<Box<dyn BodySource>>,
     cancel: CancelHandle,
+}
+
+/// Lets JS read `body` with `op_app_body_read`.
+pub fn add_body(state: &mut OpState, body: Box<dyn BodySource>) -> ResourceId {
+    state.resource_table.add(BodyResource { body: AsyncRefCell::new(body), cancel: CancelHandle::new() })
 }
 
 impl Resource for BodyResource {
     fn name(&self) -> Cow<'_, str> {
-        "appFetchBody".into()
+        "appBody".into()
     }
 
     fn close(self: Rc<Self>) {
@@ -103,7 +159,7 @@ struct FetchHead {
 }
 
 fn aborted() -> JsErrorBox {
-    JsErrorBox::generic("The fetch was aborted")
+    JsErrorBox::generic("The body was aborted")
 }
 
 /// A handle `op_app_fetch` gives up on when JS closes it, for a signal that aborts before the headers arrive.
@@ -128,17 +184,14 @@ async fn op_app_fetch(
     let fetcher = fetcher.ok_or_else(|| JsErrorBox::type_error("This isolate cannot fetch"))?;
     let cancel = cancel.map_err(|_| aborted())?;
     let response = fetcher.fetch(request).or_cancel(cancel).await.map_err(|_| aborted())?.map_err(JsErrorBox::type_error)?;
-    let body = state.borrow_mut().resource_table.add(BodyResource {
-        body: AsyncRefCell::new(response.body),
-        cancel: CancelHandle::new(),
-    });
+    let body = add_body(&mut state.borrow_mut(), response.body);
     Ok(FetchHead { status: response.status, status_text: response.status_text, url: response.url, headers: response.headers, body })
 }
 
-/// The next chunk of a response body, or `null` once it ends.
+/// The next chunk of a body, or `null` once it ends.
 #[op2]
 #[serde]
-async fn op_app_fetch_read(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> Result<Option<ToJsBuffer>, JsErrorBox> {
+async fn op_app_body_read(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> Result<Option<ToJsBuffer>, JsErrorBox> {
     let resource = state.borrow().resource_table.get::<BodyResource>(rid).map_err(|_| aborted())?;
     let cancel = RcRef::map(&resource, |resource| &resource.cancel);
     let mut body = RcRef::map(&resource, |resource| &resource.body).borrow_mut().await;
@@ -165,8 +218,21 @@ deno_core::extension!(
 deno_core::extension!(
     days_app,
     deps = [deno_webidl, deno_web, deno_crypto, deno_fetch],
-    ops = [op_app_respond, op_app_digest, op_app_asset, op_app_fetch_cancel_handle, op_app_fetch, op_app_fetch_read],
+    ops = [
+        op_app_respond_head,
+        op_app_respond_chunk,
+        op_app_respond_end,
+        op_app_respond_error,
+        op_app_digest,
+        op_app_asset,
+        op_app_fetch_cancel_handle,
+        op_app_fetch,
+        op_app_body_read,
+    ],
     js = [dir "host/app", "globals.js"],
+    state = |state| {
+        state.put(Exchanges::default());
+    },
 );
 
 pub fn extensions() -> Vec<deno_core::Extension> {

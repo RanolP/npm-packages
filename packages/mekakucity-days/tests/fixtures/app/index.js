@@ -10,17 +10,20 @@ const requestId = new AsyncLocalStorage();
 export default {
   async fetch(request, _env, ctx) {
     const url = new URL(request.url);
+    // days passes the URL unchanged, `/apps/<name>` included.
+    const path = url.pathname.replace(/^\/apps\/[^/]+/, "") || "/";
     return requestId.run(url.searchParams.get("id"), async () => {
-      if (url.pathname === "/hello") return new Response(`${greet(env.NAME)} from ${requestId.getStore()}`);
-      if (url.pathname === "/slow") {
+      if (path === "/hello") return new Response(`${greet(env.NAME)} from ${requestId.getStore()}`);
+      if (path === "/slow") {
         await new Promise((resolve) => setTimeout(resolve, Number(url.searchParams.get("ms"))));
         return Response.json({ id: requestId.getStore() });
       }
-      if (url.pathname === "/digest") {
+      if (path === "/digest") {
         const body = await request.text();
         return Response.json({ sha256: createHash("sha256").update(body).digest("hex"), base64url: Buffer.from(body).toString("base64url") });
       }
-      if (url.pathname === "/fetch") {
+      if (path === "/echo") return new Response(request.body);
+      if (path === "/fetch") {
         try {
           const response = await fetch(url.searchParams.get("to"), { method: "POST", headers: { "x-from": "app" }, body: "ping" });
           return Response.json({ status: response.status, url: response.url, echo: response.headers.get("x-echo"), body: await response.text() });
@@ -28,12 +31,12 @@ export default {
           return Response.json({ error: String(error) }, { status: 502 });
         }
       }
-      if (url.pathname === "/proxy") {
+      if (path === "/proxy") {
         const upstream = await fetch(url.searchParams.get("to"), { signal: request.signal });
         return new Response(upstream.body, { status: upstream.status, headers: upstream.headers });
       }
-      if (url.pathname === "/throw") throw new Error("handler failed");
-      return env.ASSETS.fetch(request);
+      if (path === "/throw") throw new Error("handler failed");
+      return env.ASSETS.fetch(new URL(path, url));
     });
   },
 };
