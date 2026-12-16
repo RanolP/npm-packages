@@ -130,21 +130,31 @@ fn write_snapshot(bundle: &str, out: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Snapshots the bundle in a child process; falls back to evaluating it in every isolate.
+/// The snapshot of `bundle`, made in a child process unless an earlier host made it or found it impossible.
+/// Both outcomes are kept next to the bundle, so a bundle is snapshotted once however many hosts load it.
 fn start_for(bundle: &str) -> Result<Start, Box<dyn Error>> {
     let out = format!("{bundle}.snapshot");
-    let made = std::process::Command::new(std::env::current_exe()?)
-        .args(["--snapshot", bundle, &out])
-        .stdout(std::process::Stdio::null())
-        .status();
-    match made {
-        Ok(status) if status.success() => Ok(Start::Snapshot(Box::leak(std::fs::read(&out)?.into_boxed_slice()))),
-        Ok(status) => {
-            eprintln!("days: could not snapshot the actor bundle ({status}); every isolate evaluates it instead");
-            Ok(Start::Source(Arc::new(std::fs::read_to_string(bundle)?)))
+    let refused = format!("{bundle}.nosnapshot");
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    if !exists(&out) && !exists(&refused) {
+        // Hosts that start together each make one; the rename keeps whole files only.
+        let partial = format!("{out}.{}", std::process::id());
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--snapshot", bundle, &partial])
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        if status.success() {
+            std::fs::rename(&partial, &out)?;
+        } else {
+            let _ = std::fs::remove_file(&partial);
+            std::fs::write(&refused, status.to_string())?;
         }
-        Err(error) => Err(error.into()),
     }
+    if exists(&out) {
+        return Ok(Start::Snapshot(Box::leak(std::fs::read(&out)?.into_boxed_slice())));
+    }
+    eprintln!("days: the actor bundle cannot be snapshotted, so every isolate evaluates it");
+    Ok(Start::Source(Arc::new(std::fs::read_to_string(bundle)?)))
 }
 
 /// Runs one invoke line through `globalThis.__days.handle`, which answers with the whole `done` line.
