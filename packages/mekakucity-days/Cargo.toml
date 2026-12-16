@@ -11,9 +11,23 @@ path = "host/main.rs"
 [dependencies]
 deno_core = "=0.413.0"
 deno_error = "=0.7.1"
+deno_web = "=0.291.0"
+deno_webidl = "=0.260.0"
+deno_crypto = "=0.274.0"
 getrandom = "=0.3.4"
 serde_json = "=1.0.154"
+sha2 = "=0.10.9"
 tokio = { version = "=1.54.1", features = ["io-std", "io-util", "macros", "rt", "sync"] }
+
+# build.rs snapshots the web APIs of app isolates, so the binary carries their JavaScript.
+[build-dependencies]
+deno_core = "=0.413.0"
+deno_error = "=0.7.1"
+deno_web = "=0.291.0"
+deno_webidl = "=0.260.0"
+deno_crypto = "=0.274.0"
+sha2 = "=0.10.9"
+tokio = { version = "=1.54.1", features = ["sync"] }
 
 [profile.release]
 strip = true

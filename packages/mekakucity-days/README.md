@@ -95,3 +95,12 @@ const days = useDays({
 `structuredClone`, `setTimeout`/`setInterval`, `console` (written to stderr), `crypto.getRandomValues` and `crypto.randomUUID`, and `TextEncoder`/`TextDecoder`. Importing any other `node:*` module fails when the actors are bundled. `this.ctx` throws `ActorContextUnavailableError` unless `useDays` gets a `context`.
 
 With the default `MemoryStore`, state lives in the process's memory. Nothing survives the process, and detached messages run on its timers.
+
+## Serve a Worker-style app (experimental)
+
+`days --app <dir> [--env <json>]` runs a Worker-style bundle, `<dir>/index.js`, in one app isolate. It reads one request per line on stdin and writes one reply per line on stdout. Replies come back in the order they finish, so match them by `id`:
+
+- in: `{"id":1,"method":"GET","url":"http://host/path","headers":[["name","value"]],"body":null}`, with `body` in base64
+- out: `{"id":1,"t":"response","status":200,"headers":[["name","value"]],"body":"..."}`, or `{"id":1,"t":"error","message":"..."}` when the handler throws
+
+The isolate has deno's web APIs (`fetch` throws for now), the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the `--env` values and `ASSETS`, which serves `<dir>/assets`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.
