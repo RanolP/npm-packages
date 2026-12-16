@@ -1,5 +1,11 @@
 # @mekakucity/verify
 
+## 0.4.0
+
+### Minor Changes
+
+- ef9425f: State changes by assignment only: `@state` deep-freezes every value assigned to it, so changing a state value in place throws `TypeError`. Runtimes can now tell changed fields apart by reference, through the new `readState` runtime helper. `deepFreeze` leaves ArrayBuffer views writable instead of throwing on them. The conformance suite checks that in-place changes throw.
+
 ## 0.3.3
 
 ### Patch Changes
