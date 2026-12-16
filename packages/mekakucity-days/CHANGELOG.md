@@ -1,5 +1,14 @@
 # @mekakucity/days
 
+## 1.2.0
+
+### Minor Changes
+
+- 6edca34: Test files that load the same actor modules share one bundle and one V8 snapshot, cached in the temp directory until a file the bundle was built from changes. Starting days for a test file goes from about 60 ms to about 7 ms after the first.
+- 180905e: An action's cost no longer grows with the actor's state: days tells changed fields apart by reference, which `@mekakucity/actors` 0.8 allows because state changes by assignment only, and commits only those fields. Requires `@mekakucity/actors` 0.8.0 or later.
+- 578cb74: Tests run faster: the host keeps isolates loaded ahead of use, and a test's end drops only the isolates of the actors that ran during it. Module-level variables are not actor state; an actor's isolate starts with freshly evaluated modules whenever days rebuilds it.
+- c900dfb: Actor isolates start from a V8 snapshot of the evaluated actor modules, which cuts loading an isolate from about 16 ms to about 3 ms. Values made while a module evaluates are shared by every isolate; modules that leave a timer running at load fall back to evaluating in every isolate.
+
 ## 1.1.0
 
 ### Minor Changes
