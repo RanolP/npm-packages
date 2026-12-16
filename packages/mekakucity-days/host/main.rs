@@ -274,9 +274,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let bundle = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--bundle", path] => path.to_owned(),
         ["--snapshot", bundle, out] => return write_snapshot(bundle, out),
-        ["--app", dir] => return app::run(dir, "{}").await,
-        ["--app", dir, "--env", vars] => return app::run(dir, vars).await,
-        _ => return Err("usage: days --bundle <file> | days --app <dir> [--env <json>]".into()),
+        ["--apps"] => return app::run().await,
+        _ => return Err("usage: days --bundle <file> | days --apps".into()),
     };
     let start = start_for(&bundle)?;
     let (output, mut lines_out) = mpsc::unbounded_channel::<String>();

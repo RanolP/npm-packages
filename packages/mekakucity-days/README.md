@@ -96,11 +96,20 @@ const days = useDays({
 
 With the default `MemoryStore`, state lives in the process's memory. Nothing survives the process, and detached messages run on its timers.
 
-## Serve a Worker-style app (experimental)
+## Serve Worker-style apps (experimental)
 
-`days --app <dir> [--env <json>]` runs a Worker-style bundle, `<dir>/index.js`, in one app isolate. It reads one request per line on stdin and writes one reply per line on stdout. Replies come back in the order they finish, so match them by `id`:
+`days --apps` serves many Worker-style bundles from one process. Each app runs in its own isolate on its own thread. The controller writes one JSON message per line on stdin, and days answers each on stdout. Answers come back in the order they finish, so match them by `id`:
 
-- in: `{"id":1,"method":"GET","url":"http://host/path","headers":[["name","value"]],"body":null}`, with `body` in base64
-- out: `{"id":1,"t":"response","status":200,"headers":[["name","value"]],"body":"..."}`, or `{"id":1,"t":"error","message":"..."}` when the handler throws
+| Message | Answer |
+| --- | --- |
+| `{"t":"deploy","id":1,"app":"a","dir":"/path","env":{"KEY":"value"}}` | `{"id":1,"t":"deployed"}` |
+| `{"t":"request","id":2,"app":"a","method":"GET","url":"http://host/path","headers":[["name","value"]],"body":null}` | `{"id":2,"t":"response","status":200,"headers":[["name","value"]],"body":"..."}` |
+| `{"t":"remove","id":3,"app":"a"}` | `{"id":3,"t":"removed","existed":true}` |
 
-The isolate has deno's web APIs (`fetch` throws for now), the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the `--env` values and `ASSETS`, which serves `<dir>/assets`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.
+Bodies are base64. A message that fails answers `{"id":N,"t":"error","message":"..."}`, as does a request whose handler throws.
+
+- A deploy loads `<dir>/index.js` and serves `<dir>/assets` as `ASSETS`. Requests sent before an app's first deploy loads wait for it.
+- A redeploy keeps the running version serving until the new one loads. When the new one fails to load, the old one stays.
+- A remove lets requests in flight finish.
+
+An app isolate has deno's web APIs (`fetch` throws for now), the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.
