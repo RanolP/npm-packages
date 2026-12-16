@@ -81,6 +81,8 @@ class IsolateActorRuntime extends ActorRuntime {
   #version: number;
   /** Fields the running action has committed. */
   #changed = new Set<string>();
+  /** Whether the running action sent a detached message: its last commit must carry it even with no changes. */
+  #sent = false;
 
   constructor(type: string, id: string, input: unknown, snapshot: StateData | null, version: number) {
     super();
@@ -106,16 +108,17 @@ class IsolateActorRuntime extends ActorRuntime {
     const invocation = new ActorInvocationContext(carried, this.#provider, this.#self, origin);
     this.#open.add(invocation);
     this.#changed = new Set();
+    this.#sent = false;
     let result: unknown;
     try {
       const value = await this.#runAction(invocation, actionName, args);
       result = this.#cloneResult(actionName, value);
-      await this.#commit();
+      await this.#commit("return");
     } catch (error) {
       this.#open.delete(invocation);
       restoreState(this.#record(), entry, (value) => value);
       // Persists the restored state only if the action committed before a call out.
-      await this.#commit();
+      await this.#commit("throw");
       await this.run(() => invocation.afterRollback(error));
       throw error;
     }
@@ -214,7 +217,8 @@ class IsolateActorRuntime extends ActorRuntime {
       args: cloneOrThrow(args, (cause) => new ActorRuntimeError("runDetached() arguments must be structuredClone-serializable", { cause })),
       schedule,
     };
-    // The host keeps request order, so the test process records the message before this action's done line.
+    // The host keeps request order, so the test process records the message before the commit that follows.
+    this.#sent = true;
     request(body).catch((error) => console.error("days: could not queue a detached message", error));
   }
 
@@ -250,18 +254,22 @@ class IsolateActorRuntime extends ActorRuntime {
     return cloneOrThrow(args, (cause) => new ActorRuntimeError("Actor action arguments must be structuredClone-serializable", { cause }));
   }
 
-  /** Persists the fields that changed since the last commit, and reports the new version. */
-  async #commit(): Promise<void> {
+  /**
+   * Persists the fields that changed since the last commit, and reports the new version. The action's last
+   * commit (`end`) is also where the test process stores or drops the detached messages the action sent.
+   */
+  async #commit(end?: "return" | "throw"): Promise<void> {
     const next = this.#values();
     const changed = Object.keys(next).filter((key) => next[key] !== this.#committed[key]);
-    if (changed.length === 0) return;
+    if (changed.length === 0 && !(end === "return" && this.#sent)) return;
     const fields = cloneOrThrow(
       Object.fromEntries(changed.map((key) => [key, next[key]])),
       (cause) => new ActorStateSerializationError(this.#self.id, cause),
     );
-    const version = await request({ op: "commit", changed: fields }) as number;
+    const version = await request(end ? { op: "commit", changed: fields, end } : { op: "commit", changed: fields }) as number;
     this.#committed = next;
     this.#version = version;
+    if (changed.length === 0) return;
     for (const key of changed) this.#changed.add(key);
     this.emitCommit({ actor: { ...this.#self }, version, changed });
   }

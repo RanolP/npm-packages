@@ -31,7 +31,7 @@ test("constructs an actor, runs an action and commits the changed state", async 
   requests.length = 0;
   expect(await host.invoke("a", { type, init: { input: { start: 1 }, snapshot: null, version: 0 } })).toEqual({ count: 1 });
   expect(await host.invoke("a", { type, action: "add", args: [2] })).toBe(3);
-  expect(requests).toEqual([["a", { op: "commit", changed: { count: 3 } }]]);
+  expect(requests).toEqual([["a", { op: "commit", changed: { count: 3 }, end: "return" }]]);
 });
 
 test("commits before a call out and restores the entry state when an action fails", async () => {

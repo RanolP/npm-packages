@@ -59,8 +59,11 @@ export interface DaysContextOptions extends BundledContext {
 
 /** Code outside any actor: a `run()` call, or one detached delivery. */
 interface Root {
-  /** Messages from committed actions; they survive a failure of the root. */
-  readonly committed: Detached[];
+  /**
+   * Store sequences of the messages committed actions sent. They are stored with the action's last commit, so
+   * they survive a failure of the root and a restart, but go out only once the root ended.
+   */
+  readonly committed: number[];
   /** Messages the root code itself sent; dropped if it fails. */
   readonly own: Detached[];
 }
@@ -76,6 +79,8 @@ interface Chain {
 interface Frame {
   readonly root: Root;
   readonly chain: Chain;
+  /** The queued message this action delivers; it leaves the store with the action's last commit. */
+  readonly delivers: number | undefined;
   readonly outbox: { readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[]; readonly schedule: ActorDetachedSchedule }[];
 }
 
@@ -104,6 +109,8 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   readonly #deliveries = new Set<Promise<unknown>>();
   /** Sequences of the queued messages being delivered; they leave the store once their delivery settles. */
   readonly #inFlight = new Set<number>();
+  /** Sequences of stored messages whose root has not ended yet. */
+  readonly #held = new Set<number>();
   readonly #provider: ActorContextProvider | undefined;
   #timer: NodeJS.Timeout | undefined;
 
@@ -129,10 +136,11 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     const root: Root = { committed: [], own: [] };
     try {
       const result = await this.#roots.run(root, () => this.withActiveRuntime(work));
-      this.#schedule([...root.committed, ...root.own]);
+      this.#release(root.committed);
+      this.#schedule(root.own);
       return result;
     } catch (error) {
-      this.#schedule(root.committed);
+      this.#release(root.committed);
       throw error;
     }
   }
@@ -232,6 +240,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     this.#touched.clear();
     for (const id of touched) this.#loaded.delete(id);
     this.#snapshots.clear();
+    this.#held.clear();
     await this.#host.forget(touched);
     this.#arm();
   }
@@ -290,7 +299,9 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   }
 
   /** Runs one action in the target's mailbox. Joins the mailbox synchronously, so callers keep their order. */
-  #call(root: Root, chain: Chain, target: ActorDescriptor, action: string, args: readonly unknown[]): Promise<CallReply> {
+  #call(
+    root: Root, chain: Chain, target: ActorDescriptor, action: string, args: readonly unknown[], delivers?: number,
+  ): Promise<CallReply> {
     try {
       this.#stored(target);
     } catch (error) {
@@ -299,15 +310,12 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     if (chain.actors.has(target.id)) return Promise.reject(new ActorReentrancyError(target.id));
     return this.#enqueue(target.id, async () => {
       const stored = this.#stored(target);
-      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]) }, outbox: [] };
+      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]) }, delivers, outbox: [] };
       this.#frames.set(target.id, frame);
       try {
         const { carried, origin } = chain;
+        // The action's last commit stored or dropped the messages it sent.
         const value = await this.#invoke(target.id, stored, { type: target.type, action, args, carried, origin });
-        const committedAt = Date.now();
-        for (const message of frame.outbox) {
-          root.committed.push({ ...message, dueAt: resolveDueAt(message.schedule, committedAt) });
-        }
         const after = this.#stored(target);
         return { value, version: after.version, snapshot: after.snapshot };
       } finally {
@@ -347,8 +355,23 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
       case "commit": {
         const stored = this.#store.actor(actor);
         if (!stored) throw new ActorKilledError(actor);
-        const version = stored.version + 1;
-        this.#store.write({ commit: { actor, changed: request.changed, version } });
+        const { changed, end } = request;
+        // A commit with no changes only carries messages, and keeps the version for read observers.
+        const version = Object.keys(changed).length > 0 ? stored.version + 1 : stored.version;
+        const committedAt = Date.now();
+        const sent = frame.outbox.splice(0);
+        const send = end === "return"
+          ? sent.map(({ schedule, ...message }) => ({ ...message, dueAt: resolveDueAt(schedule, committedAt) }))
+          : [];
+        // The last commit of a delivered action settles its message in the same write, so a restart never runs
+        // an action twice once it finished.
+        const sequences = this.#store.write({
+          ...(version === stored.version ? {} : { commit: { actor, changed, version } }),
+          send,
+          ...(end && frame.delivers !== undefined ? { settle: frame.delivers } : {}),
+        });
+        for (const sequence of sequences) this.#held.add(sequence);
+        frame.root.committed.push(...sequences);
         return version;
       }
       case "spawn":
@@ -371,10 +394,20 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     this.#arm();
   }
 
+  /** Lets the messages of an ended root go out. */
+  #release(sequences: readonly number[]): void {
+    for (const sequence of sequences) this.#held.delete(sequence);
+    this.#arm();
+  }
+
+  #deliverable(sequence: number): boolean {
+    return !this.#inFlight.has(sequence) && !this.#held.has(sequence);
+  }
+
   #arm(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    const next = this.#store.pending().find((message) => !this.#inFlight.has(message.sequence));
+    const next = this.#store.pending().find((message) => this.#deliverable(message.sequence));
     if (!next) return;
     this.#timer = setTimeout(() => this.#deliverDue(), Math.max(0, next.dueAt - Date.now()));
     this.#timer.unref();
@@ -382,21 +415,20 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
 
   #deliverDue(): void {
     const now = Date.now();
-    const due = this.#store.pending().filter((message) => message.dueAt <= now && !this.#inFlight.has(message.sequence));
+    const due = this.#store.pending().filter((message) => message.dueAt <= now && this.#deliverable(message.sequence));
     for (const message of due) {
       this.#inFlight.add(message.sequence);
       const root: Root = { committed: [], own: [] };
       // A detached action carries no context, and starts a chain that originates at its actor.
       const chain: Chain = { actors: new Set(), carried: undefined, origin: message.target };
-      // A failed delivery is dropped; messages its action committed before failing still go out. Either way the
-      // message leaves the store together with the messages it caused, so a restart never delivers it twice
-      // once it settled.
+      // A failed delivery is dropped; messages its action committed before failing still go out. The action's
+      // last commit already settled the message if it wrote anything; this settles it otherwise.
       const settle = () => {
         this.#inFlight.delete(message.sequence);
-        this.#store.write({ send: root.committed, settle: message.sequence });
-        this.#arm();
+        this.#store.write({ settle: message.sequence });
+        this.#release(root.committed);
       };
-      const delivery = this.#call(root, chain, message.target, message.action, message.args)
+      const delivery = this.#call(root, chain, message.target, message.action, message.args, message.sequence)
         .then(settle, settle)
         .finally(() => this.#deliveries.delete(delivery));
       this.#deliveries.add(delivery);

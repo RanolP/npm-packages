@@ -71,3 +71,38 @@ test("a detached message queued before a restart is delivered after it, once", a
     expect((await sender.read()).order).toEqual(["early", "late"]);
   });
 });
+
+test("messages a committed action sent survive a stop before their root ends", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "days-sqlite-")), "state.db");
+
+  {
+    await using runtime = await start(file);
+    const { promise: sent, resolve } = Promise.withResolvers<void>();
+    // The root never ends, as when the process stops while it runs.
+    void runtime.run(async () => {
+      await (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).sendOrdered();
+      resolve();
+      await new Promise(() => {});
+    });
+    await sent;
+    await settle(50);
+    // Its messages wait for the root to end.
+    await runtime.run(async () => {
+      expect((await (await Actor.ofNamed(SelfSender, "s").orThrow()).read()).order).toEqual([]);
+    });
+  }
+
+  await using runtime = await start(file);
+  await settle(400);
+  await runtime.run(async () => {
+    expect((await (await Actor.ofNamed(SelfSender, "s").orThrow()).read()).order).toEqual(["early", "late"]);
+  });
+});
+
+test("one store at a time opens a file", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "days-sqlite-")), "state.db");
+  const first = SqliteStore.open(file);
+  expect(() => SqliteStore.open(file)).toThrow(`Another days store has ${file} open`);
+  first.close();
+  SqliteStore.open(file).close();
+});
