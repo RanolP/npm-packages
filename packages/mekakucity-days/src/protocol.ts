@@ -4,7 +4,7 @@ import type { Encoded } from "./codec.js";
 /**
  * Lines between the test process and the days host. Every `body`, `value` and `error` is codec-encoded.
  *
- * - test process → host: {@link InvokeLine}, {@link ResetLine}, {@link ReplyLine}
+ * - test process → host: {@link InvokeLine}, {@link ForgetLine}, {@link ReplyLine}
  * - host → test process: {@link DoneLine}, {@link RequestLine}
  */
 export interface InvokeLine {
@@ -15,9 +15,11 @@ export interface InvokeLine {
   readonly body: Encoded;
 }
 
-export interface ResetLine {
-  readonly t: "reset";
+/** Drops the isolates of `actors`; each one's next invoke must carry `init` again. */
+export interface ForgetLine {
+  readonly t: "forget";
   readonly id: number;
+  readonly actors: readonly string[];
 }
 
 export type DoneLine =

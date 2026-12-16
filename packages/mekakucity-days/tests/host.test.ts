@@ -50,14 +50,21 @@ test("commits before a call out and restores the entry state when an action fail
   expect(await host.invoke("b", { type, action: "add", args: [0] })).toBe(6);
 });
 
-test("runs each actor in its own isolate until a reset", async () => {
+test("runs each actor in its own isolate until it is forgotten", async () => {
   await host.invoke("d", { type, init: { input: { start: 0 }, snapshot: null, version: 0 } });
   await host.invoke("e", { type, init: { input: { start: 0 }, snapshot: null, version: 0 } });
   expect(await host.invoke("d", { type, action: "evaluations", args: [] })).toBe(1);
   expect(await host.invoke("e", { type, action: "evaluations", args: [] })).toBe(1);
+  expect(await host.invoke("e", { type, action: "add", args: [2] })).toBe(2);
 
-  await host.reset();
+  await host.forget(["d"]);
   const lost = host.invoke("d", { type, action: "add", args: [1] });
   await expect(lost).rejects.toBeInstanceOf(ActorRuntimeError);
   await expect(lost).rejects.toThrow("not loaded");
+  expect(await host.invoke("e", { type, action: "add", args: [1] })).toBe(3);
+
+  // A forgotten actor comes back in a fresh isolate: its module ran once more, in that isolate only.
+  await host.invoke("d", { type, init: { input: { start: 0 }, snapshot: { count: 7 }, version: 1 } });
+  expect(await host.invoke("d", { type, action: "add", args: [1] })).toBe(8);
+  expect(await host.invoke("d", { type, action: "evaluations", args: [] })).toBe(1);
 });
