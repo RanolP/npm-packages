@@ -19,13 +19,25 @@
 
   define("structuredClone", (value) => core.structuredClone(value));
 
+  // Timers not yet fired or cleared. A startup snapshot cannot keep them: their wheel lives outside the heap.
+  const live = new Set();
   const timer = (repeat) => (callback, ms = 0, ...args) => {
     if (typeof callback !== "function") throw new TypeError("Timer callback must be a function");
-    return core.createTimer(callback, ms, args, repeat, true);
+    const handle = core.createTimer((...values) => {
+      if (!repeat) live.delete(handle);
+      return callback(...values);
+    }, ms, args, repeat, true);
+    live.add(handle);
+    return handle;
   };
   const clear = (handle) => {
-    if (handle && typeof handle === "object") core.cancelTimer(handle);
+    if (handle && typeof handle === "object") {
+      live.delete(handle);
+      core.cancelTimer(handle);
+    }
   };
+  // Read by `days --snapshot` once the bundle ran, then removed.
+  define("__daysLiveTimers", () => live.size);
   define("setTimeout", timer(false));
   define("setInterval", timer(true));
   define("clearTimeout", clear);

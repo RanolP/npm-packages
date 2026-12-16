@@ -9,9 +9,10 @@
 //!   `{"t":"done","id":N,"ok":true}`. A later invoke of one of them gets a fresh isolate.
 //!
 //! The host keeps a few isolates loaded with the bundle ahead of use, so a new actor does not wait for V8 to
-//! start and the bundle to run.
+//! start and the bundle to run. Isolates start from a V8 snapshot of the evaluated bundle, which a child
+//! process (`days --snapshot <bundle> <out>`) makes: V8 runs in snapshotting mode for a whole process.
 
-use deno_core::{JsRuntime, OpState, PollEventLoopOptions, RuntimeOptions, op2, v8};
+use deno_core::{JsRuntime, JsRuntimeForSnapshot, OpState, PollEventLoopOptions, RuntimeOptions, op2, v8};
 use deno_error::JsErrorBox;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -80,14 +81,70 @@ deno_core::extension!(
     },
 );
 
-fn load(bundle: &str, link: Link) -> Result<JsRuntime, Box<dyn Error>> {
-    let mut runtime = JsRuntime::new(RuntimeOptions {
+/// What an isolate starts from: a snapshot of the evaluated bundle, or the bundle source to evaluate.
+#[derive(Clone)]
+enum Start {
+    Snapshot(&'static [u8]),
+    Source(Arc<String>),
+}
+
+fn load(start: &Start, link: Link) -> Result<JsRuntime, Box<dyn Error>> {
+    match start {
+        Start::Snapshot(snapshot) => Ok(JsRuntime::try_new(RuntimeOptions {
+            extensions: vec![days_host::init(link)],
+            startup_snapshot: Some(snapshot),
+            ..Default::default()
+        })?),
+        Start::Source(bundle) => {
+            let mut runtime = JsRuntime::try_new(RuntimeOptions {
+                extensions: vec![days_host::init(link)],
+                ..Default::default()
+            })?;
+            runtime.execute_script("<days:prelude>", include_str!("prelude.js"))?;
+            runtime.execute_script("<days:bundle>", bundle.to_string())?;
+            runtime.execute_script("<days:timers>", "delete globalThis.__daysLiveTimers")?;
+            Ok(runtime)
+        }
+    }
+}
+
+/// `days --snapshot <bundle> <out>`: evaluates the bundle and writes a V8 snapshot of the result to `out`.
+fn write_snapshot(bundle: &str, out: &str) -> Result<(), Box<dyn Error>> {
+    let (output, _closed) = mpsc::unbounded_channel();
+    let link = Link { output, requests: Arc::new(Requests::default()) };
+    let mut runtime = JsRuntimeForSnapshot::try_new(RuntimeOptions {
         extensions: vec![days_host::init(link)],
         ..Default::default()
-    });
+    })?;
     runtime.execute_script("<days:prelude>", include_str!("prelude.js"))?;
-    runtime.execute_script("<days:bundle>", bundle.to_owned())?;
-    Ok(runtime)
+    runtime.execute_script("<days:bundle>", std::fs::read_to_string(bundle)?)?;
+    let timers = runtime.execute_script("<days:timers>", "const n = globalThis.__daysLiveTimers(); delete globalThis.__daysLiveTimers; n")?;
+    let timers = {
+        deno_core::scope!(scope, runtime);
+        v8::Local::new(scope, timers).integer_value(scope).unwrap_or(0)
+    };
+    if timers > 0 {
+        return Err(format!("the actor modules leave {timers} timer(s) running when they load").into());
+    }
+    std::fs::write(out, runtime.snapshot())?;
+    Ok(())
+}
+
+/// Snapshots the bundle in a child process; falls back to evaluating it in every isolate.
+fn start_for(bundle: &str) -> Result<Start, Box<dyn Error>> {
+    let out = format!("{bundle}.snapshot");
+    let made = std::process::Command::new(std::env::current_exe()?)
+        .args(["--snapshot", bundle, &out])
+        .stdout(std::process::Stdio::null())
+        .status();
+    match made {
+        Ok(status) if status.success() => Ok(Start::Snapshot(Box::leak(std::fs::read(&out)?.into_boxed_slice()))),
+        Ok(status) => {
+            eprintln!("days: could not snapshot the actor bundle ({status}); every isolate evaluates it instead");
+            Ok(Start::Source(Arc::new(std::fs::read_to_string(bundle)?)))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Runs one invoke line through `globalThis.__days.handle`, which answers with the whole `done` line.
@@ -111,13 +168,13 @@ fn failure(line: &str, message: &str) -> String {
     json!({ "t": "done", "id": id, "ok": false, "error": error }).to_string()
 }
 
-async fn run_actor(bundle: Arc<String>, link: Link, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
+async fn run_actor(start: Start, link: Link, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
     let output = link.output.clone();
     // One isolate loads at a time, in the order they were started, so the one needed first is not slowed
     // down by the ones loading for later.
     let mut loaded = {
         let _turn = loading.lock().expect("loading lock");
-        load(&bundle, link).map_err(|error| error.to_string())
+        load(&start, link).map_err(|error| error.to_string())
     };
     loop {
         let line = match &mut loaded {
@@ -155,11 +212,11 @@ async fn run_actor(bundle: Arc<String>, link: Link, loading: Arc<Mutex<()>>, mut
 }
 
 /// Starts an isolate on its own thread. It loads the bundle at once and waits for `Command::Assign`.
-fn spawn_isolate(bundle: Arc<String>, link: Link, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
+fn spawn_isolate(start: Start, link: Link, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
     let (sender, receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name("days-isolate".to_owned()).spawn(move || {
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run_actor(bundle, link, loading, receiver)),
+            Ok(runtime) => runtime.block_on(run_actor(start, link, loading, receiver)),
             Err(error) => eprintln!("days: could not start an actor thread: {error}"),
         }
     })?;
@@ -168,22 +225,22 @@ fn spawn_isolate(bundle: Arc<String>, link: Link, loading: Arc<Mutex<()>>) -> Re
 
 /// Isolates loading or loaded ahead of use. Taking one starts its replacement.
 struct Pool {
-    bundle: Arc<String>,
+    start: Start,
     link: Link,
     loading: Arc<Mutex<()>>,
     idle: VecDeque<mpsc::UnboundedSender<Command>>,
 }
 
 impl Pool {
-    fn new(bundle: Arc<String>, link: Link) -> Result<Self, Box<dyn Error>> {
-        let mut pool = Pool { bundle, link, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
+    fn new(start: Start, link: Link) -> Result<Self, Box<dyn Error>> {
+        let mut pool = Pool { start, link, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
         pool.fill()?;
         Ok(pool)
     }
 
     fn fill(&mut self) -> Result<(), Box<dyn Error>> {
         while self.idle.len() < POOL_SIZE {
-            self.idle.push_back(spawn_isolate(self.bundle.clone(), self.link.clone(), self.loading.clone())?);
+            self.idle.push_back(spawn_isolate(self.start.clone(), self.link.clone(), self.loading.clone())?);
         }
         Ok(())
     }
@@ -191,7 +248,7 @@ impl Pool {
     fn take(&mut self, actor: String) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
         let sender = match self.idle.pop_front() {
             Some(sender) => sender,
-            None => spawn_isolate(self.bundle.clone(), self.link.clone(), self.loading.clone())?,
+            None => spawn_isolate(self.start.clone(), self.link.clone(), self.loading.clone())?,
         };
         sender.send(Command::Assign(actor)).map_err(|_| "isolate thread stopped")?;
         self.fill()?;
@@ -199,17 +256,15 @@ impl Pool {
     }
 }
 
-fn bundle_path() -> Result<String, Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
-    match (args.next().as_deref(), args.next(), args.next()) {
-        (Some("--bundle"), Some(path), None) => Ok(path),
-        _ => Err("usage: days --bundle <file>".into()),
-    }
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let bundle = Arc::new(std::fs::read_to_string(bundle_path()?)?);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let bundle = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--bundle", path] => path.to_owned(),
+        ["--snapshot", bundle, out] => return write_snapshot(bundle, out),
+        _ => return Err("usage: days --bundle <file>".into()),
+    };
+    let start = start_for(&bundle)?;
     let (output, mut lines_out) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -226,7 +281,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     });
 
     let requests = Arc::new(Requests::default());
-    let mut pool = Pool::new(bundle, Link { output: output.clone(), requests: requests.clone() })?;
+    let mut pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() })?;
     let mut actors: HashMap<String, mpsc::UnboundedSender<Command>> = HashMap::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
