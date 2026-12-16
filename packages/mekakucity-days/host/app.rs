@@ -104,6 +104,55 @@ impl ModuleLoader for Loader {
 
 type Output = mpsc::UnboundedSender<String>;
 
+/// Sends an app's outbound `fetch` calls with reqwest. Each app thread has its own client, because a client's
+/// pooled connections belong to the tokio runtime that opened them.
+struct Http(reqwest::Client);
+
+impl extensions::Fetcher for Http {
+    fn fetch(
+        &self,
+        request: extensions::FetchRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<extensions::FetchResponse, String>>>> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            // reqwest's Display leaves out the cause, such as a refused connection.
+            let describe = |error: reqwest::Error| {
+                let mut message = error.to_string();
+                let mut source = std::error::Error::source(&error);
+                while let Some(cause) = source {
+                    message.push_str(&format!(": {cause}"));
+                    source = cause.source();
+                }
+                message
+            };
+            let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|error| error.to_string())?;
+            let mut builder = client.request(method, &request.url);
+            for (name, value) in &request.headers {
+                builder = builder.header(name, value);
+            }
+            if let Some(body) = request.body {
+                builder = builder.body(body.to_vec());
+            }
+            let response = builder.send().await.map_err(describe)?;
+            let status = response.status();
+            let url = response.url().to_string();
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+                .collect();
+            let body = response.bytes().await.map_err(describe)?.to_vec();
+            Ok(extensions::FetchResponse {
+                status: status.as_u16(),
+                status_text: status.canonical_reason().unwrap_or("").to_owned(),
+                url,
+                headers,
+                body: body.into(),
+            })
+        })
+    }
+}
+
 /// Starts an isolate for the app in `dir` with `vars` as its `env`.
 async fn load(dir: &Path, vars: &str, output: Output) -> Result<JsRuntime, Box<dyn Error>> {
     let dir = std::fs::canonicalize(dir)?;
@@ -114,6 +163,8 @@ async fn load(dir: &Path, vars: &str, output: Output) -> Result<JsRuntime, Box<d
         ..Default::default()
     })?;
     runtime.op_state().borrow_mut().put::<extensions::Responses>(output);
+    let http: extensions::SharedFetcher = Rc::new(Http(reqwest::Client::builder().build()?));
+    runtime.op_state().borrow_mut().put(http);
 
     let assets = serde_json::to_string(&dir.join("assets").to_string_lossy())?;
     runtime.execute_script("<days:app-boot>", format!("globalThis.__daysApp.boot({vars}, {assets})"))?;

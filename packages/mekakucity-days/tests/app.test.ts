@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
@@ -109,4 +111,30 @@ test("a redeploy replaces the app once it loads, and a failed one keeps the old 
 
   expect(await days.remove("a")).toMatchObject({ t: "removed", existed: true });
   expect(await days.request("a", "/hello")).toMatchObject({ t: "error" });
+});
+
+test("an app's fetch goes out through the host", async () => {
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      if (request.url === "/moved") return response.writeHead(302, { location: "/target" }).end();
+      response.writeHead(201, { "x-echo": `${request.method} ${request.headers["x-from"]}` }).end(`got ${body}`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    await using days = apps();
+    await days.deploy("a", {});
+    const through = (to: string) => days.request("a", `/fetch?to=${encodeURIComponent(to)}`).then((reply) => JSON.parse(text(reply) as string));
+    expect(await through(`${origin}/target`)).toEqual({ status: 201, url: `${origin}/target`, echo: "POST app", body: "got ping" });
+    // A 302 answering a POST turns into a GET, as in browsers.
+    expect(await through(`${origin}/moved`)).toEqual({ status: 201, url: `${origin}/target`, echo: "GET app", body: "got " });
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    expect((await through(`${origin}/target`)).error).toMatch(/^TypeError: .*connect/i);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 });

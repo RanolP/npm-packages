@@ -112,4 +112,4 @@ Bodies are base64. A message that fails answers `{"id":N,"t":"error","message":"
 - A redeploy keeps the running version serving until the new one loads. When the new one fails to load, the old one stays.
 - A remove lets requests in flight finish.
 
-An app isolate has deno's web APIs (`fetch` throws for now), the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.
+An app isolate has deno's web APIs, a `fetch` the host sends over HTTP/1.1, HTTP/2 or HTTPS (the response body arrives whole, so it does not stream), the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.

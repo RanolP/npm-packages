@@ -2,9 +2,13 @@
 //! isolate from it, so both compile this file. The snapshot carries the extensions' JavaScript: deno_core reads
 //! it from the crates' source directories, which exist only where the binary was built.
 
-use deno_core::{OpState, op2};
+use deno_core::{JsBuffer, OpState, ToJsBuffer, op2};
 use deno_error::JsErrorBox;
 use sha2::Digest;
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Where `op_app_respond` sends the lines an app isolate writes back to its controller.
@@ -40,6 +44,40 @@ fn op_app_asset(#[string] assets: &str, #[string] path: &str) -> Option<Vec<u8>>
     std::fs::read(std::path::Path::new(assets).join(relative)).ok()
 }
 
+#[derive(serde::Deserialize)]
+pub struct FetchRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<JsBuffer>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: ToJsBuffer,
+}
+
+/// Sends an app's outbound requests. The host puts one in each app isolate's state; build.rs never fetches, so
+/// it does not need the HTTP client.
+pub trait Fetcher {
+    fn fetch(&self, request: FetchRequest) -> Pin<Box<dyn Future<Output = Result<FetchResponse, String>>>>;
+}
+
+pub type SharedFetcher = Rc<dyn Fetcher>;
+
+#[op2]
+#[serde]
+async fn op_app_fetch(state: Rc<RefCell<OpState>>, #[serde] request: FetchRequest) -> Result<FetchResponse, JsErrorBox> {
+    let fetcher = state.borrow().try_borrow::<SharedFetcher>().cloned();
+    let fetcher = fetcher.ok_or_else(|| JsErrorBox::type_error("This isolate cannot fetch"))?;
+    fetcher.fetch(request).await.map_err(JsErrorBox::type_error)
+}
+
 // Headers, Request, Response and their body mixin, copied from deno_fetch; see host/app/fetch/LICENSE. The
 // extension keeps deno_fetch's name so the copied files find each other without edits.
 deno_core::extension!(
@@ -59,7 +97,7 @@ deno_core::extension!(
 deno_core::extension!(
     days_app,
     deps = [deno_webidl, deno_web, deno_crypto, deno_fetch],
-    ops = [op_app_respond, op_app_digest, op_app_asset],
+    ops = [op_app_respond, op_app_digest, op_app_asset, op_app_fetch],
     js = [dir "host/app", "globals.js"],
 );
 

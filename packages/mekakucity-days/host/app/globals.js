@@ -48,8 +48,25 @@
   defineAll(load("ext:deno_fetch/21_formdata.js"), ["FormData"]);
   defineAll(load("ext:deno_fetch/23_request.js"), ["Request"]);
   defineAll(load("ext:deno_fetch/23_response.js"), ["Response"]);
-  define("fetch", async (input) => {
-    throw new TypeError(`App isolates cannot fetch yet: ${input instanceof Request ? input.url : String(input)}`);
+  // The host sends the request; the response body arrives whole.
+  const nullBodyStatus = new Set([101, 103, 204, 205, 304]);
+  define("fetch", async (input, init) => {
+    const request = new Request(input, init);
+    const { signal } = request;
+    signal.throwIfAborted();
+    const body = request.body === null ? null : new Uint8Array(await request.arrayBuffer());
+    const sent = core.ops.op_app_fetch({ method: request.method, url: request.url, headers: [...request.headers], body });
+    const aborted = new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    const reply = await Promise.race([sent, aborted]);
+    const response = new Response(nullBodyStatus.has(reply.status) || request.method === "HEAD" ? null : reply.body, {
+      status: reply.status,
+      statusText: reply.statusText,
+      headers: reply.headers,
+    });
+    Object.defineProperty(response, "url", { value: reply.url, enumerable: true });
+    return response;
   });
   define("self", globalThis);
 
