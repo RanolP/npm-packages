@@ -1,4 +1,5 @@
 import { ActorRuntimeError, type ActorDescriptor } from "@mekakucity/actors";
+import { isTimer } from "@mekakucity/actors/runtime";
 import type { StateData } from "./protocol.js";
 
 /** An actor's committed state. */
@@ -20,6 +21,13 @@ export interface Detached {
 /** A queued detached message. `sequence` orders messages with the same due time and identifies the message. */
 export interface Delivery extends Detached {
   readonly sequence: number;
+}
+
+/** A timer stored in an actor's `@state` field, due at `at` in epoch milliseconds. */
+export interface StoredTimer {
+  readonly actor: string;
+  readonly field: string;
+  readonly at: number;
 }
 
 /** What one {@link DaysStore.write} changes, all or nothing. */
@@ -48,6 +56,8 @@ export interface DaysStore {
   write(write: StoreWrite): readonly number[];
   /** Queued messages by due time, then sequence. */
   pending(): readonly Delivery[];
+  /** The timers in the actors' state fields, by due time. A store keeps them in step with every commit. */
+  timers(): readonly StoredTimer[];
   /** A copy whose writes leave this store unchanged. Stores that cannot copy themselves throw. */
   fork(): DaysStore;
   close(): void;
@@ -57,15 +67,30 @@ const namedKey = (type: string, key: string): string => `${type}\0${key}`;
 
 export const byDueTime = (left: Delivery, right: Delivery): number => left.dueAt - right.dueAt || left.sequence - right.sequence;
 
+/** The timer index changes a commit of `fields` makes: a field that holds a timer is set, any other is cleared. */
+export const timerChanges = (actor: string, fields: StateData): { set: StoredTimer[]; clear: string[] } => {
+  const set: StoredTimer[] = [];
+  const clear: string[] = [];
+  for (const [field, value] of Object.entries(fields)) {
+    if (isTimer(value)) set.push({ actor, field, at: value.at });
+    else clear.push(field);
+  }
+  return { set, clear };
+};
+
+const timerKey = (actor: string, field: string): string => `${actor}\0${field}`;
+
 /** Keeps everything in this process's memory: nothing survives it. The default store, and the one tests fork. */
 export class MemoryStore implements DaysStore {
   #actors: Map<string, StoredActor>;
   #named: Map<string, string>;
   #pending: readonly Delivery[];
+  #timers: Map<string, StoredTimer>;
   #nextId: number;
   #nextSequence: number;
 
   constructor() {
+    this.#timers = new Map();
     this.#actors = new Map();
     this.#named = new Map();
     this.#pending = [];
@@ -88,6 +113,7 @@ export class MemoryStore implements DaysStore {
   create(id: string, actor: Omit<StoredActor, "version">, key: string | null): void {
     this.#actors.set(id, { ...actor, version: 0 });
     if (key !== null) this.#named.set(namedKey(actor.type, key), id);
+    this.#indexTimers(id, actor.snapshot);
   }
 
   write({ commit, send = [], settle }: StoreWrite): readonly number[] {
@@ -95,6 +121,7 @@ export class MemoryStore implements DaysStore {
       const stored = this.#actors.get(commit.actor);
       if (!stored) throw new ActorRuntimeError(`Cannot commit unknown actor ${commit.actor}`);
       this.#actors.set(commit.actor, { ...stored, snapshot: { ...stored.snapshot, ...commit.changed }, version: commit.version });
+      this.#indexTimers(commit.actor, commit.changed);
     }
     const queued = send.map((message) => ({ ...message, sequence: this.#nextSequence++ }));
     const kept = settle === undefined ? this.#pending : this.#pending.filter((message) => message.sequence !== settle);
@@ -106,16 +133,27 @@ export class MemoryStore implements DaysStore {
     return this.#pending;
   }
 
+  timers(): readonly StoredTimer[] {
+    return [...this.#timers.values()].sort((left, right) => left.at - right.at);
+  }
+
   fork(): DaysStore {
     const copy = new MemoryStore();
     // Entries are never mutated, so copies of the maps are enough.
     copy.#actors = new Map(this.#actors);
     copy.#named = new Map(this.#named);
     copy.#pending = this.#pending;
+    copy.#timers = new Map(this.#timers);
     copy.#nextId = this.#nextId;
     copy.#nextSequence = this.#nextSequence;
     return copy;
   }
 
   close(): void {}
+
+  #indexTimers(actor: string, fields: StateData): void {
+    const { set, clear } = timerChanges(actor, fields);
+    for (const field of clear) this.#timers.delete(timerKey(actor, field));
+    for (const timer of set) this.#timers.set(timerKey(actor, timer.field), timer);
+  }
 }

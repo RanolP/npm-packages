@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Actor } from "../core/actor.js";
 import type { ActorInput, ActorRef } from "../ref/types.js";
+import type { AnyTimer } from "../ref/timer.js";
 import { ActorRuntimeError, NoActiveActorRuntimeError } from "./errors.js";
 import type { ActorCommitInfo, ActorCommitListener, ActorContext } from "./actor-context.js";
 
@@ -126,4 +127,10 @@ export abstract class ActorRuntime {
     schedule: ActorDetachedSchedule,
   ): void;
   abstract readSnapshotValue(ref: ActorDescriptor, key: string): unknown;
+
+  /**
+   * Called when `instance`'s action makes `timer` with `this.asRef.<action>.schedule(...)`. A runtime that checks
+   * every timer an action made ends up in its state overrides this; the default does nothing.
+   */
+  trackTimer(_instance: object, _timer: AnyTimer): void {}
 }

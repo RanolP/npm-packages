@@ -172,19 +172,38 @@ class Counter extends Actor<Counter, { initial: number }> {
 
 The self-reference exposes only `runDetached(...)`. The runtime delivers the message after the sending action commits and discards it if that action rolls back. Awaited self-calls are not available because waiting for the current actor to call itself would cause reentrancy.
 
-## Schedule a detached message
+## Set a timer
 
-Call `schedule(...)` on an actor action, then call `runDetached(...)` with the action's arguments.
+A timer runs one of the actor's own actions later. It is a value: make it with `this.asRef.<action>.schedule(...)` and store it in an `@state` field typed `Timer<this>` (any action) or `Timer<this, "name">` (only that action).
 
 ```ts
-counter.add.schedule({ after: { ms: 1000 } }).runDetached(1);
-counter.add.schedule({ at: new Date("2030-01-01T00:00:00Z") }).runDetached(1);
-this.asRef.add.schedule({ after: { ms: 1000 } }).runDetached(1);
+import { Actor, action, actor, state, type Timer } from "@mekakucity/actors";
+
+@actor("playlist")
+class Playlist extends Actor<Playlist, {}> {
+  @state accessor endsAt = 0;
+  @state accessor advanceAt: Timer<this, "advance"> | null = null;
+
+  @action async play(durationMs: number): Promise<void> {
+    this.endsAt = Date.now() + durationMs;
+    this.advanceAt = this.asRef.advance.schedule({ at: new Date(this.endsAt) });
+  }
+
+  @action async skip(): Promise<void> {
+    this.advanceAt = null;
+  }
+
+  @action async advance(): Promise<void> {
+    // runs once advanceAt is due
+  }
+}
 ```
 
-A schedule accepts exactly one of `after.ms` or `at`. `after.ms` is measured from the sending segment's commit. A date in the past becomes eligible immediately. Scheduled messages use the same outbox and rollback rules as other detached messages, and `runDetached(...)` returns `void`.
-
-Plain `runDetached(...)` is exactly `schedule({ after: { ms: 0 } }).runDetached(...)`, and runtimes order messages to one target by due time and then send order. `@mekakucity/days` keeps pending schedules only in the test process's memory, while `@mekakucity/durable-object` persists them.
+- `schedule` takes exactly one of `{ after: { ms } }` or `{ at: Date }`, then the action's arguments. `after` counts from when the timer is made.
+- The field is the timer's name. Assigning another timer replaces it, and assigning `null` cancels it. Like any state, a timer is stored with the action's commit and dropped if the action rolls back.
+- An action that makes a timer and does not store it in a top-level `@state` field fails with `ActorRuntimeError`.
+- When a timer is due, the runtime runs its action as its own root. A run that returns clears the field, unless the action stored another timer there, which is how a timer repeats. A run that throws rolls back and leaves the timer in its field, due again after 2, 4, 8, 16, 32 and 64 seconds; after the sixth retry fails, the field is cleared. The action reads the failed attempts so far from the field's `attempt`. To stop retrying, catch the error.
+- Timers run at least once: a run interrupted by a crash runs again.
 
 ## External I/O
 

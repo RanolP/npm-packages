@@ -28,6 +28,11 @@ import {
   recordTxHold,
   txReleaseOps,
   resolveActorMessage,
+  readState,
+  isTimer,
+  retryTimer,
+  timersIn,
+  type AnyTimer,
   type HolderOp,
 } from "@mekakucity/actors/runtime";
 import { capture } from "./errors.js";
@@ -170,6 +175,8 @@ export class ActorHost extends DurableObject<Env> {
   /** Key of the outbox row the drain is working on, for the error log when storage itself fails. */
   #drainingRow: string | undefined;
   #dispatching = false;
+  /** Fields whose timer is running. */
+  readonly #firing = new Set<string>();
   /** Callers waiting until every outbox row through `seq` was acked (#awaitDelivered). */
   #deliveryWaiters: { seq: number; resolve: () => void; reject: (error: unknown) => void }[] = [];
 
@@ -363,6 +370,7 @@ export class ActorHost extends DurableObject<Env> {
     }
     await this.#flush();
     await this.#dispatchInbox();
+    await this.#fireTimers();
     this.#scheduleAlarm();
   }
 
@@ -460,7 +468,7 @@ export class ActorHost extends DurableObject<Env> {
       initialState: structuredClone(state),
       segment: parent?.segment.actorId === actor.id
         ? parent.segment
-        : { actorId: actor.id, baseline: state, frames: new Set() },
+        : { actorId: actor.id, baseline: state, frames: new Set(), made: new Set() },
       spawnedIds: new Set(),
       outbox: [],
       pendingOps: [],
@@ -493,18 +501,25 @@ export class ActorHost extends DurableObject<Env> {
     args: unknown[],
     carried: unknown,
     origin?: ActorDescriptor,
-    options: { holdResult: boolean; settleInbox?: InboxEntry } = { holdResult: true },
+    options: { holdResult: boolean; settleInbox?: InboxEntry; timer?: string } = { holdResult: true },
   ): Promise<{ value: unknown; spawnedIds: string[] }> {
     const { core } = actor;
     const method = metadataFor(actor.instance).actions.get(actionName);
     if (!method) return Promise.reject(new ActorRuntimeError(`Unknown actor action ${actionName}`));
     const frame = this.#makeFrame(actor, root, undefined, chain, carried, origin);
-    const { settleInbox } = options;
+    const { settleInbox, timer } = options;
+    const fired = timer === undefined ? undefined : readState(actor)[timer];
     return core.enter(() => core.execution.run({ root, frame, chain, carried }, async () => {
       let result: { value: unknown; spawnedIds: string[] };
       try {
         const callArgs = core.hydrate(structuredClone(args));
         const value = core.cloneResult(actor.id, actionName, await method.apply(actor.instance, callArgs));
+        const stored = new Set(Object.values(readState(actor)));
+        if ([...frame.segment.made].some((made) => !stored.has(made))) {
+          throw new ActorRuntimeError(`Actor ${actor.id} made a timer in ${actionName} and did not store it in a top-level @state field`);
+        }
+        // A timer's run ends it, unless the action stored another timer in its field.
+        if (timer !== undefined && readState(actor)[timer] === fired) restoreState(actor, { [timer]: null }, (value) => value);
         await this.#commit(actor, frame, {
           force: true,
           preserve: false,
@@ -518,6 +533,13 @@ export class ActorHost extends DurableObject<Env> {
       } catch (error) {
         frame.segment.frames.delete(frame);
         await this.#rollback(actor, frame, [...discardSpawnOps(frame.spawnedIds, frame.id), ...frame.outbox.flatMap((message) => messageReleaseOps(message))]);
+        if (timer !== undefined && isTimer(fired)) {
+          // A failed run stays in its field, due again after a backoff, until its retries are used up.
+          const next = retryTimer(fired, Date.now());
+          if (!next) console.error(`ActorHost ${actor.id}: timer ${timer} failed after its last retry`, error);
+          restoreState(actor, { [timer]: next }, (value) => value);
+          await this.#commit(actor, frame, { force: false, preserve: false });
+        }
         await frame.invocation.afterRollback(error);
         throw error;
       }
@@ -620,6 +642,7 @@ export class ActorHost extends DurableObject<Env> {
     actor.heldRefs = heldRefs;
     frame.segment.baseline = next.state;
     if (bump) actor.core.commit({ actor: { type: actor.meta.type, id: actor.id }, version, changed });
+    if (changed.length > 0) this.#scheduleAlarm();
     await this.#afterWrite();
   }
 
@@ -709,7 +732,7 @@ export class ActorHost extends DurableObject<Env> {
 
   #scheduleAlarm(): void {
     const now = Date.now();
-    const inboxDueAt = this.#earliestInboxAlarmAt(now);
+    const inboxDueAt = minDefined(this.#earliestInboxAlarmAt(now), this.#earliestTimerAt());
     const retryAt = this.#kv.get(COLLECTED) ? this.#kv.get<number>(COLLECTED_RETRY_AT) : undefined;
     const dueAt = inboxDueAt === undefined
       ? retryAt
@@ -947,6 +970,45 @@ export class ActorHost extends DurableObject<Env> {
     return stubOf(this.#binding(), id);
   }
 
+  /** The due times of the timers in the actor's state fields, as the last commit stored them. */
+  #timers(): [field: string, timer: AnyTimer][] {
+    const actor = this.#load();
+    if (!actor) return [];
+    return timersIn(actor.snapshot).filter(([field]) => !this.#firing.has(field));
+  }
+
+  #earliestTimerAt(): number | undefined {
+    let earliest: number | undefined;
+    for (const [, timer] of this.#timers()) earliest = minDefined(earliest, timer.at);
+    return earliest;
+  }
+
+  /** Runs each due timer's action as its own root. Its run clears, replaces or retries the timer in its field. */
+  async #fireTimers(): Promise<void> {
+    const now = Date.now();
+    for (const [field, timer] of this.#timers()) {
+      if (timer.at > now) continue;
+      const actor = this.#load();
+      if (!actor) return;
+      this.#firing.add(field);
+      const root = actor.core.newRoot(true, `timer_${actor.id}_${field}_${timer.at}`);
+      try {
+        await this.#withMailbox(() => this.#runTop(
+          actor, root, new Set([actor.id]), undefined, timer.$timer, [...timer.params],
+          undefined,
+          { type: actor.meta.type, id: actor.id },
+          { holdResult: false, timer: field },
+        ));
+      } catch {
+        // The run rolled back and stored its retry, if any.
+      } finally {
+        this.#firing.delete(field);
+      }
+      // Its root holds nothing the actor still needs.
+      await this.#emit(txReleaseOps(root.owned.values()));
+    }
+  }
+
   /** Removes a dispatched message and releases its root's tx: holds and its message: holds; call inside transactionSync. */
   #settleInbox({ key, message }: InboxEntry, root: RootTransaction): void {
     this.#kv.delete(key);
@@ -999,6 +1061,9 @@ export class ActorHost extends DurableObject<Env> {
     }
   }
 }
+
+const minDefined = (left: number | undefined, right: number | undefined): number | undefined =>
+  left === undefined ? right : right === undefined ? left : Math.min(left, right);
 
 const viewOf = (actor: HostedActor): ActorView => ({
   id: actor.id,

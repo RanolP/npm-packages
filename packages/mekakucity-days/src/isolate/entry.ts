@@ -33,9 +33,12 @@ import {
   deepFreeze,
   hydrateActorRefs,
   isActorDescriptor,
+  isTimer,
   metadataFor,
   readState,
   restoreState,
+  retryTimer,
+  type AnyTimer,
 } from "@mekakucity/actors/runtime";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { decode, encode, errorClassesOf, type Encoded } from "../codec.js";
@@ -83,6 +86,8 @@ class IsolateActorRuntime extends ActorRuntime {
   #changed = new Set<string>();
   /** Whether the running action sent a detached message: its last commit must carry it even with no changes. */
   #sent = false;
+  /** Timers the running action made; each must end up in a top-level `@state` field. */
+  #made = new Set<AnyTimer>();
 
   constructor(type: string, id: string, input: unknown, snapshot: StateData | null, version: number) {
     super();
@@ -103,20 +108,37 @@ class IsolateActorRuntime extends ActorRuntime {
    * The top-level action of an invoke. A failure restores the state the action started from. Its transaction
    * hooks run once it settled: afterCommit after the final commit, onRollback after the restore.
    */
-  async invoke(actionName: string, args: readonly unknown[], carried: unknown, origin: ActorDescriptor | undefined): Promise<unknown> {
+  async invoke(
+    actionName: string, args: readonly unknown[], carried: unknown, origin: ActorDescriptor | undefined, timer?: string,
+  ): Promise<unknown> {
     const entry = this.#values();
+    const fired = timer === undefined ? undefined : entry[timer];
+    if (timer !== undefined && !isTimer(fired)) throw new ActorRuntimeError(`Actor ${this.#self.id} has no timer in ${timer}`);
     const invocation = new ActorInvocationContext(carried, this.#provider, this.#self, origin);
     this.#open.add(invocation);
     this.#changed = new Set();
     this.#sent = false;
+    this.#made = new Set();
     let result: unknown;
     try {
       const value = await this.#runAction(invocation, actionName, args);
       result = this.#cloneResult(actionName, value);
+      const stored = new Set(Object.values(this.#values()));
+      if ([...this.#made].some((made) => !stored.has(made))) {
+        throw new ActorRuntimeError(`Actor ${this.#self.id} made a timer in ${actionName} and did not store it in a top-level @state field`);
+      }
+      // A timer's run ends it, unless the action stored another timer in its field.
+      if (timer !== undefined && this.#values()[timer] === fired) restoreState(this.#record(), { [timer]: null }, (value) => value);
       await this.#commit("return");
     } catch (error) {
       this.#open.delete(invocation);
       restoreState(this.#record(), entry, (value) => value);
+      if (timer !== undefined) {
+        // A failed run stays in its field, due again after a backoff, until its retries are used up.
+        const next = retryTimer(fired as AnyTimer, Date.now());
+        if (!next) console.error(`days: timer ${timer} of actor ${this.#self.id} failed after its last retry`, error);
+        restoreState(this.#record(), { [timer]: next }, (value) => value);
+      }
       // Persists the restored state only if the action committed before a call out.
       await this.#commit("throw");
       await this.run(() => invocation.afterRollback(error));
@@ -220,6 +242,10 @@ class IsolateActorRuntime extends ActorRuntime {
     // The host keeps request order, so the test process records the message before the commit that follows.
     this.#sent = true;
     request(body).catch((error) => console.error("days: could not queue a detached message", error));
+  }
+
+  override trackTimer(instance: object, timer: AnyTimer): void {
+    if (instance === this.#instance) this.#made.add(timer);
   }
 
   readSnapshotValue(ref: ActorDescriptor, key: string): unknown {
@@ -326,7 +352,7 @@ let runtime: IsolateActorRuntime | undefined;
 const run = async (actor: string, body: InvokeBody): Promise<unknown> => {
   if (body.init) runtime = new IsolateActorRuntime(body.type, actor, body.init.input, body.init.snapshot, body.init.version);
   if (!runtime) throw new ActorRuntimeError(`Actor ${actor} is not loaded in its isolate`);
-  return body.action === undefined ? runtime.state() : runtime.invoke(body.action, body.args ?? [], body.carried, body.origin);
+  return body.action === undefined ? runtime.state() : runtime.invoke(body.action, body.args ?? [], body.carried, body.origin, body.timer);
 };
 
 const handle = async (text: string): Promise<string> => {

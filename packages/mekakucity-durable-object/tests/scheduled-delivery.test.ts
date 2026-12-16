@@ -1,15 +1,17 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
-import { Actor, actor, action, ActorRuntimeError, state } from "@mekakucity/actors";
+import { Actor, actor, action, ActorRuntimeError, state, type Timer } from "@mekakucity/actors";
 import { expect, test, vi } from "vitest";
 import { DurableObjectActorRuntime } from "../src/index.js";
 
 const stubOf = (ref: { id: string }) => env.ACTOR_HOST.get(env.ACTOR_HOST.idFromString(ref.id));
 
-test("a scheduled message survives target Durable Object restart", async () => {
+test("a stored timer survives its Durable Object restarting", async () => {
   @actor("scheduled-delivery/RestartedTarget")
   class RestartedTarget extends Actor<RestartedTarget, {}> {
     @state accessor received = 0;
+    @state accessor ring: Timer<RestartedTarget> | null = null;
+    @action async arm() { this.ring = this.asRef.receive.schedule({ after: { ms: 100 } }); }
     @action async receive() { this.received += 1; }
   }
 
@@ -17,7 +19,7 @@ test("a scheduled message survives target Durable Object restart", async () => {
   const runtime = new DurableObjectActorRuntime(env.ACTOR_HOST, { scope });
   const target = await runtime.run(async () => {
     const ref = await Actor.ofNamed(RestartedTarget, "scheduled-restart-target").orSpawn(() => ({}));
-    ref.receive.schedule({ after: { ms: 100 } }).runDetached();
+    await ref.arm();
     return ref;
   });
 

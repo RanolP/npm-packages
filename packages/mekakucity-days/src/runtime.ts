@@ -27,13 +27,14 @@ import {
   deepFreeze,
   hydrateActorRefs,
   isActorDescriptor,
+  isTimer,
 } from "@mekakucity/actors/runtime";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { daysBinary } from "./binary.js";
 import { cachedBundle, type BundledContext } from "./bundle.js";
 import { DaysHost } from "./host.js";
 import type { ActorView, CallReply, HostRequest, InvokeBody, StateData } from "./protocol.js";
-import { MemoryStore, type DaysStore, type Detached, type StoredActor } from "./store.js";
+import { MemoryStore, type DaysStore, type Detached, type StoredActor, type StoredTimer } from "./store.js";
 
 export interface DaysRuntimeOptions {
   /** Modules that define the actor classes. They are bundled into every actor isolate. */
@@ -111,6 +112,10 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   readonly #inFlight = new Set<number>();
   /** Sequences of stored messages whose root has not ended yet. */
   readonly #held = new Set<number>();
+  /** Timers being run, as `actor\0field`. */
+  readonly #firing = new Set<string>();
+  /** Timers whose run ended without changing their field, as `actor\0field`; they wait for a restart. */
+  readonly #stuck = new Set<string>();
   readonly #provider: ActorContextProvider | undefined;
   #timer: NodeJS.Timeout | undefined;
 
@@ -241,6 +246,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
     for (const id of touched) this.#loaded.delete(id);
     this.#snapshots.clear();
     this.#held.clear();
+    this.#stuck.clear();
     await this.#host.forget(touched);
     this.#arm();
   }
@@ -301,6 +307,7 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   /** Runs one action in the target's mailbox. Joins the mailbox synchronously, so callers keep their order. */
   #call(
     root: Root, chain: Chain, target: ActorDescriptor, action: string, args: readonly unknown[], delivers?: number,
+    timer?: string,
   ): Promise<CallReply> {
     try {
       this.#stored(target);
@@ -315,7 +322,9 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
       try {
         const { carried, origin } = chain;
         // The action's last commit stored or dropped the messages it sent.
-        const value = await this.#invoke(target.id, stored, { type: target.type, action, args, carried, origin });
+        const value = await this.#invoke(target.id, stored, {
+          type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }),
+        });
         const after = this.#stored(target);
         return { value, version: after.version, snapshot: after.snapshot };
       } finally {
@@ -372,6 +381,8 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
         });
         for (const sequence of sequences) this.#held.add(sequence);
         frame.root.committed.push(...sequences);
+        // The commit may have stored, replaced or cleared a timer.
+        this.#arm();
         return version;
       }
       case "spawn":
@@ -407,9 +418,11 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
   #arm(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    const next = this.#store.pending().find((message) => this.#deliverable(message.sequence));
-    if (!next) return;
-    this.#timer = setTimeout(() => this.#deliverDue(), Math.max(0, next.dueAt - Date.now()));
+    const message = this.#store.pending().find((candidate) => this.#deliverable(candidate.sequence));
+    const timer = this.#store.timers().find((candidate) => this.#runnable(candidate));
+    const next = Math.min(message?.dueAt ?? Infinity, timer?.at ?? Infinity);
+    if (next === Infinity) return;
+    this.#timer = setTimeout(() => this.#deliverDue(), Math.max(0, next - Date.now()));
     this.#timer.unref();
   }
 
@@ -433,7 +446,44 @@ export class DaysRuntime extends ActorRuntime implements AsyncDisposable {
         .finally(() => this.#deliveries.delete(delivery));
       this.#deliveries.add(delivery);
     }
+    for (const due of this.#store.timers().filter((candidate) => candidate.at <= now && this.#runnable(candidate))) {
+      this.#fire(due);
+    }
     this.#arm();
+  }
+
+  /** Runs a due timer's action as its own root. Its run clears, replaces or retries the timer in its field. */
+  #fire({ actor, field }: StoredTimer): void {
+    const key = namedKey(actor, field);
+    const stored = this.#store.actor(actor);
+    const timer = stored?.snapshot[field];
+    if (!stored || !isTimer(timer)) {
+      this.#stuck.add(key);
+      return;
+    }
+    this.#firing.add(key);
+    const target = { type: stored.type, id: actor };
+    const root: Root = { committed: [], own: [] };
+    // Like a detached action, a timer's run carries no context and starts a chain that originates at its actor.
+    const chain: Chain = { actors: new Set(), carried: undefined, origin: target };
+    const settle = (error?: unknown) => {
+      this.#firing.delete(key);
+      if (this.#store.actor(actor)?.snapshot[field] === timer) {
+        // The run failed before the isolate could write its field, so running it again would fail the same way.
+        this.#stuck.add(key);
+        console.error(`days: timer ${field} of actor ${actor} could not run`, error);
+      }
+      this.#release(root.committed);
+    };
+    const run = this.#call(root, chain, target, timer.$timer, timer.params, undefined, field)
+      .then(() => settle(), settle)
+      .finally(() => this.#deliveries.delete(run));
+    this.#deliveries.add(run);
+  }
+
+  #runnable({ actor, field }: StoredTimer): boolean {
+    const key = namedKey(actor, field);
+    return !this.#firing.has(key) && !this.#stuck.has(key);
   }
 
   #remember<T extends Actor<unknown, unknown>>(ref: ActorDescriptor, view: ActorView): ActorRef<T> {
