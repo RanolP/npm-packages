@@ -66,8 +66,9 @@ await using runtime = await DaysRuntime.start({ entries: ["./src/actors.ts"], st
 ```
 
 - A runtime started on the same file continues where the previous one stopped: actors come back at their last commit, and messages it left queued are delivered.
-- A message leaves the file only when its delivery settles, so one that was running when the process stopped runs again.
-- Only one runtime may open a file at a time. The runtime closes its store when disposed.
+- An action's detached messages are written with its last commit, and go out once the root that called it ends. A stop before then delivers them after the restart.
+- A delivered message leaves the file with its action's last commit. Only a message whose action had not finished when the process stopped runs again.
+- One store at a time may open a file; a second `SqliteStore.open` throws. The lock lives in `<file>.lock`, so tools such as Litestream can still read the database, and it is released when the process dies. The runtime closes its store when disposed.
 - `SqliteStore` cannot fork, so `useDays` keeps using memory.
 - Timers inside actor isolates and `afterCommit` hooks do not survive a restart.
 

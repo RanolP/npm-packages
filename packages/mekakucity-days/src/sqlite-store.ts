@@ -34,23 +34,39 @@ interface PendingRow { sequence: number; due_at: number; target_type: string; ta
  * only the fields that changed, in one transaction with the messages it queues. A message stays queued until
  * its delivery settles, so a message in flight when the process stops is delivered again after it restarts.
  *
- * One runtime at a time may open a file: the store caches what it read and does not see other writers.
+ * One store at a time may open a file, since it caches what it read. It holds an exclusive SQLite lock on
+ * `<path>.lock` until closed; the lock lives in a separate file so that readers such as Litestream can still read
+ * the database, and the operating system releases it when the process dies.
  */
 export class SqliteStore implements DaysStore {
   readonly #db: DatabaseSync;
+  readonly #lock: DatabaseSync;
   readonly #actors = new Map<string, StoredActor>();
   #pending: readonly Delivery[] | undefined;
 
-  private constructor(db: DatabaseSync) {
+  private constructor(db: DatabaseSync, lock: DatabaseSync) {
     this.#db = db;
+    this.#lock = lock;
   }
 
-  /** Opens `path`, creating the file and its tables if needed. */
+  /** Opens `path`, creating the file and its tables if needed. Throws if another store has it open. */
   static open(path: string): SqliteStore {
-    const db = new DatabaseSync(path);
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-    db.exec(schema);
-    return new SqliteStore(db);
+    const lock = new DatabaseSync(`${path}.lock`);
+    try {
+      lock.exec("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;");
+    } catch (cause) {
+      lock.close();
+      throw new ActorRuntimeError(`Another days store has ${path} open`, { cause });
+    }
+    try {
+      const db = new DatabaseSync(path);
+      db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+      db.exec(schema);
+      return new SqliteStore(db, lock);
+    } catch (error) {
+      lock.close();
+      throw error;
+    }
   }
 
   actor(id: string): StoredActor | undefined {
@@ -125,6 +141,7 @@ export class SqliteStore implements DaysStore {
 
   close(): void {
     if (this.#db.isOpen) this.#db.close();
+    if (this.#lock.isOpen) this.#lock.close();
   }
 
   #writeFields(actor: string, fields: StateData): void {
