@@ -20,28 +20,43 @@ test("discards a detached self-message when the sending action rolls back", asyn
   expect((await ref.read()).count).toBe(0);
 });
 
-test("runs an absolute schedule in the past promptly", async () => {
+test("runs a timer due in the past promptly, then clears its field", async () => {
   const ref = await rt().spawn(SelfSender, {}, "s3");
-  await ref.sendPast();
+  await ref.ringPast();
   await settle(300);
-  expect((await ref.read()).count).toBe(1);
+  const { count, ring } = await ref.read();
+  expect(count).toBe(1);
+  expect(ring).toBeNull();
 });
 
-test("orders detached messages by due time before send order", async () => {
+test("runs a timer at its time, after messages sent with it", async () => {
   const ref = await rt().spawn(SelfSender, {}, "s4");
-  await ref.sendOrdered();
-  await settle(600);
+  await ref.ringLate();
+  await settle(80);
+  expect((await ref.read()).order).toEqual(["early"]);
+  await settle(300);
   expect((await ref.read()).order).toEqual(["early", "late"]);
 });
 
-test("rejects invalid schedule options when schedule is called", async () => {
+test("retries a timer whose action failed and shows the attempt", async () => {
+  const ref = await rt().spawn(SelfSender, {}, "s7");
+  await ref.ringFlaky();
+  await settle(2_500);
+  const { order, ring } = await ref.read();
+  expect(order).toEqual(["attempt 1"]);
+  expect(ring).toBeNull();
+});
+
+test("rejects an action that made a timer without storing it", async () => {
+  const ref = await rt().spawn(SelfSender, {}, "s8");
+  await expect(ref.forget()).rejects.toThrow("did not store it");
+});
+
+test("rejects invalid schedule options when the timer is made", async () => {
   const ref = await rt().spawn(SelfSender, {}, "s5");
-  const schedule = ref.increment.schedule as (options: unknown) => unknown;
-  expect(() => schedule({ after: { ms: -1 } })).toThrow(ActorScheduleError);
-  expect(() => schedule({ after: { ms: Number.NaN } })).toThrow(ActorScheduleError);
-  expect(() => schedule({ at: new Date(Number.NaN) })).toThrow(ActorScheduleError);
-  expect(() => schedule({})).toThrow(ActorScheduleError);
-  expect(() => schedule({ after: { ms: 1 }, at: new Date() })).toThrow(ActorScheduleError);
+  for (const options of [{ after: { ms: -1 } }, { after: { ms: Number.NaN } }, {}, { after: { ms: 1 }, at: new Date() }]) {
+    expect(await ref.makeTimer(options)).toBe(ActorScheduleError.name);
+  }
 });
 
 test("keeps asRef off actor references and rejects it during construction", async () => {

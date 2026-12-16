@@ -1,4 +1,5 @@
 import type { Actor } from "../core/actor.js";
+import type { Timer } from "./timer.js";
 
 declare const actorRefBrand: unique symbol;
 
@@ -52,13 +53,13 @@ export type ActorScheduleOptions =
   | { readonly after: { readonly ms: number }; readonly at?: never }
   | { readonly at: Date; readonly after?: never };
 
-export interface ScheduledDetachedAction<Args extends unknown[]> {
-  runDetached(...args: Args): void;
-}
-
 type DetachedAction<Args extends unknown[]> = {
   runDetached(...args: Args): void;
-  schedule(options: ActorScheduleOptions): ScheduledDetachedAction<Args>;
+};
+
+type SelfAction<T, Key extends string, Args extends unknown[]> = DetachedAction<Args> & {
+  /** A timer that runs this action. It does nothing until it is stored in an `@state` field. */
+  schedule(options: ActorScheduleOptions, ...args: Args): Timer<T, Key>;
 };
 
 // Generic method inference can surface as unknown; preserve the original method signature in that case.
@@ -95,7 +96,7 @@ export type ActorRef<T> = ActorRefValue & {
 export type ActorSelfRef<T> = {
   readonly [Key in keyof T as ActorRefAction<T, Key> extends never ? never : Key]:
     ActorRefAction<T, Key> extends (...args: infer Args) => unknown
-      ? DetachedAction<Args>
+      ? Key extends string ? SelfAction<T, Key, Args> : never
       : never;
 };
 

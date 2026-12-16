@@ -1,5 +1,5 @@
 import "@mekakucity/actors/polyfill";
-import { Actor, ActorRuntime, action, actor, state, ActorReentrancyError, type ActorCommitInfo, type ActorRef, type Cloneable } from "@mekakucity/actors";
+import { type Timer, Actor, ActorRuntime, action, actor, state, ActorReentrancyError, type ActorCommitInfo, type ActorRef, type Cloneable } from "@mekakucity/actors";
 
 // Actor classes for the conformance tests; the days host runs each one in its own isolate.
 
@@ -206,12 +206,32 @@ export class SelfSender extends Actor<SelfSender, {}> {
   })() as string | null;
   @action async send() { this.count = 1; this.asRef.increment.runDetached(1); }
   @action async sendThenFail() { this.asRef.increment.runDetached(1); throw new Error("rollback"); }
-  @action async sendPast() { this.asRef.increment.schedule({ at: new Date(0) }).runDetached(1); }
-  @action async sendOrdered() {
-    this.asRef.record.schedule({ after: { ms: 150 } }).runDetached("late");
+  @state accessor ring: Timer<SelfSender> | null = null;
+  @action async ringPast() { this.ring = this.asRef.increment.schedule({ at: new Date(0) }, 1); }
+  /** Records "early" now, and "late" from a timer 150 ms later. */
+  @action async ringLate() {
+    this.ring = this.asRef.record.schedule({ after: { ms: 150 } }, "late");
     this.asRef.record.runDetached("early");
+  }
+  @action async sendBoth() {
+    this.asRef.record.runDetached("early");
+    this.asRef.record.runDetached("late");
+  }
+  @action async ringFlaky() { this.ring = this.asRef.flaky.schedule({ after: { ms: 0 } }); }
+  @action async flaky() {
+    if (this.ring!.attempt === 0) throw new Error("first run fails");
+    this.order = [...this.order, `attempt ${this.ring!.attempt}`];
+  }
+  @action async forget() { this.asRef.increment.schedule({ after: { ms: 0 } }, 1); }
+  @action async makeTimer(options: unknown) {
+    try {
+      (this.asRef.increment.schedule as (options: unknown) => unknown)(options);
+    } catch (error) {
+      return error instanceof Error ? error.name : null;
+    }
+    return null;
   }
   @action async increment(by: number) { this.count += by; }
   @action async record(value: string) { this.order = [...this.order, value]; }
-  @action async read() { return { count: this.count, order: this.order, errorName: this.errorName }; }
+  @action async read() { return { count: this.count, order: this.order, errorName: this.errorName, ring: this.ring }; }
 }

@@ -3,7 +3,7 @@ import { ActorRuntimeError } from "@mekakucity/actors";
 import { DatabaseSync } from "node:sqlite";
 import { decode, encode, errorClassesOf, type Encoded } from "./codec.js";
 import type { StateData } from "./protocol.js";
-import type { DaysStore, Delivery, StoredActor, StoreWrite } from "./store.js";
+import { timerChanges, type DaysStore, type Delivery, type StoredActor, type StoredTimer, type StoreWrite } from "./store.js";
 
 const errorClasses = errorClassesOf(Actors);
 
@@ -23,6 +23,7 @@ const schema = `
     target_type TEXT NOT NULL, target_id TEXT NOT NULL, action TEXT NOT NULL, args TEXT NOT NULL
   ) STRICT;
   CREATE INDEX IF NOT EXISTS pending_by_due ON pending (due_at, sequence);
+  CREATE TABLE IF NOT EXISTS timers (actor TEXT NOT NULL, field TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (actor, field)) STRICT;
 `;
 
 interface ActorRow { type: string; input: string; version: number }
@@ -43,6 +44,7 @@ export class SqliteStore implements DaysStore {
   readonly #lock: DatabaseSync;
   readonly #actors = new Map<string, StoredActor>();
   #pending: readonly Delivery[] | undefined;
+  #timers: readonly StoredTimer[] | undefined;
 
   private constructor(db: DatabaseSync, lock: DatabaseSync) {
     this.#db = db;
@@ -95,6 +97,7 @@ export class SqliteStore implements DaysStore {
     this.#transaction(() => {
       this.#db.prepare("INSERT INTO actors (id, type, input, version) VALUES (?, ?, ?, 0)").run(id, actor.type, pack(actor.input));
       this.#writeFields(id, actor.snapshot);
+      this.#indexTimers(id, actor.snapshot);
       if (key !== null) this.#db.prepare("INSERT OR REPLACE INTO named (type, key, id) VALUES (?, ?, ?)").run(actor.type, key, id);
     });
     this.#actors.set(id, { ...actor, version: 0 });
@@ -107,6 +110,7 @@ export class SqliteStore implements DaysStore {
       if (commit) {
         this.#db.prepare("UPDATE actors SET version = ? WHERE id = ?").run(commit.version, commit.actor);
         this.#writeFields(commit.actor, commit.changed);
+        this.#indexTimers(commit.actor, commit.changed);
       }
       if (settle !== undefined) this.#db.prepare("DELETE FROM pending WHERE sequence = ?").run(settle);
       const insert = this.#db.prepare(
@@ -135,6 +139,11 @@ export class SqliteStore implements DaysStore {
     return this.#pending;
   }
 
+  timers(): readonly StoredTimer[] {
+    this.#timers ??= this.#db.prepare("SELECT actor, field, at FROM timers ORDER BY at").all() as unknown as StoredTimer[];
+    return this.#timers;
+  }
+
   fork(): DaysStore {
     throw new ActorRuntimeError("SqliteStore cannot fork: use MemoryStore for tests that fork");
   }
@@ -147,6 +156,15 @@ export class SqliteStore implements DaysStore {
   #writeFields(actor: string, fields: StateData): void {
     const upsert = this.#db.prepare("INSERT OR REPLACE INTO fields (actor, key, value) VALUES (?, ?, ?)");
     for (const [key, value] of Object.entries(fields)) upsert.run(actor, key, pack(value));
+  }
+
+  #indexTimers(actor: string, fields: StateData): void {
+    const { set, clear } = timerChanges(actor, fields);
+    const remove = this.#db.prepare("DELETE FROM timers WHERE actor = ? AND field = ?");
+    const upsert = this.#db.prepare("INSERT OR REPLACE INTO timers (actor, field, at) VALUES (?, ?, ?)");
+    for (const field of clear) remove.run(actor, field);
+    for (const timer of set) upsert.run(actor, timer.field, timer.at);
+    if (set.length > 0 || clear.length > 0) this.#timers = undefined;
   }
 
   #transaction<Result>(work: () => Result): Result {

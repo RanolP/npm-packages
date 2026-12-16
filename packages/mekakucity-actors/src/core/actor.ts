@@ -1,7 +1,8 @@
 import { metadataFor } from "../action/decorators.js";
 import { ActorSelfRefUnavailableError } from "../ref/errors.js";
 import { ActorRefInit } from "../ref/named.js";
-import { immediateActorSchedule, normalizeActorSchedule } from "../ref/schedule.js";
+import { immediateActorSchedule } from "../ref/schedule.js";
+import { createTimer } from "../ref/timer.js";
 import type { ActorInput, ActorRef, ActorScheduleOptions, ActorSelfRef } from "../ref/types.js";
 import type {
   ActorDescriptor,
@@ -46,11 +47,10 @@ export abstract class Actor<Self, Input> {
       Object.defineProperty(ref, actionName, {
         value: Object.freeze({
           runDetached: (...args: unknown[]) => runtime.runDetached(descriptor, actionName, args, immediateActorSchedule),
-          schedule: (options: ActorScheduleOptions) => {
-            const schedule = normalizeActorSchedule(options);
-            return Object.freeze({
-              runDetached: (...args: unknown[]) => runtime.runDetached(descriptor, actionName, args, schedule),
-            });
+          schedule: (options: ActorScheduleOptions, ...params: unknown[]) => {
+            const timer = createTimer(actionName, options, params);
+            runtime.trackTimer(this, timer);
+            return timer;
           },
         }),
         enumerable: false,

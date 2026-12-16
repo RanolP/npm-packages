@@ -51,6 +51,8 @@ export interface InvokeBody {
   readonly args?: readonly unknown[];
   readonly carried?: unknown;
   readonly origin?: ActorDescriptor;
+  /** The `@state` field whose due timer this invoke runs. */
+  readonly timer?: string;
 }
 
 /** What an isolate asks the test process for while one of its actions runs. */

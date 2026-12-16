@@ -40,6 +40,7 @@ import {
   resolveActorMessage,
   type TxHold,
   type HolderOp,
+  type AnyTimer,
 } from "@mekakucity/actors/runtime";
 import { unwrap } from "./errors.js";
 import type { ActorHost } from "./host.js";
@@ -84,7 +85,13 @@ export interface ActionFrame {
   readonly pendingOps: HolderOp[];
   readonly changed: Set<string>;
   /** Shared by the top frame and its same-actor nested frames; `frames` lists the open ones in creation order, so the top frame is always first. */
-  readonly segment: { actorId: string; baseline: StateData; readonly frames: Set<ActionFrame> };
+  readonly segment: {
+    actorId: string;
+    baseline: StateData;
+    readonly frames: Set<ActionFrame>;
+    /** Timers the top action and its same-actor nested actions made; each must end up in a top-level field. */
+    readonly made: Set<AnyTimer>;
+  };
 }
 
 interface Execution {
@@ -124,6 +131,11 @@ export class RuntimeCore {
 
   stub(id: string): ActorHostRpc {
     return stubOf(this.binding, id);
+  }
+
+  trackTimer(instance: object, timer: AnyTimer): void {
+    const frame = this.execution.getStore()?.frame;
+    if (frame && this.local?.instance === instance) frame.segment.made.add(timer);
   }
 
   current(operation: string): Execution {
@@ -473,6 +485,10 @@ export class DurableObjectActorRuntime extends ActorRuntime {
 
   runDetached(ref: ActorDescriptor, actionName: string, args: unknown[], schedule: ActorDetachedSchedule): void {
     this.#core.runDetached(ref, actionName, args, schedule);
+  }
+
+  override trackTimer(instance: object, timer: AnyTimer): void {
+    this.#core.trackTimer(instance, timer);
   }
 
   readSnapshotValue(ref: ActorDescriptor, key: string): unknown {

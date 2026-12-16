@@ -40,17 +40,17 @@ test("a runtime on the same file continues where the previous one stopped", asyn
   });
 });
 
-test("a detached message queued before a restart is delivered after it, once", async () => {
+test("a timer stored before a restart runs after it, once", async () => {
   const file = join(mkdtempSync(join(tmpdir(), "days-sqlite-")), "state.db");
 
   {
     await using runtime = await start(file);
     // Detached messages go out when the root that sent them returns.
-    await runtime.run(async () => (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).sendOrdered());
+    await runtime.run(async () => (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).ringLate());
     await settle(50);
     await runtime.run(async () => {
       const sender = await Actor.ofNamed(SelfSender, "s").orThrow();
-      // "early" ran in this runtime; "late" is still queued when it stops.
+      // "early" ran in this runtime; the timer for "late" is still pending when it stops.
       expect((await sender.read()).order).toEqual(["early"]);
     });
   }
@@ -80,7 +80,7 @@ test("messages a committed action sent survive a stop before their root ends", a
     const { promise: sent, resolve } = Promise.withResolvers<void>();
     // The root never ends, as when the process stops while it runs.
     void runtime.run(async () => {
-      await (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).sendOrdered();
+      await (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).sendBoth();
       resolve();
       await new Promise(() => {});
     });
