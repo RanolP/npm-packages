@@ -12,6 +12,8 @@
 //! start and the bundle to run. Isolates start from a V8 snapshot of the evaluated bundle, which a child
 //! process (`days --snapshot <bundle> <out>`) makes: V8 runs in snapshotting mode for a whole process.
 
+mod app;
+
 use deno_core::{JsRuntime, JsRuntimeForSnapshot, OpState, PollEventLoopOptions, RuntimeOptions, op2, v8};
 use deno_error::JsErrorBox;
 use serde_json::{Value, json};
@@ -272,7 +274,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let bundle = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--bundle", path] => path.to_owned(),
         ["--snapshot", bundle, out] => return write_snapshot(bundle, out),
-        _ => return Err("usage: days --bundle <file>".into()),
+        ["--app", dir] => return app::run(dir, "{}").await,
+        ["--app", dir, "--env", vars] => return app::run(dir, vars).await,
+        _ => return Err("usage: days --bundle <file> | days --app <dir> [--env <json>]".into()),
     };
     let start = start_for(&bundle)?;
     let (output, mut lines_out) = mpsc::unbounded_channel::<String>();
