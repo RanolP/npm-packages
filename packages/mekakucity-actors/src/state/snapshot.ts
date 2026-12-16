@@ -43,6 +43,16 @@ const stateAccessors = (record: ActorStateRecord): Map<string, BoundStateAccesso
 export const stateFields = (record: ActorStateRecord): string[] =>
   [...stateAccessors(record).keys()];
 
+/**
+ * The current state values, uncloned. They are frozen, so a runtime can keep them and compare later values by
+ * reference: a field changed exactly when its value is no longer the same object.
+ */
+export const readState = (record: ActorStateRecord): StateData => {
+  const data: StateData = {};
+  for (const [key, accessor] of stateAccessors(record)) data[key] = accessor.get();
+  return data;
+};
+
 export const cloneState = (record: ActorStateRecord): StateData => {
   const data: StateData = {};
   for (const [key, accessor] of stateAccessors(record)) data[key] = accessor.get();

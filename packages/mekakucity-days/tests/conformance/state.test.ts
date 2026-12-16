@@ -57,3 +57,10 @@ test("applies field-level action replies to state and getters", async () => {
   expect(game.currentPlayer).toBe("bob");
   await expect(game.enter("charlie")).rejects.toThrow("game already started");
 });
+
+test("state changes by assignment only: an in-place change throws and leaves the state", async () => {
+  const list = await rt().spawn(TodoList, {}, "todo-in-place");
+  await list.add("a");
+  await expect(list.addInPlace("b")).rejects.toThrow(TypeError);
+  expect(await list.items()).toEqual(["a"]);
+});

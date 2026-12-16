@@ -55,7 +55,8 @@ export interface InvokeBody {
 
 /** What an isolate asks the test process for while one of its actions runs. */
 export type HostRequest =
-  | { readonly op: "commit"; readonly state: StateData }
+  /** `changed` holds only the fields whose values changed since the actor's last commit. */
+  | { readonly op: "commit"; readonly changed: StateData }
   | { readonly op: "spawn"; readonly type: string; readonly input: unknown; readonly key: string | null }
   | { readonly op: "resolve"; readonly type: string; readonly key: string }
   | { readonly op: "call"; readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[] }

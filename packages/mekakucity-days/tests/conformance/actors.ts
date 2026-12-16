@@ -113,6 +113,7 @@ export class TodoList extends Actor<TodoList, {}> {
   @state accessor count = 10;
   @state accessor #count = 0;
   @action async add(item: string) { this.#items = [...this.#items, item]; }
+  @action async addInPlace(item: string) { this.#items.push(item); }
   @action async addThenFail(item: string) { this.#items = [...this.#items, item]; throw new Error("discard this item"); }
   @action async items() { return this.#items; }
   @action async incrementPrivate() { this.#count += 1; return this.#count; }

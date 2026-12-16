@@ -58,6 +58,19 @@ esbuild, Babel, oxc, and Vite users need no additional setup.
 
 Reading a getter through an `ActorRef` evaluates the class getter with the reference as `this`, so reads of `@state` fields and other getters use the reference's current snapshot. That `this` value contains only `@state` fields, getters, actions, `type`, and `id`; it does not contain `this.input`, private helpers, or fields without `@state`.
 
+### Change state by assignment
+
+State changes by assignment only. `@state` deep-freezes every value assigned to it, including its initial value, so changing a state value in place throws `TypeError`; assign a new value instead.
+
+```ts
+@action async add(item: string): Promise<void> {
+  this.items.push(item); // TypeError
+  this.items = [...this.items, item]; // ok
+}
+```
+
+A Map or Set in state gets `set`, `add`, `delete` and `clear` that throw. ArrayBuffer views, such as a `Uint8Array`, cannot be frozen; replace them instead of writing into them. Runtimes rely on this rule: a field changed exactly when its value is no longer the same object.
+
 ### Keep durable state internal
 
 A private `@state` accessor is persisted and rolled back with public state, but it does not appear on `ActorRef`. Only code inside the actor class can read or write it.
