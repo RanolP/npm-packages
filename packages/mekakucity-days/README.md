@@ -118,4 +118,37 @@ The app socket sends `/apps/<name>/...` to app `<name>` with the URL unchanged, 
 - A client that goes away aborts the request's `signal` and cancels its response body, so an upstream `fetch` given that signal, or whose body the app returns, drops its connection.
 - A handler that throws before it responds answers 500; one that fails mid-body cuts the body short.
 
+### Run an app's actors
+
+A deploy with `"state": "/path/app.db"` also runs the actors that `<dir>/actors.js` defines, each in its own isolate, and keeps them in that SQLite file. Build `actors.js` with `bundleActors`, and call the actors from the app through `appActorRuntime`:
+
+```ts
+// build script
+import { bundleActors } from "@mekakucity/days";
+await bundleActors(["./src/actors.ts"], "./dist/actors.js");
+```
+
+```ts
+// the app's fetch handler, bundled into index.js
+import { Actor } from "@mekakucity/actors";
+import { appActorRuntime } from "@mekakucity/days/app";
+import { Counter } from "./actors.js";
+
+export default {
+  async fetch(request: Request): Promise<Response> {
+    const runtime = await appActorRuntime();
+    return runtime.run(async () => {
+      const counter = await Actor.ofNamed(Counter, "visits").orSpawn(() => ({ initial: 0 }));
+      return new Response(String(await counter.add(1)));
+    });
+  },
+};
+```
+
+- The app's actor rules run in its own isolate, so an app reaches only its own actors and its own state file.
+- State, named actors, queued detached messages and timers survive a redeploy and a restart of days, as with `SqliteStore`. Once an app loads, it delivers what is due without waiting for a request.
+- One version of an app at a time holds the state file. A redeploy's new version opens it once the old one finished its running actions; requests that call actors wait until then. The lock is the one `SqliteStore` takes, so a Node process and days never write one file at once.
+- `appActorRuntime({ context })` gives actors `this.ctx`: bundle the same provider into `actors.js` with `bundleActors`'s `context`.
+- Actor isolates of an app evaluate `actors.js` instead of starting from a snapshot of it.
+
 An app isolate has deno's web APIs, a `fetch` the host sends over HTTP/1.1, HTTP/2 or HTTPS, whose response body streams in as it arrives, the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.

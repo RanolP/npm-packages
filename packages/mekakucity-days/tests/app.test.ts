@@ -8,7 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, vi } from "vitest";
+import { build } from "esbuild";
 import { daysBinary } from "../src/binary.js";
+import { bundleActors } from "../src/bundle.js";
 
 const fixture = fileURLToPath(new URL("./fixtures/app", import.meta.url));
 
@@ -50,8 +52,8 @@ const apps = async () => {
   return {
     listen,
     admin,
-    deploy: (app: string, env: Record<string, string>, appDir = fixture) =>
-      call(admin, "PUT", `/apps/${app}`, JSON.stringify({ dir: appDir, env })),
+    deploy: (app: string, env: Record<string, string>, appDir = fixture, state?: string) =>
+      call(admin, "PUT", `/apps/${app}`, JSON.stringify({ dir: appDir, env, state })),
     remove: (app: string) => call(admin, "DELETE", `/apps/${app}`),
     request: (app: string, path: string, { method = "GET", body }: { method?: string; body?: string } = {}) =>
       call(listen, method, `/apps/${app}${path}`, body),
@@ -296,3 +298,65 @@ test("a client that stops reading stops the app from reading its upstream", asyn
   await vi.waitFor(() => expect(sent).toBeGreaterThan(stalled + 4 * 1024 * 1024), { timeout: 5000 });
   request.destroy();
 }, 20000);
+
+/** The app of fixtures/app-actors.ts, with its actors in `actors.js`, and a state file for it. */
+const actorApp = async () => {
+  const dir = await mkdtemp(join(tmpdir(), "days-app-actors-"));
+  const source = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+  await build({
+    entryPoints: [source("./fixtures/app-actors.ts")],
+    outfile: join(dir, "index.js"),
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    target: "es2022",
+    external: ["node:*", "cloudflare:workers"],
+    logLevel: "silent",
+  });
+  await bundleActors([source("./fixtures/counter.ts"), source("./conformance/actors.ts")], join(dir, "actors.js"));
+  return { dir, state: join(dir, "state.db") };
+};
+
+const value = async (answer: Promise<Answer>) => {
+  const { status, body } = await answer;
+  expect(status, body).toBe(200);
+  return JSON.parse(body) as unknown;
+};
+
+test("an app's actors keep their state across a redeploy and a restart", async () => {
+  const app = await actorApp();
+  {
+    await using days = await apps();
+    expect((await days.deploy("a", {}, app.dir, app.state)).status).toBe(200);
+    expect(await value(days.request("a", "/add?by=2"))).toBe(2);
+    // The new version opens the state file once the old one closed it.
+    expect((await days.deploy("a", {}, app.dir, app.state)).status).toBe(200);
+    expect(await value(days.request("a", "/add?by=3"))).toBe(5);
+  }
+  await using days = await apps();
+  await days.deploy("a", {}, app.dir, app.state);
+  expect(await value(days.request("a", "/add?by=1"))).toBe(6);
+}, 20000);
+
+test("an app delivers the messages and timers its actors left queued when days stopped", async () => {
+  const app = await actorApp();
+  {
+    await using days = await apps();
+    await days.deploy("a", {}, app.dir, app.state);
+    // Records "early" from a detached message, and "late" from a timer 150 ms later.
+    await value(days.request("a", "/ring"));
+  }
+  await using days = await apps();
+  await days.deploy("a", {}, app.dir, app.state);
+  // Nothing calls the actors: the app delivers what is due as soon as it loads.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(await value(days.request("a", "/order"))).toEqual(["early", "late"]);
+}, 20000);
+
+test("a deploy with a state file needs the actors bundle", async () => {
+  await using days = await apps();
+  const answer = await days.deploy("a", {}, fixture, join(await mkdtemp(join(tmpdir(), "days-state-")), "state.db"));
+  expect(answer.status).toBe(422);
+  expect(answer.body).toContain("actors.js is missing");
+});

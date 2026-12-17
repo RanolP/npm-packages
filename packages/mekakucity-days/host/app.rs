@@ -10,6 +10,9 @@
 //!   - `PUT /apps/<name>` with `{"dir": DIR, "env": {...}}` loads `DIR/index.js` (assets in `DIR/assets`) and
 //!     answers once it loaded. A redeploy keeps the running version serving until the new one loads, and keeps it
 //!     when the new one fails. Requests sent before an app's first version loads wait for it.
+//!   - With `"state": FILE`, the app also runs the actors of `DIR/actors.js`, each in its own isolate, and keeps
+//!     them in the SQLite file FILE. One version at a time holds FILE: a new version opens it once the version it
+//!     replaces finished its running actions and closed it.
 //!   - `DELETE /apps/<name>` removes the app; requests in flight finish.
 //!   - `GET /apps` lists the deployed apps.
 //!
@@ -30,6 +33,7 @@ use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error;
@@ -39,6 +43,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
@@ -171,8 +176,137 @@ impl extensions::Fetcher for Http {
     }
 }
 
-/// Starts an isolate for the app in `dir` with `vars` as its `env`.
-async fn load(dir: &Path, vars: &str) -> Result<JsRuntime, Box<dyn Error>> {
+/// The SQLite database of an app's actors, and the lock that keeps every other writer out of it. Node's
+/// `SqliteStore` takes the same lock, on `<file>.lock`, so readers such as Litestream can still read the database.
+struct StateFile {
+    db: rusqlite::Connection,
+    _lock: rusqlite::Connection,
+}
+
+/// Takes the lock on `path`, or answers `None` while another connection, in this process or another, holds it.
+fn take_lock(path: &Path) -> Result<Option<rusqlite::Connection>, String> {
+    let lock = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
+    lock.busy_timeout(Duration::ZERO).map_err(|error| error.to_string())?;
+    lock.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(())).map_err(|error| error.to_string())?;
+    match lock.execute_batch("BEGIN EXCLUSIVE") {
+        Ok(()) => Ok(Some(lock)),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(error.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The actors of an app version: the isolates of `bundle`, and the state file their core in the app isolate keeps.
+struct AppActors {
+    bundle: PathBuf,
+    state: PathBuf,
+    file: RefCell<Option<StateFile>>,
+    actors: RefCell<Option<crate::Actors>>,
+    lines: Rc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>>,
+}
+
+impl extensions::ActorHost for AppActors {
+    fn open(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + '_>> {
+        Box::pin(async move {
+            if self.file.borrow().is_some() {
+                return Ok(());
+            }
+            let lock_path = PathBuf::from(format!("{}.lock", self.state.display()));
+            // The version this one replaces holds the file until its running actions end.
+            let lock = loop {
+                if let Some(lock) = take_lock(&lock_path)? {
+                    break lock;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            let error = |error: rusqlite::Error| format!("{}: {error}", self.state.display());
+            let db = rusqlite::Connection::open(&self.state).map_err(error)?;
+            db.busy_timeout(Duration::from_secs(5)).map_err(error)?;
+            db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())).map_err(error)?;
+            db.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;").map_err(error)?;
+            let (output, lines) = mpsc::unbounded_channel();
+            let actors = crate::Actors::evaluating(&self.bundle.to_string_lossy(), output).map_err(|error| error.to_string())?;
+            *self.lines.lock().await = Some(lines);
+            *self.file.borrow_mut() = Some(StateFile { db, _lock: lock });
+            *self.actors.borrow_mut() = Some(actors);
+            Ok(())
+        })
+    }
+
+    fn sql(&self, sql: &str, params: &str, mode: &str) -> Result<String, String> {
+        use rusqlite::types::{Value as SqlValue, ValueRef};
+        let file = self.file.borrow();
+        let db = &file.as_ref().ok_or("The app's state file is closed")?.db;
+        let error = |error: rusqlite::Error| error.to_string();
+        if mode == "exec" {
+            db.execute_batch(sql).map_err(error)?;
+            return Ok("null".to_owned());
+        }
+        let params = serde_json::from_str::<Vec<Value>>(params)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|param| match param {
+                Value::Null => Ok(SqlValue::Null),
+                Value::String(text) => Ok(SqlValue::Text(text)),
+                Value::Number(number) => Ok(number.as_i64().map_or_else(|| SqlValue::Real(number.as_f64().unwrap_or(f64::NAN)), SqlValue::Integer)),
+                other => Err(format!("SQL cannot bind {other}")),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut statement = db.prepare_cached(sql).map_err(error)?;
+        let columns: Vec<String> = statement.column_names().into_iter().map(str::to_owned).collect();
+        let mut rows = statement.query(rusqlite::params_from_iter(params)).map_err(error)?;
+        let mut found = Vec::new();
+        // `run` steps the statement to its end; `get` stops at the first row, by which time SQLite made every change.
+        while let Some(row) = rows.next().map_err(error)? {
+            let mut object = serde_json::Map::new();
+            for (index, name) in columns.iter().enumerate() {
+                let value = match row.get_ref(index).map_err(error)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(integer) => json!(integer),
+                    ValueRef::Real(real) => json!(real),
+                    ValueRef::Text(text) => Value::String(String::from_utf8_lossy(text).into_owned()),
+                    ValueRef::Blob(blob) => json!(blob),
+                };
+                object.insert(name.clone(), value);
+            }
+            found.push(Value::Object(object));
+            if mode == "get" {
+                break;
+            }
+        }
+        Ok(match mode {
+            "get" => found.into_iter().next().unwrap_or(Value::Null),
+            "all" => Value::Array(found),
+            _ => Value::Null,
+        }
+        .to_string())
+    }
+
+    fn close_store(&self) {
+        self.file.borrow_mut().take();
+    }
+
+    fn send(&self, line: String) -> Result<(), String> {
+        let mut actors = self.actors.borrow_mut();
+        actors.as_mut().ok_or("The app's actors are closed")?.line(line).map_err(|error| error.to_string())
+    }
+
+    fn receive(&self) -> Pin<Box<dyn Future<Output = Option<String>>>> {
+        let lines = self.lines.clone();
+        Box::pin(async move { lines.lock().await.as_mut()?.recv().await })
+    }
+
+    fn close_actors(&self) {
+        // Their threads stop once their commands close, and with them the last senders of `lines`.
+        self.actors.borrow_mut().take();
+    }
+}
+
+/// Starts an isolate for the app in `dir` with `vars` as its `env`, and its actors when it has a `state` file.
+async fn load(dir: &Path, vars: &str, state: Option<&Path>) -> Result<JsRuntime, Box<dyn Error>> {
     let dir = std::fs::canonicalize(dir)?;
     let mut runtime = JsRuntime::try_new(RuntimeOptions {
         extensions: extensions::extensions(),
@@ -182,9 +316,24 @@ async fn load(dir: &Path, vars: &str) -> Result<JsRuntime, Box<dyn Error>> {
     })?;
     let http: extensions::SharedFetcher = Rc::new(Http(reqwest::Client::builder().build()?));
     runtime.op_state().borrow_mut().put(http);
+    if let Some(state) = state {
+        let bundle = dir.join("actors.js");
+        if !bundle.is_file() {
+            return Err(format!("{} is missing: a deploy with a state file runs the actors it defines", bundle.display()).into());
+        }
+        let actors: extensions::SharedActorHost = Rc::new(AppActors {
+            bundle,
+            state: state.to_owned(),
+            file: RefCell::default(),
+            actors: RefCell::default(),
+            lines: Rc::default(),
+        });
+        runtime.op_state().borrow_mut().put(actors);
+    }
 
     let assets = serde_json::to_string(&dir.join("assets").to_string_lossy())?;
-    runtime.execute_script("<days:app-boot>", format!("globalThis.__daysApp.boot({vars}, {assets})"))?;
+    let has_actors = state.is_some();
+    runtime.execute_script("<days:app-boot>", format!("globalThis.__daysApp.boot({vars}, {assets}, {has_actors})"))?;
 
     let main = ModuleSpecifier::from_file_path(dir.join("index.js")).map_err(|()| "the app directory is not absolute")?;
     let id = runtime.load_main_es_module(&main).await?;
@@ -265,10 +414,23 @@ fn abort(runtime: &mut JsRuntime, id: u32) {
     }
 }
 
+/// Runs a script of the app isolate whose result nothing waits for.
+fn script(runtime: &mut JsRuntime, name: &'static str, code: &'static str) {
+    if let Err(error) = runtime.execute_script(name, code) {
+        eprintln!("days: {name} failed: {error}");
+    }
+}
+
 /// Runs one app version on the current thread: loads it, reports the load on `loaded`, then serves jobs until
-/// `jobs` closes, and finishes the requests in flight before it returns.
-async fn serve(dir: PathBuf, vars: String, loaded: oneshot::Sender<Result<(), String>>, mut jobs: mpsc::UnboundedReceiver<Job>) {
-    let mut runtime = match load(&dir, &vars).await {
+/// `jobs` closes, and finishes the requests in flight, and its actors' running actions, before it returns.
+async fn serve(
+    dir: PathBuf,
+    vars: String,
+    state: Option<PathBuf>,
+    loaded: oneshot::Sender<Result<(), String>>,
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+) {
+    let mut runtime = match load(&dir, &vars, state.as_deref()).await {
         Ok(runtime) => {
             let _ = loaded.send(Ok(()));
             runtime
@@ -283,6 +445,15 @@ async fn serve(dir: PathBuf, vars: String, loaded: oneshot::Sender<Result<(), St
             return;
         }
     };
+    // Delivers what the app's actors left queued, without waiting for a request. It waits for the state file
+    // while the version this one replaces still holds it.
+    if state.is_some() {
+        script(
+            &mut runtime,
+            "<days:actors-start>",
+            "globalThis.__daysActors?.start().catch((error) => console.error(\"days: the app's actors did not start:\", error))",
+        );
+    }
     let (aborts_in, mut aborts) = mpsc::unbounded_channel();
     let mut next = 0u32;
     let mut open = true;
@@ -298,7 +469,16 @@ async fn serve(dir: PathBuf, vars: String, loaded: oneshot::Sender<Result<(), St
                         next = next.wrapping_add(1);
                         start(&mut runtime, next, job, &aborts_in);
                     }
-                    None => open = false,
+                    None => {
+                        open = false;
+                        if state.is_some() {
+                            script(
+                                &mut runtime,
+                                "<days:actors-close>",
+                                "globalThis.__daysActors?.close().catch((error) => console.error(\"days: the app's actors did not close:\", error))",
+                            );
+                        }
+                    }
                 }
             }
             Some(id) = aborts.recv() => {
@@ -319,11 +499,17 @@ async fn serve(dir: PathBuf, vars: String, loaded: oneshot::Sender<Result<(), St
 }
 
 /// Starts an app version on its own thread.
-fn spawn(app: &str, dir: PathBuf, vars: String, loaded: oneshot::Sender<Result<(), String>>) -> std::io::Result<mpsc::UnboundedSender<Job>> {
+fn spawn(
+    app: &str,
+    dir: PathBuf,
+    vars: String,
+    state: Option<PathBuf>,
+    loaded: oneshot::Sender<Result<(), String>>,
+) -> std::io::Result<mpsc::UnboundedSender<Job>> {
     let (jobs, receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name(format!("days-app-{app}")).spawn(move || {
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(serve(dir, vars, loaded, receiver)),
+            Ok(runtime) => runtime.block_on(serve(dir, vars, state, loaded, receiver)),
             Err(error) => {
                 let _ = loaded.send(Err(format!("could not start the app thread: {error}")));
             }
@@ -429,13 +615,13 @@ async fn handle(apps: Shared, request: Request<Incoming>) -> Result<Response<App
 }
 
 /// Loads a version of `app` and makes it live once it loaded.
-async fn deploy(apps: &Shared, app: String, dir: PathBuf, vars: String) -> Result<(), (StatusCode, String)> {
+async fn deploy(apps: &Shared, app: String, dir: PathBuf, vars: String, state: Option<PathBuf>) -> Result<(), (StatusCode, String)> {
     let (loaded, load) = oneshot::channel();
     let generation = {
         let mut apps = apps.lock().expect("apps");
         apps.generation += 1;
         let generation = apps.generation;
-        let jobs = spawn(&app, dir, vars, loaded).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        let jobs = spawn(&app, dir, vars, state, loaded).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         let version = Version { generation, jobs };
         // The live version keeps serving until this one loads. A first version queues requests.
         if apps.live.contains_key(&app) {
@@ -486,7 +672,12 @@ async fn deploy_request(apps: &Shared, app: String, body: Incoming) -> Response<
         Some(Value::Object(vars)) => Value::Object(vars.clone()).to_string(),
         Some(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "A deploy's env must be an object" })),
     };
-    match deploy(apps, app, PathBuf::from(dir), vars).await {
+    let state = match spec.get("state") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) => Some(PathBuf::from(path)),
+        Some(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "A deploy's state must be a file path" })),
+    };
+    match deploy(apps, app, PathBuf::from(dir), vars, state).await {
         Ok(()) => json_response(StatusCode::OK, json!({ "deployed": true })),
         Err((status, message)) => json_response(status, json!({ "error": message })),
     }
