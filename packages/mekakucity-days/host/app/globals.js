@@ -471,8 +471,6 @@
       this.env = env;
     }
   }
-  class DurableObject extends WorkerEntrypoint {}
-  class WorkflowEntrypoint extends WorkerEntrypoint {}
 
   // The module loader's `days:` modules re-export these.
   const modules = {
@@ -482,7 +480,7 @@
     "node:events": EventEmitter,
     "node:process": process,
     "node:util": util,
-    "cloudflare:workers": { env, WorkerEntrypoint, DurableObject, WorkflowEntrypoint },
+    "cloudflare:workers": { env, WorkerEntrypoint },
   };
 
   // What @mekakucity/days/app runs an app's actors on, when its deploy has a state file.

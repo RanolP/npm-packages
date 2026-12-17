@@ -101,7 +101,7 @@ fn exports_of(builtin: &str) -> &'static [&'static str] {
         "node:events" => &["EventEmitter"],
         "node:process" => &["env", "argv", "nextTick", "cwd", "platform", "versions"],
         "node:util" => &["inspect", "format", "isDeepStrictEqual", "promisify", "types", "TextEncoder", "TextDecoder"],
-        "cloudflare:workers" => &["env", "WorkerEntrypoint", "DurableObject", "WorkflowEntrypoint"],
+        "cloudflare:workers" => &["env", "WorkerEntrypoint"],
         _ => &[],
     }
 }

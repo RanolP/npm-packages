@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { type ClientRequest, type IncomingMessage, type ServerResponse, createServer, request as httpRequest } from "node:http";
 import { connect as http2Connect } from "node:http2";
 import { type AddressInfo, connect as netConnect } from "node:net";
@@ -356,6 +356,19 @@ test("an app delivers the messages and timers its actors left queued when days s
   await new Promise((resolve) => setTimeout(resolve, 500));
   expect(await value(days.request("a", "/order"))).toEqual(["early", "late"]);
 }, 20000);
+
+test("a bundle that uses Durable Objects fails to deploy", async () => {
+  await using days = await apps();
+  const dir = await mkdtemp(join(tmpdir(), "days-do-app-"));
+  await writeFile(join(dir, "index.js"), `import { DurableObject } from "cloudflare:workers";
+export class Room extends DurableObject {}
+export default { fetch: () => new Response("ok") };
+`);
+  const answer = await days.deploy("a", {}, dir);
+  expect(answer.status).toBe(422);
+  expect(answer.body).toContain("DurableObject");
+  expect(await days.request("a", "/")).toMatchObject({ status: 404 });
+});
 
 test("a deploy with a state file needs the actors bundle", async () => {
   await using days = await apps();
