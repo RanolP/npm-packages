@@ -60,6 +60,8 @@ const apps = async (deployments?: string) => {
       call(listen, method, `/apps/${app}${path}`, body),
     /** A request whose body the test writes and whose response it reads as it streams. */
     open: (app: string, path: string, method = "GET") => open(listen, method, `/apps/${app}${path}`),
+    terminate: () => child.kill("SIGTERM"),
+    closed,
     async [Symbol.asyncDispose]() {
       child.kill("SIGTERM");
       expect(await closed).toBe(0);
@@ -385,4 +387,31 @@ test("a days started on the deployments file serves what was deployed, as last d
   expect(await value(days.request("c", "/add?by=1"))).toBe(3);
   expect(await days.request("b", "/hello")).toMatchObject({ status: 404 });
   expect(JSON.parse((await call(days.admin, "GET", "/apps")).body)).toEqual({ apps: ["a", "c"] });
+}, 20000);
+
+test("SIGTERM lets requests in flight and running actions finish, then days exits", async () => {
+  const app = await actorApp();
+  await using days = await apps();
+  await days.deploy("a", {});
+  await days.deploy("c", {}, app.dir, app.state);
+  const slow = days.open("a", "/slow?ms=500&id=late");
+  slow.request.end();
+  // Its action ends after its request answered; the drain waits for it too.
+  const ring = days.request("c", "/ring");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  days.terminate();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  // New requests are refused: a new connection fails, and a kept-alive one gets 503.
+  await days.request("a", "/hello").then(
+    (answer) => expect(answer).toMatchObject({ status: 503, body: "days is shutting down\n" }),
+    (error: NodeJS.ErrnoException) => expect(error.code).toMatch(/ECONNREFUSED|ENOENT|ECONNRESET/),
+  );
+  expect(await read(await slow.answered)).toMatchObject({ status: 200, body: JSON.stringify({ id: "late" }) });
+  expect((await ring).status).toBe(200);
+  expect(await days.closed).toBe(0);
+
+  // The ringing actor's detached message, sent with its commit, survived the stop.
+  await using again = await apps();
+  await again.deploy("c", {}, app.dir, app.state);
+  await vi.waitFor(async () => expect(await value(again.request("c", "/order"))).toEqual(["early", "late"]), { timeout: 5000 });
 }, 20000);

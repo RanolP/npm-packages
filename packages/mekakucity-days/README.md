@@ -112,6 +112,8 @@ The admin socket, readable only by its owner, manages apps:
 - A redeploy keeps the running version serving until the new one loads. When the new one fails to load, the old one stays.
 - A remove lets requests in flight finish.
 
+On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on connections already open. It lets the requests in flight finish and the apps' actors finish their running actions, then exits. A response that never ends holds the exit until the supervisor kills days, as `docker stop` does after its timeout.
+
 Add `--deployments <file>` to keep the deployed apps across a restart. days writes every deploy that loaded, and drops every remove, into that file, which holds the apps' `env` and is readable only by its owner. A days started on the same file deploys those apps again; requests sent before they load wait for them. An app that fails to load then stays in the file for the next start.
 
 The app socket sends `/apps/<name>/...` to app `<name>` with the URL unchanged, so a bundle built for the base path `/apps/<name>` routes as it would anywhere else.
