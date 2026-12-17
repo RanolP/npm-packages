@@ -23,6 +23,14 @@ export default {
             (error: Error) => json({ error: `${error.name}: ${error.message}` }),
           );
         }
+        case "stall": {
+          const counter = await Actor.ofNamed(Counter, "c").orSpawn(() => ({ start: 0 }));
+          const ms = url.searchParams.get("ms");
+          return counter.stall(ms === null ? undefined : Number(ms)).then(
+            (count) => json({ count }),
+            (error: Error) => json({ error: `${error.name}: ${error.message}` }),
+          );
+        }
         case "isolate": {
           // Which isolate the named counter runs in, and its count, which an isolate change keeps.
           const counter = await Actor.ofNamed(Counter, url.searchParams.get("name")!).orSpawn(() => ({ start: 0 }));

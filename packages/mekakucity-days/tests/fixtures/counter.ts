@@ -36,6 +36,14 @@ export class Counter extends Actor<Counter, { start: number }> {
     return this.count;
   }
 
+  /** Adds 1000, then waits `ms` before it can commit, or forever with no `ms`, on a promise nothing settles. */
+  @action
+  async stall(ms?: number): Promise<number> {
+    this.count += 1000;
+    await new Promise((resolve) => ms === undefined || setTimeout(resolve, ms));
+    return this.count;
+  }
+
   /** The body `url` answers, fetched from the actor's isolate. */
   @action
   async fetch(url: string): Promise<string> {

@@ -464,6 +464,26 @@ test("an actor whose isolate goes over its limits fails that action and starts a
   expect(await value(days.request("c", "/spin?ms=10"))).toEqual({ count: 1003 });
 }, 20000);
 
+test("an actor action that awaits what nothing settles fails, and its actor starts again from its last commit", async () => {
+  const app = await actorApp();
+  await using days = await apps();
+  await days.deploy("c", {}, app.dir, app.state, { actionMs: 500 });
+  expect(await value(days.request("c", "/add?by=2"))).toBe(2);
+  const started = Date.now();
+  expect(await value(days.request("c", "/stall"))).toEqual({
+    error: "ActorRuntimeError: The actor's isolate was stopped: its action awaits a promise that nothing can settle",
+  });
+  // Found at once, not at the action limit.
+  expect(Date.now() - started).toBeLessThan(400);
+  expect(await value(days.request("c", "/add?by=1"))).toBe(3);
+  expect(await value(days.request("c", "/stall?ms=5000"))).toEqual({
+    error: "ActorRuntimeError: The actor's isolate was stopped: its action ran for over 500 ms",
+  });
+  // Neither stall's +1000 committed.
+  expect(await value(days.request("c", "/add?by=1"))).toBe(4);
+  expect(await value(days.request("c", "/stall?ms=10"))).toEqual({ count: 1004 });
+}, 20000);
+
 test("a deploy's limits must be known and above 0", async () => {
   await using days = await apps();
   expect((await days.deploy("a", {}, fixture, undefined, { heapMb: 0 })).status).toBe(400);
