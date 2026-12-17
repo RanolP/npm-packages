@@ -99,7 +99,19 @@ With the default `MemoryStore`, state lives in the process's memory. Nothing sur
 
 ## Serve Worker-style apps (experimental)
 
-`days --apps --listen <host:port> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>] [--telemetry <url>]` serves many Worker-style bundles from one process. Each app runs in its own isolate on its own thread. Apps are served on the TCP address `--listen`, such as `0.0.0.0:8080` behind a reverse proxy, and managed on the Unix socket `--admin`, which only its owner can open. Both speak HTTP/1.1 and HTTP/2 without TLS (h2c).
+`days --apps <config.json>` serves many Worker-style bundles from one process. Each app runs in its own isolate on its own thread. The config file sets everything else:
+
+```json
+{
+  "listen": "0.0.0.0:8080",
+  "admin": "/run/days/admin.sock",
+  "deployments": "/var/lib/days/deployments.json",
+  "drainTimeoutMs": 30000,
+  "telemetry": "http://collector:8686/days"
+}
+```
+
+Apps are served on the TCP address `listen`, such as `0.0.0.0:8080` behind a reverse proxy, and managed on the Unix socket `admin`, which only its owner can open. Both speak HTTP/1.1 and HTTP/2 without TLS (h2c). `listen` and `admin` are required, the rest optional; an unknown key fails at start.
 
 The admin socket, readable only by its owner, manages apps:
 
@@ -121,15 +133,15 @@ The admin socket, readable only by its owner, manages apps:
   - An actor action that awaits a promise nothing left in its isolate can settle, such as `new Promise(() => {})`, fails at once the same way. One that awaits a timer, a fetch or another actor that never answers fails at `actionMs`.
   - `blockMs` bounds one run of JavaScript, not a request's total CPU time as on Workers: a handler that awaits between steps can run longer. `heapMb` counts the V8 heap, not WebAssembly memory.
 
-On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on connections already open. It lets the requests in flight finish and the apps' actors finish their running actions, then exits. A response that never ends holds the exit until the supervisor kills days, as `docker stop` does after its timeout; `--drain-timeout <seconds>` makes days exit after that long instead, cutting off what is still running. Committed actor state stays, and an action that did not finish runs again after the next start.
+On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on connections already open. It lets the requests in flight finish and the apps' actors finish their running actions, then exits. A response that never ends holds the exit until the supervisor kills days, as `docker stop` does after its timeout; `drainTimeoutMs` makes days exit after that long instead, cutting off what is still running. Committed actor state stays, and an action that did not finish runs again after the next start.
 
-Add `--telemetry <url>` to send spans and logs. days POSTs them to `url` as batches of JSON lines (`application/x-ndjson`), at least once a second, for a collector such as Vector to store. Each line has `signal` (`traces` or `logs`), `app` and `node` (the host name), then the columns of celld's telemetry: a span has `trace_id`, `span_id`, `parent_span_id`, `parent_remote`, `name`, `kind`, `start_unix_us`, `duration_us`, `ok`, `error`, `cell`, `queue_wait_us`, `url` and `http_status`; a log has `trace_id`, `span_id`, `time_unix_us` and `body`.
+Set `telemetry` to a URL to send spans and logs. days POSTs them to `url` as batches of JSON lines (`application/x-ndjson`), at least once a second, for a collector such as Vector to store. Each line has `signal` (`traces` or `logs`), `app` and `node` (the host name), then the columns of celld's telemetry: a span has `trace_id`, `span_id`, `parent_span_id`, `parent_remote`, `name`, `kind`, `start_unix_us`, `duration_us`, `ok`, `error`, `cell`, `queue_wait_us`, `url` and `http_status`; a log has `trace_id`, `span_id`, `time_unix_us` and `body`.
 
 - Every request gets a server span, under the caller's span when it sends `traceparent`. Each actor action it calls gets a server span with the actor in `cell` and its mailbox wait in `queue_wait_us`, and each `fetch` a client span, sent with `traceparent` unless the app set one.
 - A console line is a log of the span it ran in; `console.warn` and `console.error` lines start with `WARN ` and `ERROR `, and a line is cut at 8 KiB.
 - A batch the collector refuses is dropped, and so are new records once 16384 wait. On SIGTERM, days sends what is queued before it exits.
 
-Add `--deployments <file>` to keep the deployed apps across a restart. days writes every deploy that loaded, and drops every remove, into that file, which holds the apps' `env` and is readable only by its owner. A days started on the same file deploys those apps again; requests sent before they load wait for them. An app that fails to load then stays in the file for the next start.
+Set `deployments` to a file to keep the deployed apps across a restart. days writes every deploy that loaded, and drops every remove, into that file, which holds the apps' `env` and is readable only by its owner. A days started on the same file deploys those apps again; requests sent before they load wait for them. An app that fails to load then stays in the file for the next start.
 
 The app port sends `/apps/<name>/...` to app `<name>` with the URL unchanged, so a bundle built for the base path `/apps/<name>` routes as it would anywhere else.
 

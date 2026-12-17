@@ -108,7 +108,7 @@ pub struct Boot {
     pub vars: String,
     pub assets: Option<PathBuf>,
     pub identity: Identity,
-    /// Where the isolate's spans and logs go, when days runs with `--telemetry`.
+    /// Where the isolate's spans and logs go, when the config of `days --apps` sets `telemetry`.
     pub telemetry: Option<extensions::Telemetry>,
 }
 
@@ -537,7 +537,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let bundle = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--bundle", path] => path.to_owned(),
         ["--snapshot", bundle, out] => return write_snapshot(bundle, out),
-        ["--apps", ref options @ ..] => return app::run(app::Options::parse(options)?).await,
+        ["--apps", config] => return app::run(app::Options::load(config)?).await,
         _ => return Err(format!("usage: days --bundle <file> | days --apps {}", app::Options::USAGE).into()),
     };
     let (output, mut lines_out) = mpsc::unbounded_channel::<String>();
