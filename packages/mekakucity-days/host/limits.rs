@@ -1,5 +1,6 @@
-//! Limits on an isolate of an app: the size of its V8 heap, and how long its JavaScript may run without returning
-//! to the event loop. An isolate that goes over either is terminated; what replaces it is up to its owner.
+//! Limits on an isolate of an app: the size of its V8 heap, how long its JavaScript may run without returning to
+//! the event loop, and how long one actor action may take. An isolate that goes over one is terminated; what
+//! replaces it is up to its owner.
 
 use deno_core::{JsRuntime, v8};
 use std::future::Future;
@@ -8,7 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// A deploy's `limits`. A limit it leaves out is the Workers one: 128 MiB of memory per isolate, and 30 s, the
-/// default CPU time per request, of JavaScript at once. `null` turns a limit off.
+/// default CPU time per request, of JavaScript at once. An actor action may take an hour. `null` turns a limit off.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
@@ -18,6 +19,9 @@ pub struct Limits {
     /// The longest the isolate's JavaScript may run at once without awaiting, in milliseconds.
     #[serde(default = "workers_block_ms")]
     pub block_ms: Option<u64>,
+    /// The longest one actor action may take, awaiting included, in milliseconds.
+    #[serde(default = "hour_action_ms")]
+    pub action_ms: Option<u64>,
 }
 
 fn workers_heap_mb() -> Option<u64> {
@@ -28,18 +32,22 @@ fn workers_block_ms() -> Option<u64> {
     Some(30_000)
 }
 
+fn hour_action_ms() -> Option<u64> {
+    Some(3_600_000)
+}
+
 impl Default for Limits {
     fn default() -> Self {
-        Limits { heap_mb: workers_heap_mb(), block_ms: workers_block_ms() }
+        Limits { heap_mb: workers_heap_mb(), block_ms: workers_block_ms(), action_ms: hour_action_ms() }
     }
 }
 
 impl Limits {
     /// No limits, for the actor isolates of tests.
-    pub const NONE: Limits = Limits { heap_mb: None, block_ms: None };
+    pub const NONE: Limits = Limits { heap_mb: None, block_ms: None, action_ms: None };
 
     pub fn check(&self) -> Result<(), String> {
-        if self.heap_mb == Some(0) || self.block_ms == Some(0) {
+        if self.heap_mb == Some(0) || self.block_ms == Some(0) || self.action_ms == Some(0) {
             return Err("A limit must be above 0".to_owned());
         }
         Ok(())
@@ -130,6 +138,11 @@ impl Guard {
             WATCHED.lock().expect("watched").push(Arc::downgrade(&watch));
         }
         Guard { watch }
+    }
+
+    /// Terminates the isolate for `reason`, unless it was already.
+    pub fn kill(&self, reason: String) {
+        self.watch.kill(reason);
     }
 
     /// Why the isolate was terminated, once it was.

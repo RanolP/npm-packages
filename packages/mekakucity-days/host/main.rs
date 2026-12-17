@@ -355,7 +355,23 @@ async fn run_actor(
         };
         let reply = match &mut loaded {
             Ok((runtime, guard, _)) => {
-                let reply = guard.timed(handle(runtime, &line)).await;
+                let handled = guard.timed(handle(runtime, &line));
+                let reply = match limits.action_ms {
+                    Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), handled).await.unwrap_or_else(|_| {
+                        guard.kill(format!("its action ran for over {ms} ms"));
+                        Ok(String::new())
+                    }),
+                    None => handled.await,
+                };
+                // The action waits for a promise that nothing left in the isolate can settle. It never ends, and
+                // what it changed is still in the actor, so the actor starts again from its last commit.
+                if let Err(error) = &reply
+                    && error.downcast_ref::<deno_core::error::CoreError>().is_some_and(|error| {
+                        matches!(*error.0, deno_core::error::CoreErrorKind::PendingPromiseResolution)
+                    })
+                {
+                    guard.kill("its action awaits a promise that nothing can settle".to_owned());
+                }
                 match guard.exceeded() {
                     Some(reason) => {
                         let _ = output.send(lost(&line, &reason, true));
