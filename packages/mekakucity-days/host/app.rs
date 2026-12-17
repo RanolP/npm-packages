@@ -16,6 +16,10 @@
 //!   - `DELETE /apps/<name>` removes the app; requests in flight finish.
 //!   - `GET /apps` lists the deployed apps.
 //!
+//! With `--deployments FILE`, days keeps every deploy that loaded, and not removed since, in FILE (mode 0600, since
+//! it holds the apps' `env`). A days started on the same FILE deploys them again: requests wait for them as for a
+//! first deploy. An app whose deploy fails then stays in FILE for the next start.
+//!
 //! Isolates start from a snapshot of deno's web APIs and the Node and `cloudflare:workers` shims in
 //! `host/app/globals.js`, which build.rs makes.
 
@@ -523,12 +527,44 @@ struct Version {
     jobs: mpsc::UnboundedSender<Job>,
 }
 
-/// Versions serving requests, and versions still loading to replace them.
+/// What a deploy asks for, as the admin socket takes it and the deployments file keeps it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Spec {
+    dir: PathBuf,
+    #[serde(default)]
+    env: serde_json::Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<PathBuf>,
+}
+
+/// Versions serving requests, versions still loading to replace them, and the deploys to restore after a restart.
 #[derive(Default)]
 struct Apps {
     live: HashMap<String, Version>,
     loading: HashMap<String, Version>,
     generation: u64,
+    specs: std::collections::BTreeMap<String, Spec>,
+    /// The deployments file, if days keeps one.
+    record: Option<PathBuf>,
+}
+
+impl Apps {
+    /// Rewrites the deployments file whole, so a crash leaves the old list or the new one.
+    fn save(&self) {
+        let Some(path) = &self.record else { return };
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let partial = PathBuf::from(format!("{}.{}", path.display(), std::process::id()));
+            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&partial)?;
+            file.write_all(json!({ "apps": self.specs }).to_string().as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&partial, path)
+        };
+        if let Err(error) = write() {
+            eprintln!("days: could not write the deployments file {}: {error}", path.display());
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Apps>>;
@@ -614,14 +650,17 @@ async fn handle(apps: Shared, request: Request<Incoming>) -> Result<Response<App
     })
 }
 
-/// Loads a version of `app` and makes it live once it loaded.
-async fn deploy(apps: &Shared, app: String, dir: PathBuf, vars: String, state: Option<PathBuf>) -> Result<(), (StatusCode, String)> {
+/// Loads a version of `app` and makes it live once it loaded, then keeps its spec in the deployments file. The
+/// version is registered before this returns, so requests sent after it wait for the version to load.
+fn deploy(apps: &Shared, app: String, spec: Spec) -> impl Future<Output = Result<(), (StatusCode, String)>> + use<> {
     let (loaded, load) = oneshot::channel();
-    let generation = {
+    let registered = (|| {
         let mut apps = apps.lock().expect("apps");
         apps.generation += 1;
         let generation = apps.generation;
-        let jobs = spawn(&app, dir, vars, state, loaded).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        let vars = Value::Object(spec.env.clone()).to_string();
+        let jobs = spawn(&app, spec.dir.clone(), vars, spec.state.clone(), loaded)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         let version = Version { generation, jobs };
         // The live version keeps serving until this one loads. A first version queues requests.
         if apps.live.contains_key(&app) {
@@ -629,28 +668,40 @@ async fn deploy(apps: &Shared, app: String, dir: PathBuf, vars: String, state: O
         } else {
             apps.live.insert(app.clone(), version);
         }
-        generation
-    };
-    let result = load.await.unwrap_or_else(|_| Err("the app thread stopped".to_owned()));
-    let mut apps = apps.lock().expect("apps");
-    let is = |versions: &HashMap<String, Version>| versions.get(&app).is_some_and(|version| version.generation == generation);
-    let (is_loading, is_live) = (is(&apps.loading), is(&apps.live));
-    match result {
-        Ok(()) if is_loading => {
-            let version = apps.loading.remove(&app).expect("loading version");
-            apps.live.insert(app, version);
-            Ok(())
-        }
-        Ok(()) if is_live => Ok(()),
-        Ok(()) => Err((StatusCode::CONFLICT, "A later deploy or remove replaced this one".to_owned())),
-        Err(message) => {
-            if is_loading {
-                apps.loading.remove(&app);
+        Ok(generation)
+    })();
+    let apps = apps.clone();
+    async move {
+        let generation = registered?;
+        let result = load.await.unwrap_or_else(|_| Err("the app thread stopped".to_owned()));
+        let mut apps = apps.lock().expect("apps");
+        let is = |versions: &HashMap<String, Version>| versions.get(&app).is_some_and(|version| version.generation == generation);
+        let (is_loading, is_live) = (is(&apps.loading), is(&apps.live));
+        let keep = |apps: &mut Apps, app: String| {
+            apps.specs.insert(app, spec);
+            apps.save();
+        };
+        match result {
+            Ok(()) if is_loading => {
+                let version = apps.loading.remove(&app).expect("loading version");
+                apps.live.insert(app.clone(), version);
+                keep(&mut apps, app);
+                Ok(())
             }
-            if is_live {
-                apps.live.remove(&app);
+            Ok(()) if is_live => {
+                keep(&mut apps, app);
+                Ok(())
             }
-            Err((StatusCode::UNPROCESSABLE_ENTITY, message))
+            Ok(()) => Err((StatusCode::CONFLICT, "A later deploy or remove replaced this one".to_owned())),
+            Err(message) => {
+                if is_loading {
+                    apps.loading.remove(&app);
+                }
+                if is_live {
+                    apps.live.remove(&app);
+                }
+                Err((StatusCode::UNPROCESSABLE_ENTITY, message))
+            }
         }
     }
 }
@@ -667,9 +718,9 @@ async fn deploy_request(apps: &Shared, app: String, body: Incoming) -> Response<
     let Some(dir) = spec.get("dir").and_then(Value::as_str) else {
         return json_response(StatusCode::BAD_REQUEST, json!({ "error": "A deploy needs a dir" }));
     };
-    let vars = match spec.get("env") {
-        None => "{}".to_owned(),
-        Some(Value::Object(vars)) => Value::Object(vars.clone()).to_string(),
+    let env = match spec.get("env") {
+        None => serde_json::Map::new(),
+        Some(Value::Object(vars)) => vars.clone(),
         Some(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "A deploy's env must be an object" })),
     };
     let state = match spec.get("state") {
@@ -677,7 +728,7 @@ async fn deploy_request(apps: &Shared, app: String, body: Incoming) -> Response<
         Some(Value::String(path)) => Some(PathBuf::from(path)),
         Some(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "A deploy's state must be a file path" })),
     };
-    match deploy(apps, app, PathBuf::from(dir), vars, state).await {
+    match deploy(apps, app, Spec { dir: PathBuf::from(dir), env, state }).await {
         Ok(()) => json_response(StatusCode::OK, json!({ "deployed": true })),
         Err((status, message)) => json_response(status, json!({ "error": message })),
     }
@@ -698,7 +749,11 @@ async fn admin(apps: Shared, request: Request<Incoming>) -> Result<Response<AppB
         (Method::DELETE, ["apps", name]) => {
             let existed = {
                 let mut apps = apps.lock().expect("apps");
-                apps.live.remove(*name).is_some() | apps.loading.remove(*name).is_some()
+                let existed = apps.live.remove(*name).is_some() | apps.loading.remove(*name).is_some();
+                if apps.specs.remove(*name).is_some() {
+                    apps.save();
+                }
+                existed
             };
             json_response(StatusCode::OK, json!({ "existed": existed }))
         }
@@ -736,8 +791,38 @@ where
     });
 }
 
-pub async fn run(listen: &str, admin_path: &str) -> Result<(), Box<dyn Error>> {
+/// The deploys a deployments file keeps; none when it does not exist yet.
+fn restore(path: &Path) -> Result<std::collections::BTreeMap<String, Spec>, Box<dyn Error>> {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        apps: std::collections::BTreeMap<String, Spec>,
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Kept>(&bytes).map_err(|error| format!("{}: {error}", path.display()))?.apps),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+    }
+}
+
+pub async fn run(listen: &str, admin_path: &str, deployments: Option<&str>) -> Result<(), Box<dyn Error>> {
     let apps: Shared = Arc::default();
+    if let Some(path) = deployments {
+        let path = PathBuf::from(path);
+        let kept = restore(&path)?;
+        {
+            let mut apps = apps.lock().expect("apps");
+            apps.specs = kept.clone();
+            apps.record = Some(path);
+        }
+        for (app, spec) in kept {
+            let loading = deploy(&apps, app.clone(), spec);
+            tokio::spawn(async move {
+                if let Err((_, message)) = loading.await {
+                    eprintln!("days: could not deploy {app:?} again: {message}");
+                }
+            });
+        }
+    }
     let app_listener = bind(listen)?;
     let admin_listener = bind(admin_path)?;
     std::fs::set_permissions(admin_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
