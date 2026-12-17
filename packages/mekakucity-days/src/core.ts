@@ -1,0 +1,366 @@
+import {
+  ActorKilledError,
+  ActorReentrancyError,
+  ActorRuntimeError,
+  NoActiveTransactionError,
+  resolveDueAt,
+  type ActorDescriptor,
+  type ActorDetachedSchedule,
+} from "@mekakucity/actors";
+import { cloneOrThrow, isTimer } from "@mekakucity/actors/runtime";
+import type { HostRequestHandler } from "./link.js";
+import type { ActorView, CallReply, HostRequest, InvokeBody, StateData } from "./protocol.js";
+import type { DaysStore, Detached, StoredActor, StoredTimer } from "./store.js";
+
+/** The isolates the actors run in. */
+export interface ActorIsolates {
+  invoke(actor: string, body: InvokeBody): Promise<unknown>;
+  /** Drops the isolates of `actors`. The next invoke of each one must carry `init` again. */
+  forget(actors: readonly string[]): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** Code outside any actor: a `run()` call, or one detached delivery. */
+export interface Root {
+  /**
+   * Store sequences of the messages committed actions sent. They are stored with the action's last commit, so
+   * they survive a failure of the root and a restart, but go out only once the root ended.
+   */
+  readonly committed: number[];
+}
+
+/** Where a call chain started, for the callee's ActorContextProvider. */
+interface Chain {
+  readonly actors: ReadonlySet<string>;
+  readonly carried: unknown;
+  readonly origin: ActorDescriptor | undefined;
+}
+
+/** The action an actor is running. Its messages reach the root only if it commits. */
+interface Frame {
+  readonly root: Root;
+  readonly chain: Chain;
+  /** The queued message this action delivers; it leaves the store with the action's last commit. */
+  readonly delivers: number | undefined;
+  readonly outbox: { readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[]; readonly schedule: ActorDetachedSchedule }[];
+}
+
+const namedKey = (type: string, key: string): string => `${type}\0${key}`;
+
+/**
+ * The actor contract of days, on actor isolates and a store: committed state and versions, named actors, one
+ * mailbox per actor, reentrancy, detached messages and timers. It knows actors by type id and descriptor only,
+ * so it runs where the actor classes are not loaded: in the test process, or in the coordinator isolate of an app.
+ */
+export class DaysCore {
+  readonly #isolates: ActorIsolates;
+  readonly #stores: DaysStore[];
+  /** Actors whose isolate holds their committed state. */
+  readonly #loaded = new Set<string>();
+  /** Actors whose isolate ran code during the current fork; `drop()` forgets their isolates. */
+  readonly #touched = new Set<string>();
+  readonly #mailboxes = new Map<string, Promise<unknown>>();
+  readonly #frames = new Map<string, Frame>();
+  readonly #deliveries = new Set<Promise<unknown>>();
+  /** Sequences of the queued messages being delivered; they leave the store once their delivery settles. */
+  readonly #inFlight = new Set<number>();
+  /** Sequences of stored messages whose root has not ended yet. */
+  readonly #held = new Set<number>();
+  /** Timers being run, as `actor\0field`. */
+  readonly #firing = new Set<string>();
+  /** Timers whose run ended without changing their field, as `actor\0field`; they wait for a restart. */
+  readonly #stuck = new Set<string>();
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  /** Set by `drain()`: nothing more is delivered. */
+  #draining = false;
+
+  /** `connect` starts the isolates, which send the requests of running actions to the handler it gets. */
+  constructor(connect: (onRequest: HostRequestHandler) => ActorIsolates, store: DaysStore) {
+    this.#stores = [store];
+    this.#isolates = connect((actor, request) => this.#answer(actor, request));
+    // Messages a previous runtime left queued in the store.
+    this.#arm();
+  }
+
+  root(): Root {
+    return { committed: [] };
+  }
+
+  /** Ends `root`: the messages its actions committed may go out, and `own`, the root's own sends, are queued. */
+  end(root: Root, own: readonly Detached[]): void {
+    this.#release(root.committed);
+    this.#schedule(own);
+  }
+
+  async spawn(type: string, input: unknown, key: string | null): Promise<ActorView> {
+    const store = this.#store;
+    const id = store.newId();
+    const cloned = cloneOrThrow(input, (cause) => new ActorRuntimeError("Actor input must be structuredClone-serializable", { cause }));
+    this.#touch(id);
+    const snapshot = await this.#isolates.invoke(id, { type, init: { input: cloned, snapshot: null, version: 0 } }) as StateData;
+    this.#loaded.add(id);
+    store.create(id, { type, input: cloned, snapshot }, key);
+    return { id, version: 0, snapshot };
+  }
+
+  resolve(type: string, key: string): ActorView | null {
+    const id = this.#store.named(type, key);
+    const stored = id === undefined ? undefined : this.#store.actor(id);
+    return id === undefined || !stored ? null : { id, version: stored.version, snapshot: stored.snapshot };
+  }
+
+  read(target: ActorDescriptor): ActorView {
+    const stored = this.#stored(target);
+    return { id: target.id, version: stored.version, snapshot: stored.snapshot };
+  }
+
+  /** Runs one action of `target` for code outside any actor, as part of `root`. */
+  call(root: Root, carried: unknown, target: ActorDescriptor, action: string, args: readonly unknown[]): Promise<CallReply> {
+    return this.#call(root, { actors: new Set(), carried, origin: undefined }, target, action, args);
+  }
+
+  /** Switches to a copy of the committed state. One fork at a time; `drop()` returns to the state before it. */
+  fork(): void {
+    if (this.#stores.length > 1) throw new ActorRuntimeError("days runs one fork at a time; concurrent tests are not supported");
+    if (this.#mailboxes.size > 0 || this.#deliveries.size > 0) throw new ActorRuntimeError("Cannot fork while an actor action is running");
+    this.#stores.push(this.#store.fork());
+  }
+
+  /**
+   * Waits for running actions, then drops the fork and the isolates of the actors that ran during it. The
+   * others keep theirs: nothing ran in them, so they still hold the state the fork started from.
+   */
+  async drop(): Promise<void> {
+    if (this.#stores.length === 1) throw new ActorRuntimeError("No fork to drop");
+    await this.#settled();
+    this.#stores.pop()!.close();
+    const touched = [...this.#touched];
+    this.#touched.clear();
+    for (const id of touched) this.#loaded.delete(id);
+    this.#held.clear();
+    this.#stuck.clear();
+    await this.#isolates.forget(touched);
+    this.#arm();
+  }
+
+  /**
+   * Stops delivering and waits for running actions. Messages and timers that were not delivered yet stay in the
+   * store for the next runtime on it.
+   */
+  async drain(): Promise<void> {
+    this.#draining = true;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    await this.#settled();
+  }
+
+  /** Stops deliveries and the isolates, then closes the store. */
+  async close(): Promise<void> {
+    this.#draining = true;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    await this.#isolates.close();
+    for (const store of this.#stores.splice(0).reverse()) store.close();
+  }
+
+  get #store(): DaysStore {
+    return this.#stores[this.#stores.length - 1]!;
+  }
+
+  async #settled(): Promise<void> {
+    while (this.#mailboxes.size > 0 || this.#deliveries.size > 0) {
+      await Promise.allSettled([...this.#mailboxes.values(), ...this.#deliveries]);
+    }
+  }
+
+  #stored(target: ActorDescriptor): StoredActor {
+    const stored = this.#store.actor(target.id);
+    if (!stored || stored.type !== target.type) throw new ActorKilledError(target.id);
+    return stored;
+  }
+
+  /** Runs one action in the target's mailbox. Joins the mailbox synchronously, so callers keep their order. */
+  #call(
+    root: Root, chain: Chain, target: ActorDescriptor, action: string, args: readonly unknown[], delivers?: number,
+    timer?: string,
+  ): Promise<CallReply> {
+    try {
+      this.#stored(target);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (chain.actors.has(target.id)) return Promise.reject(new ActorReentrancyError(target.id));
+    return this.#enqueue(target.id, async () => {
+      const stored = this.#stored(target);
+      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]) }, delivers, outbox: [] };
+      this.#frames.set(target.id, frame);
+      try {
+        const { carried, origin } = chain;
+        // The action's last commit stored or dropped the messages it sent.
+        const value = await this.#invoke(target.id, stored, {
+          type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }),
+        });
+        const after = this.#stored(target);
+        return { value, version: after.version, snapshot: after.snapshot };
+      } finally {
+        this.#frames.delete(target.id);
+      }
+    });
+  }
+
+  async #invoke(id: string, stored: StoredActor, body: InvokeBody): Promise<unknown> {
+    this.#touch(id);
+    if (!this.#loaded.has(id)) {
+      await this.#isolates.invoke(id, { type: stored.type, init: { input: stored.input, snapshot: stored.snapshot, version: stored.version } });
+      this.#loaded.add(id);
+    }
+    return this.#isolates.invoke(id, body);
+  }
+
+  #touch(id: string): void {
+    if (this.#stores.length > 1) this.#touched.add(id);
+  }
+
+  #enqueue<Result>(id: string, work: () => Promise<Result>): Promise<Result> {
+    const result = (this.#mailboxes.get(id) ?? Promise.resolve()).then(work);
+    const tail = result.catch(() => {});
+    this.#mailboxes.set(id, tail);
+    void tail.then(() => {
+      if (this.#mailboxes.get(id) === tail) this.#mailboxes.delete(id);
+    });
+    return result;
+  }
+
+  /** Answers an actor isolate. Only the running action of that actor may ask. */
+  #answer(actor: string, request: HostRequest): unknown {
+    const frame = this.#frames.get(actor);
+    if (!frame) throw new NoActiveTransactionError(`Actor ${actor} ${request.op} outside an action`);
+    switch (request.op) {
+      case "commit": {
+        const stored = this.#store.actor(actor);
+        if (!stored) throw new ActorKilledError(actor);
+        const { changed, end } = request;
+        // A commit with no changes only carries messages, and keeps the version for read observers.
+        const version = Object.keys(changed).length > 0 ? stored.version + 1 : stored.version;
+        const committedAt = Date.now();
+        const sent = frame.outbox.splice(0);
+        const send = end === "return"
+          ? sent.map(({ schedule, ...message }) => ({ ...message, dueAt: resolveDueAt(schedule, committedAt) }))
+          : [];
+        // The last commit of a delivered action settles its message in the same write, so a restart never runs
+        // an action twice once it finished.
+        const sequences = this.#store.write({
+          ...(version === stored.version ? {} : { commit: { actor, changed, version } }),
+          send,
+          ...(end && frame.delivers !== undefined ? { settle: frame.delivers } : {}),
+        });
+        for (const sequence of sequences) this.#held.add(sequence);
+        frame.root.committed.push(...sequences);
+        // The commit may have stored, replaced or cleared a timer.
+        this.#arm();
+        return version;
+      }
+      case "spawn":
+        return this.spawn(request.type, request.input, request.key);
+      case "resolve":
+        return this.resolve(request.type, request.key);
+      case "read":
+        return this.read(request.target);
+      case "call":
+        return this.#call(frame.root, frame.chain, request.target, request.action, request.args);
+      case "detach":
+        frame.outbox.push({ target: request.target, action: request.action, args: request.args, schedule: request.schedule });
+        return null;
+    }
+  }
+
+  #schedule(messages: readonly Detached[]): void {
+    if (messages.length === 0) return;
+    this.#store.write({ send: messages });
+    this.#arm();
+  }
+
+  /** Lets the messages of an ended root go out. */
+  #release(sequences: readonly number[]): void {
+    for (const sequence of sequences) this.#held.delete(sequence);
+    this.#arm();
+  }
+
+  #deliverable(sequence: number): boolean {
+    return !this.#inFlight.has(sequence) && !this.#held.has(sequence);
+  }
+
+  #arm(): void {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    if (this.#draining) return;
+    const message = this.#store.pending().find((candidate) => this.#deliverable(candidate.sequence));
+    const timer = this.#store.timers().find((candidate) => this.#runnable(candidate));
+    const next = Math.min(message?.dueAt ?? Infinity, timer?.at ?? Infinity);
+    if (next === Infinity) return;
+    const armed = setTimeout(() => this.#deliverDue(), Math.max(0, next - Date.now()));
+    // Node would otherwise stay up for a message due later; a days isolate has no such wait to skip.
+    (armed as { unref?(): void }).unref?.();
+    this.#timer = armed;
+  }
+
+  #deliverDue(): void {
+    const now = Date.now();
+    const due = this.#store.pending().filter((message) => message.dueAt <= now && this.#deliverable(message.sequence));
+    for (const message of due) {
+      this.#inFlight.add(message.sequence);
+      const root = this.root();
+      // A detached action carries no context, and starts a chain that originates at its actor.
+      const chain: Chain = { actors: new Set(), carried: undefined, origin: message.target };
+      // A failed delivery is dropped; messages its action committed before failing still go out. The action's
+      // last commit already settled the message if it wrote anything; this settles it otherwise.
+      const settle = () => {
+        this.#inFlight.delete(message.sequence);
+        this.#store.write({ settle: message.sequence });
+        this.#release(root.committed);
+      };
+      const delivery = this.#call(root, chain, message.target, message.action, message.args, message.sequence)
+        .then(settle, settle)
+        .finally(() => this.#deliveries.delete(delivery));
+      this.#deliveries.add(delivery);
+    }
+    for (const due of this.#store.timers().filter((candidate) => candidate.at <= now && this.#runnable(candidate))) {
+      this.#fire(due);
+    }
+    this.#arm();
+  }
+
+  /** Runs a due timer's action as its own root. Its run clears, replaces or retries the timer in its field. */
+  #fire({ actor, field }: StoredTimer): void {
+    const key = namedKey(actor, field);
+    const stored = this.#store.actor(actor);
+    const timer = stored?.snapshot[field];
+    if (!stored || !isTimer(timer)) {
+      this.#stuck.add(key);
+      return;
+    }
+    this.#firing.add(key);
+    const target = { type: stored.type, id: actor };
+    const root = this.root();
+    // Like a detached action, a timer's run carries no context and starts a chain that originates at its actor.
+    const chain: Chain = { actors: new Set(), carried: undefined, origin: target };
+    const settle = (error?: unknown) => {
+      this.#firing.delete(key);
+      if (this.#store.actor(actor)?.snapshot[field] === timer) {
+        // The run failed before the isolate could write its field, so running it again would fail the same way.
+        this.#stuck.add(key);
+        console.error(`days: timer ${field} of actor ${actor} could not run`, error);
+      }
+      this.#release(root.committed);
+    };
+    const run = this.#call(root, chain, target, timer.$timer, timer.params, undefined, field)
+      .then(() => settle(), settle)
+      .finally(() => this.#deliveries.delete(run));
+    this.#deliveries.add(run);
+  }
+
+  #runnable({ actor, field }: StoredTimer): boolean {
+    const key = namedKey(actor, field);
+    return !this.#firing.has(key) && !this.#stuck.has(key);
+  }
+}
