@@ -1,5 +1,13 @@
 # @mekakucity/days
 
+## 1.4.0
+
+### Minor Changes
+
+- 8a9a941: Breaking: `days --apps` takes one config file, `days --apps <config.json>`, instead of flags. It holds `listen`, `admin`, and optionally `deployments`, `drainTimeoutMs` (milliseconds, where `--drain-timeout` took seconds) and `telemetry`. An unknown key fails at start.
+- 92f1459: Breaking: `cloudflare:workers` in a `days --apps` app no longer exports `DurableObject` or `WorkflowEntrypoint`. They were empty classes, so a bundle that used Durable Objects or Workflows deployed and then failed when it called them. Such a bundle now fails to deploy; keep state in actors instead.
+- 94311b1: Breaking: `days --apps --listen` takes a TCP address such as `0.0.0.0:8080` instead of a Unix socket path, so a reverse proxy on another host or container reaches the apps. `--admin` stays a Unix socket that only its owner can open.
+
 ## 1.3.0
 
 ### Minor Changes
