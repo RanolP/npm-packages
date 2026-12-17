@@ -13,15 +13,23 @@ const isolateModules: Readonly<Record<string, string>> = {
   "node:util": source("isolate/node-util.ts"),
 };
 
-// Actor isolates have no node built-ins beyond the two @mekakucity/actors imports; fail at bundle time, by name.
+// The Node built-ins every days isolate has, which the bundle takes from the isolate's `__daysApp.modules`.
+const hostModules = new Set(["node:buffer", "node:crypto", "node:events", "node:process"]);
+
+// Any other node built-in fails at bundle time, by name.
 const nodeBuiltins: Plugin = {
   name: "days-node-builtins",
   setup(build) {
     build.onResolve({ filter: /^node:/ }, ({ path }) => {
       const shim = isolateModules[path];
       if (shim) return { path: shim };
+      if (hostModules.has(path)) return { path, namespace: "days-host" };
       return { errors: [{ text: `${path} is not available in days actor isolates` }] };
     });
+    build.onLoad({ filter: /.*/, namespace: "days-host" }, ({ path }) => ({
+      contents: `module.exports = globalThis.__daysApp.modules[${JSON.stringify(path)}];`,
+      loader: "js",
+    }));
   },
 };
 
@@ -62,8 +70,11 @@ const buildBundle = async (entries: readonly string[], context?: BundledContext)
   });
   return {
     text: result.outputFiles[0]!.text,
-    // The generated entry (`<days-actors>`) is not a file; it follows from `entries` and `context`.
-    inputs: Object.keys(result.metafile.inputs).filter((path) => !path.startsWith("<")).map((path) => resolve(path)),
+    // The generated entry (`<days-actors>`) and the isolate's built-ins (`days-host:`) are not files; they follow
+    // from `entries` and `context`.
+    inputs: Object.keys(result.metafile.inputs)
+      .filter((path) => !path.startsWith("<") && !path.startsWith("days-host:"))
+      .map((path) => resolve(path)),
   };
 };
 
@@ -96,8 +107,7 @@ interface Manifest {
 
 /**
  * The bundle of the actor modules for `binary`, from a cache in the temp directory while none of the files it
- * was built from changed. Bundles are named by their content and binary, so the days host can keep the V8
- * snapshot of each one next to it.
+ * was built from changed. Bundles are named by their content and binary.
  */
 export const cachedBundle = async (entries: readonly string[], binary: string, context?: BundledContext): Promise<string> => {
   await mkdir(cacheDirectory, { recursive: true });

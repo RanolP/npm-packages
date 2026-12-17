@@ -1,6 +1,6 @@
-//! The extensions of an app isolate. `build.rs` evaluates them into a V8 snapshot and the host starts every app
-//! isolate from it, so both compile this file. The snapshot carries the extensions' JavaScript: deno_core reads
-//! it from the crates' source directories, which exist only where the binary was built.
+//! The extensions of every isolate, app and actor alike. `build.rs` evaluates them into a V8 snapshot and the host
+//! starts every isolate from it, so both compile this file. The snapshot carries the extensions' JavaScript:
+//! deno_core reads it from the crates' source directories, which exist only where the binary was built.
 
 use deno_core::{
     AsyncRefCell, CancelFuture, CancelHandle, JsBuffer, OpState, RcRef, Resource, ResourceId, ToJsBuffer, op2,
@@ -257,6 +257,23 @@ fn op_app_actors_close(state: &mut OpState) -> Result<(), JsErrorBox> {
     Ok(())
 }
 
+/// What an actor isolate asks its runtime while one of its actions runs. The host puts one in the state of every
+/// actor isolate; app isolates have none.
+pub trait ActorLink {
+    /// Sends `body` (a JSON value) and resolves with the whole reply line.
+    fn request(&self, body: String) -> Pin<Box<dyn Future<Output = Result<String, String>>>>;
+}
+
+pub type SharedActorLink = Rc<dyn ActorLink>;
+
+#[op2]
+#[string]
+async fn op_actor_request(state: Rc<RefCell<OpState>>, #[string] body: String) -> Result<String, JsErrorBox> {
+    let link = state.borrow().try_borrow::<SharedActorLink>().cloned();
+    let link = link.ok_or_else(|| JsErrorBox::type_error("This isolate hosts no actor"))?;
+    link.request(body).await.map_err(JsErrorBox::generic)
+}
+
 // Headers, Request, Response and their body mixin, copied from deno_fetch; see host/app/fetch/LICENSE. The
 // extension keeps deno_fetch's name so the copied files find each other without edits.
 deno_core::extension!(
@@ -292,6 +309,7 @@ deno_core::extension!(
         op_app_actors_send,
         op_app_actors_receive,
         op_app_actors_close,
+        op_actor_request,
     ],
     js = [dir "host/app", "globals.js"],
     state = |state| {

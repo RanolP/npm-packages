@@ -23,6 +23,10 @@ export default {
             (error: Error) => json({ error: `${error.name}: ${error.message}` }),
           );
         }
+        case "fetch": {
+          const counter = await Actor.ofNamed(Counter, "c").orSpawn(() => ({ start: 0 }));
+          return new Response(await counter.fetch(url.searchParams.get("to")!));
+        }
         case "ring":
           await (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).ringLate();
           return json(null);

@@ -38,7 +38,7 @@ test("starts from the beforeAll state again", () => days().run(async () => {
 - `useDays` bundles the `entry` modules into the actor isolates and starts one host for the file.
 - Writes from `beforeAll` form the file's base state. Every test runs on a copy of it that is dropped when the test ends, passed or failed. Tests in one file must not run concurrently.
 - Module-level variables are not actor state. When a test ends, days drops the isolates of the actors that ran during it, and their next isolate starts with the modules as freshly evaluated. Actors the test did not run keep their isolates. Keep state that tests rely on in `@state` fields.
-- The host keeps a few isolates loaded with the bundle ahead of use, so only the first actor of a file waits for one to load. Isolates start from a V8 snapshot of the evaluated modules, so values made while a module evaluates, such as a random id, are the same in every isolate; make them on first use instead. Modules that leave a timer running when they load cannot be snapshotted, and every isolate evaluates them instead, which is slower.
+- The host keeps a few isolates loaded with the bundle ahead of use, so only the first actor of a file waits for one to load. Every isolate evaluates the modules itself.
 - `days().run(work)` makes the runtime current for `work` as one root: detached messages it sends go out after `work` returns, and are dropped if it throws.
 
 Test files run in Node, so vite must lower decorator syntax for them. Vite 6 and 7 do; on Vite 8, add a transform that lowers decorators (for example an esbuild plugin) to the vitest config.
@@ -92,7 +92,7 @@ const days = useDays({
 
 ## What an actor isolate has
 
-`structuredClone`, `setTimeout`/`setInterval`, `console` (written to stderr), `crypto.getRandomValues` and `crypto.randomUUID`, and `TextEncoder`/`TextDecoder`. Importing any other `node:*` module fails when the actors are bundled. `this.ctx` throws `ActorContextUnavailableError` unless `useDays` gets a `context`.
+What an app isolate of `days --apps` has (see below): deno's web APIs, `fetch`, `console` (written to stderr) and the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets. Importing any other `node:*` module fails when the actors are bundled. In tests, `fetch` sends the request as it is; the actors of an app carry the app's `outbound` headers, and see its `env` in `process.env`. `this.ctx` throws `ActorContextUnavailableError` unless `useDays` gets a `context`.
 
 With the default `MemoryStore`, state lives in the process's memory. Nothing survives the process, and detached messages run on its timers.
 
@@ -159,6 +159,5 @@ export default {
 - State, named actors, queued detached messages and timers survive a redeploy and a restart of days, as with `SqliteStore`. Once an app loads, it delivers what is due without waiting for a request.
 - One version of an app at a time holds the state file. A redeploy's new version opens it once the old one finished its running actions; requests that call actors wait until then. The lock is the one `SqliteStore` takes, so a Node process and days never write one file at once.
 - `appActorRuntime({ context })` gives actors `this.ctx`: bundle the same provider into `actors.js` with `bundleActors`'s `context`.
-- Actor isolates of an app evaluate `actors.js` instead of starting from a snapshot of it.
 
 An app isolate has deno's web APIs, a `fetch` the host sends over HTTP/1.1, HTTP/2 or HTTPS, whose response body streams in as it arrives, the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.

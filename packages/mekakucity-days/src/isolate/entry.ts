@@ -44,12 +44,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { decode, encode, errorClassesOf, type Encoded } from "../codec.js";
 import type { ActorView, CallReply, DoneLine, HostRequest, InvokeBody, InvokeLine, StateData } from "../protocol.js";
 
-declare const Deno: { readonly core: { readonly ops: { op_days_request(body: string): Promise<string> } } };
+declare const Deno: { readonly core: { readonly ops: { op_actor_request(body: string): Promise<string> } } };
 
 const errorClasses = errorClassesOf(Actors);
 
 const request = async (body: HostRequest): Promise<unknown> => {
-  const reply = JSON.parse(await Deno.core.ops.op_days_request(JSON.stringify(encode(body))));
+  const reply = JSON.parse(await Deno.core.ops.op_actor_request(JSON.stringify(encode(body))));
   if (reply.ok) return decode(reply.value, errorClasses);
   throw decode(reply.error, errorClasses);
 };

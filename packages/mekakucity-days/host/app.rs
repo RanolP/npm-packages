@@ -39,10 +39,10 @@
 //! it holds the apps' `env`). A days started on the same FILE deploys them again: requests wait for them as for a
 //! first deploy. An app whose deploy fails then stays in FILE for the next start.
 //!
-//! Isolates start from a snapshot of deno's web APIs and the Node and `cloudflare:workers` shims in
-//! `host/app/globals.js`, which build.rs makes.
+//! Isolates, the actor isolates of `host/main.rs` included, start from a snapshot of deno's web APIs and the Node
+//! and `cloudflare:workers` shims in `host/app/globals.js`, which build.rs makes.
 
-mod extensions;
+pub(crate) mod extensions;
 
 use deno_core::{
     JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader, ModuleResolveResponse,
@@ -72,7 +72,8 @@ use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
-static SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.snapshot"));
+/// deno's web APIs and the shims of `host/app/globals.js`, which every isolate, app and actor alike, starts from.
+pub(crate) static SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.snapshot"));
 
 /// The built-in modules apps import, by every name they import them under, and the shim each maps to.
 const BUILTINS: &[(&str, &str)] = &[
@@ -169,6 +170,12 @@ impl extensions::BodySource for HttpBody {
 struct Http {
     client: reqwest::Client,
     identity: Identity,
+}
+
+/// The `fetch` of an isolate of an app with `identity`. Every isolate needs its own: see [`Http`].
+pub(crate) fn fetcher(identity: Identity) -> Result<extensions::SharedFetcher, reqwest::Error> {
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+    Ok(Rc::new(Http { client, identity }))
 }
 
 /// The most redirects a request follows, as reqwest's default.
@@ -268,6 +275,7 @@ fn take_lock(path: &Path) -> Result<Option<rusqlite::Connection>, String> {
 struct AppActors {
     bundle: PathBuf,
     limits: Limits,
+    boot: crate::Boot,
     state: PathBuf,
     file: RefCell<Option<StateFile>>,
     actors: RefCell<Option<crate::Actors>>,
@@ -294,7 +302,7 @@ impl extensions::ActorHost for AppActors {
             db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())).map_err(error)?;
             db.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;").map_err(error)?;
             let (output, lines) = mpsc::unbounded_channel();
-            let actors = crate::Actors::evaluating(&self.bundle.to_string_lossy(), output, self.limits).map_err(|error| error.to_string())?;
+            let actors = crate::Actors::start(&self.bundle.to_string_lossy(), output, self.boot.clone(), self.limits).map_err(|error| error.to_string())?;
             *self.lines.lock().await = Some(lines);
             *self.file.borrow_mut() = Some(StateFile { db, _lock: lock });
             *self.actors.borrow_mut() = Some(actors);
@@ -398,9 +406,8 @@ async fn evaluate(
     limits: Limits,
     identity: Identity,
 ) -> Result<(), Box<dyn Error>> {
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
-    let http: extensions::SharedFetcher = Rc::new(Http { client, identity });
-    runtime.op_state().borrow_mut().put(http);
+    let boot = crate::Boot { vars: vars.to_owned(), assets: Some(dir.join("assets")), identity };
+    runtime.op_state().borrow_mut().put(fetcher(boot.identity.clone())?);
     if let Some(state) = state {
         let bundle = dir.join("actors.js");
         if !bundle.is_file() {
@@ -409,6 +416,7 @@ async fn evaluate(
         let actors: extensions::SharedActorHost = Rc::new(AppActors {
             bundle,
             limits,
+            boot: boot.clone(),
             state: state.to_owned(),
             file: RefCell::default(),
             actors: RefCell::default(),
@@ -417,9 +425,7 @@ async fn evaluate(
         runtime.op_state().borrow_mut().put(actors);
     }
 
-    let assets = serde_json::to_string(&dir.join("assets").to_string_lossy())?;
-    let has_actors = state.is_some();
-    guard.run(|| runtime.execute_script("<days:app-boot>", format!("globalThis.__daysApp.boot({vars}, {assets}, {has_actors})")))?;
+    guard.run(|| runtime.execute_script("<days:app-boot>", boot.script(state.is_some())))?;
 
     let main = ModuleSpecifier::from_file_path(dir.join("index.js")).map_err(|()| "the app directory is not absolute")?;
     let id = guard.timed(runtime.load_main_es_module(&main)).await?;
@@ -592,7 +598,7 @@ async fn serve(
                                 &mut runtime,
                                 &guard,
                                 "<days:actors-close>",
-                                "globalThis.__daysActors?.close().catch((error) => console.error(\"days: the app's actors did not close:\", error))",
+                                "globalThis.__daysApp.drain().catch((error) => console.error(\"days: the app's actors did not close:\", error))",
                             );
                         }
                     }

@@ -3,26 +3,30 @@
 //! object per line on stdin and stdout.
 //!
 //! - `{"t":"invoke","id":N,"actor":ID,...}` goes to that actor's isolate, which answers `{"t":"done","id":N,...}`.
-//! - An isolate's `op_days_request` writes `{"t":"req","id":R,"actor":ID,"body":...}`; the test process answers
+//! - An isolate's `op_actor_request` writes `{"t":"req","id":R,"actor":ID,"body":...}`; the test process answers
 //!   `{"t":"reply","id":R,...}`.
 //! - `{"t":"forget","id":N,"actors":[ID...]}` drops the isolates of those actors and answers
 //!   `{"t":"done","id":N,"ok":true}`. A later invoke of one of them gets a fresh isolate.
 //!
-//! The host keeps a few isolates loaded with the bundle ahead of use, so a new actor does not wait for V8 to
-//! start and the bundle to run. Isolates start from a V8 snapshot of the evaluated bundle, which a child
-//! process (`days --snapshot <bundle> <out>`) makes: V8 runs in snapshotting mode for a whole process.
+//! Actor isolates are app isolates (see `host/app.rs`) with another entry: they start from the same snapshot of
+//! deno's web APIs, with the same extensions and `fetch`, then evaluate the actor bundle. The host keeps a few
+//! isolates loaded with the bundle ahead of use, so a new actor does not wait for V8 to start and the bundle to run.
 
 mod app;
 mod limits;
 mod outbound;
 
-use deno_core::{JsRuntime, JsRuntimeForSnapshot, OpState, PollEventLoopOptions, RuntimeOptions, op2, v8};
-use deno_error::JsErrorBox;
+use app::extensions;
+use deno_core::{JsRuntime, PollEventLoopOptions, RuntimeOptions, v8};
 use limits::{Guard, Limits};
+use outbound::Identity;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,125 +50,84 @@ struct Link {
     requests: Arc<Requests>,
 }
 
-/// The actor an isolate hosts, set when the pool hands the isolate out.
-struct Hosted(String);
-
 enum Command {
+    /// Hands the isolate to an actor.
     Assign(String),
     Line(String),
 }
 
-/// Sends `body` (a JSON value) to the test process and resolves with its whole reply line.
-#[op2]
-#[string]
-async fn op_days_request(state: Rc<RefCell<OpState>>, #[string] body: String) -> Result<String, JsErrorBox> {
-    let (link, actor) = {
-        let state = state.borrow();
-        (state.borrow::<Link>().clone(), serde_json::to_string(&state.borrow::<Hosted>().0).map_err(JsErrorBox::from_err)?)
-    };
-    let id = link.requests.next.fetch_add(1, Ordering::Relaxed);
-    let (sender, receiver) = oneshot::channel();
-    link.requests.pending.lock().expect("request table").insert(id, sender);
-    link.output
-        .send(format!("{{\"t\":\"req\",\"id\":{id},\"actor\":{actor},\"body\":{body}}}"))
-        .map_err(|_| JsErrorBox::generic("days host output is closed"))?;
-    receiver.await.map_err(|_| JsErrorBox::generic("days host dropped the request"))
-}
-
-#[op2(fast)]
-fn op_days_random(#[buffer] bytes: &mut [u8]) -> Result<(), JsErrorBox> {
-    getrandom::fill(bytes).map_err(|error| JsErrorBox::generic(error.to_string()))
-}
-
-deno_core::extension!(
-    days_host,
-    ops = [op_days_request, op_days_random],
-    options = { link: Link },
-    state = |state, options| {
-        state.put(options.link);
-        state.put(Hosted(String::new()));
-    },
-);
-
-/// What an isolate starts from: a snapshot of the evaluated bundle, or the bundle source to evaluate.
+/// What `__daysApp.boot` gives an isolate: its app's `env` (a JSON object), the directory its `ASSETS` serves, and
+/// the identity its `fetch` carries. An app's actor isolates get the app's.
 #[derive(Clone)]
-enum Start {
-    Snapshot(&'static [u8]),
-    Source(Arc<String>),
+pub struct Boot {
+    pub vars: String,
+    pub assets: Option<PathBuf>,
+    pub identity: Identity,
 }
 
-fn load(start: &Start, link: Link, limits: Limits) -> Result<(JsRuntime, Guard), Box<dyn Error>> {
+impl Boot {
+    /// For the actor isolates of tests: no `env`, no `ASSETS`, no outbound headers.
+    fn none() -> Self {
+        Boot { vars: "{}".to_owned(), assets: None, identity: Identity::new(&[]).expect("no outbound rules") }
+    }
+
+    pub fn script(&self, has_actors: bool) -> String {
+        let assets = json!(self.assets.as_ref().map(|assets| assets.to_string_lossy()));
+        format!("globalThis.__daysApp.boot({}, {assets}, {has_actors})", self.vars)
+    }
+}
+
+/// Sends an actor isolate's requests to the runtime, as the actor the isolate was assigned to.
+struct IsolateLink {
+    link: Link,
+    actor: Rc<RefCell<String>>,
+}
+
+impl extensions::ActorLink for IsolateLink {
+    fn request(&self, body: String) -> Pin<Box<dyn Future<Output = Result<String, String>>>> {
+        let link = self.link.clone();
+        let actor = serde_json::to_string(&*self.actor.borrow());
+        Box::pin(async move {
+            let actor = actor.map_err(|error| error.to_string())?;
+            let id = link.requests.next.fetch_add(1, Ordering::Relaxed);
+            let (sender, receiver) = oneshot::channel();
+            link.requests.pending.lock().expect("request table").insert(id, sender);
+            link.output
+                .send(format!("{{\"t\":\"req\",\"id\":{id},\"actor\":{actor},\"body\":{body}}}"))
+                .map_err(|_| "days host output is closed".to_owned())?;
+            receiver.await.map_err(|_| "days host dropped the request".to_owned())
+        })
+    }
+}
+
+/// An actor isolate loaded with the bundle, and the actor it hosts once assigned one.
+type Loaded = (JsRuntime, Guard, Rc<RefCell<String>>);
+
+fn load(bundle: &str, link: Link, boot: &Boot, limits: Limits) -> Result<Loaded, Box<dyn Error>> {
     let mut runtime = JsRuntime::try_new(RuntimeOptions {
-        extensions: vec![days_host::init(link)],
-        startup_snapshot: match start {
-            Start::Snapshot(snapshot) => Some(snapshot),
-            Start::Source(_) => None,
-        },
+        extensions: extensions::extensions(),
+        startup_snapshot: Some(app::SNAPSHOT),
         create_params: limits.create_params(),
         ..Default::default()
     })?;
+    let actor = Rc::new(RefCell::new(String::new()));
+    {
+        let state = runtime.op_state();
+        let mut state = state.borrow_mut();
+        let link: extensions::SharedActorLink = Rc::new(IsolateLink { link, actor: actor.clone() });
+        state.put(link);
+        state.put(app::fetcher(boot.identity.clone())?);
+    }
     let guard = Guard::new(&mut runtime, limits);
-    if let Start::Source(bundle) = start {
-        let evaluated = guard.run(|| -> Result<(), Box<dyn Error>> {
-            runtime.execute_script("<days:prelude>", include_str!("prelude.js"))?;
-            runtime.execute_script("<days:bundle>", bundle.to_string())?;
-            runtime.execute_script("<days:timers>", "delete globalThis.__daysLiveTimers")?;
-            Ok(())
-        });
-        if let Err(error) = evaluated {
-            return Err(guard.exceeded().map_or(error, |reason| format!("The actor bundle stopped: {reason}").into()));
-        }
+    let evaluated = guard.run(|| -> Result<(), Box<dyn Error>> {
+        runtime.execute_script("<days:boot>", boot.script(false))?;
+        runtime.execute_script("<days:bundle>", bundle.to_owned())?;
+        Ok(())
+    });
+    if let Err(error) = evaluated {
+        return Err(guard.exceeded().map_or(error, |reason| format!("The actor bundle stopped: {reason}").into()));
     }
-    Ok((runtime, guard))
-}
-
-/// `days --snapshot <bundle> <out>`: evaluates the bundle and writes a V8 snapshot of the result to `out`.
-fn write_snapshot(bundle: &str, out: &str) -> Result<(), Box<dyn Error>> {
-    let (output, _closed) = mpsc::unbounded_channel();
-    let link = Link { output, requests: Arc::new(Requests::default()) };
-    let mut runtime = JsRuntimeForSnapshot::try_new(RuntimeOptions {
-        extensions: vec![days_host::init(link)],
-        ..Default::default()
-    })?;
-    runtime.execute_script("<days:prelude>", include_str!("prelude.js"))?;
-    runtime.execute_script("<days:bundle>", std::fs::read_to_string(bundle)?)?;
-    let timers = runtime.execute_script("<days:timers>", "const n = globalThis.__daysLiveTimers(); delete globalThis.__daysLiveTimers; n")?;
-    let timers = {
-        deno_core::scope!(scope, runtime);
-        v8::Local::new(scope, timers).integer_value(scope).unwrap_or(0)
-    };
-    if timers > 0 {
-        return Err(format!("the actor modules leave {timers} timer(s) running when they load").into());
-    }
-    std::fs::write(out, runtime.snapshot())?;
-    Ok(())
-}
-
-/// The snapshot of `bundle`, made in a child process unless an earlier host made it or found it impossible.
-/// Both outcomes are kept next to the bundle, so a bundle is snapshotted once however many hosts load it.
-fn start_for(bundle: &str) -> Result<Start, Box<dyn Error>> {
-    let out = format!("{bundle}.snapshot");
-    let refused = format!("{bundle}.nosnapshot");
-    let exists = |path: &str| std::path::Path::new(path).exists();
-    if !exists(&out) && !exists(&refused) {
-        // Hosts that start together each make one; the rename keeps whole files only.
-        let partial = format!("{out}.{}", std::process::id());
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args(["--snapshot", bundle, &partial])
-            .stdout(std::process::Stdio::null())
-            .status()?;
-        if status.success() {
-            std::fs::rename(&partial, &out)?;
-        } else {
-            let _ = std::fs::remove_file(&partial);
-            std::fs::write(&refused, status.to_string())?;
-        }
-    }
-    if exists(&out) {
-        return Ok(Start::Snapshot(Box::leak(std::fs::read(&out)?.into_boxed_slice())));
-    }
-    eprintln!("days: the actor bundle cannot be snapshotted, so every isolate evaluates it");
-    Ok(Start::Source(Arc::new(std::fs::read_to_string(bundle)?)))
+    Ok((runtime, guard, actor))
 }
 
 /// Runs one invoke line through `globalThis.__days.handle`, which answers with the whole `done` line.
@@ -198,18 +161,18 @@ fn lost(line: &str, reason: &str, ran: bool) -> String {
     json!({ "t": "done", "id": id, "ok": false, "error": error }).to_string()
 }
 
-async fn run_actor(start: Start, link: Link, limits: Limits, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
+async fn run_actor(bundle: Arc<str>, link: Link, boot: Boot, limits: Limits, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
     let output = link.output.clone();
     // One isolate loads at a time, in the order they were started, so the one needed first is not slowed
     // down by the ones loading for later.
     let mut loaded = {
         let _turn = loading.lock().expect("loading lock");
-        load(&start, link, limits).map_err(|error| error.to_string())
+        load(&bundle, link, &boot, limits).map_err(|error| error.to_string())
     };
     loop {
         let line = match &mut loaded {
             // Timers the actor left running keep firing between invocations.
-            Ok((runtime, guard)) => tokio::select! {
+            Ok((runtime, guard, _)) => tokio::select! {
                 biased;
                 line = commands.recv() => line,
                 result = guard.timed(runtime.run_event_loop(PollEventLoopOptions::default())) => {
@@ -227,15 +190,15 @@ async fn run_actor(start: Start, link: Link, limits: Limits, loading: Arc<Mutex<
         let line = match line {
             None => break,
             Some(Command::Assign(actor)) => {
-                if let Ok((runtime, _)) = &mut loaded {
-                    runtime.op_state().borrow_mut().put(Hosted(actor));
+                if let Ok((_, _, hosted)) = &loaded {
+                    hosted.replace(actor);
                 }
                 continue;
             }
             Some(Command::Line(line)) => line,
         };
         let reply = match &mut loaded {
-            Ok((runtime, guard)) => {
+            Ok((runtime, guard, _)) => {
                 let reply = guard.timed(handle(runtime, &line)).await;
                 match guard.exceeded() {
                     Some(reason) => {
@@ -256,18 +219,18 @@ async fn run_actor(start: Start, link: Link, limits: Limits, loading: Arc<Mutex<
     commands.close();
     while let Some(command) = commands.recv().await {
         if let Command::Line(line) = command {
-            let reason = loaded.as_ref().ok().and_then(|(_, guard)| guard.exceeded()).unwrap_or_default();
+            let reason = loaded.as_ref().ok().and_then(|(_, guard, _)| guard.exceeded()).unwrap_or_default();
             let _ = output.send(lost(&line, &reason, false));
         }
     }
 }
 
 /// Starts an isolate on its own thread. It loads the bundle at once and waits for `Command::Assign`.
-fn spawn_isolate(start: Start, link: Link, limits: Limits, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
+fn spawn_isolate(bundle: Arc<str>, link: Link, boot: Boot, limits: Limits, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
     let (sender, receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name("days-isolate".to_owned()).spawn(move || {
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run_actor(start, link, limits, loading, receiver)),
+            Ok(runtime) => runtime.block_on(run_actor(bundle, link, boot, limits, loading, receiver)),
             Err(error) => eprintln!("days: could not start an actor thread: {error}"),
         }
     })?;
@@ -276,23 +239,24 @@ fn spawn_isolate(start: Start, link: Link, limits: Limits, loading: Arc<Mutex<()
 
 /// Isolates loading or loaded ahead of use. Taking one starts its replacement.
 struct Pool {
-    start: Start,
+    bundle: Arc<str>,
     link: Link,
+    boot: Boot,
     limits: Limits,
     loading: Arc<Mutex<()>>,
     idle: VecDeque<mpsc::UnboundedSender<Command>>,
 }
 
 impl Pool {
-    fn new(start: Start, link: Link, limits: Limits) -> Result<Self, Box<dyn Error>> {
-        let mut pool = Pool { start, link, limits, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
+    fn new(bundle: Arc<str>, link: Link, boot: Boot, limits: Limits) -> Result<Self, Box<dyn Error>> {
+        let mut pool = Pool { bundle, link, boot, limits, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
         pool.fill()?;
         Ok(pool)
     }
 
     fn fill(&mut self) -> Result<(), Box<dyn Error>> {
         while self.idle.len() < POOL_SIZE {
-            self.idle.push_back(spawn_isolate(self.start.clone(), self.link.clone(), self.limits, self.loading.clone())?);
+            self.idle.push_back(spawn_isolate(self.bundle.clone(), self.link.clone(), self.boot.clone(), self.limits, self.loading.clone())?);
         }
         Ok(())
     }
@@ -300,7 +264,7 @@ impl Pool {
     fn take(&mut self, actor: String) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
         let sender = match self.idle.pop_front() {
             Some(sender) => sender,
-            None => spawn_isolate(self.start.clone(), self.link.clone(), self.limits, self.loading.clone())?,
+            None => spawn_isolate(self.bundle.clone(), self.link.clone(), self.boot.clone(), self.limits, self.loading.clone())?,
         };
         sender.send(Command::Assign(actor)).map_err(|_| "isolate thread stopped")?;
         self.fill()?;
@@ -318,18 +282,11 @@ struct Actors {
 }
 
 impl Actors {
-    fn start(bundle: &str, output: Output) -> Result<Self, Box<dyn Error>> {
-        Self::from(start_for(bundle)?, output, Limits::NONE)
-    }
-
-    /// Actor isolates that evaluate `bundle` instead of starting from its snapshot, each held to `limits`.
-    fn evaluating(bundle: &str, output: Output, limits: Limits) -> Result<Self, Box<dyn Error>> {
-        Self::from(Start::Source(Arc::new(std::fs::read_to_string(bundle)?)), output, limits)
-    }
-
-    fn from(start: Start, output: Output, limits: Limits) -> Result<Self, Box<dyn Error>> {
+    /// The actor isolates of the bundle at `path`, booted as `boot` and each held to `limits`.
+    fn start(path: &str, output: Output, boot: Boot, limits: Limits) -> Result<Self, Box<dyn Error>> {
+        let bundle = Arc::from(std::fs::read_to_string(path)?);
         let requests = Arc::new(Requests::default());
-        let pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() }, limits)?;
+        let pool = Pool::new(bundle, Link { output: output.clone(), requests: requests.clone() }, boot, limits)?;
         Ok(Actors { pool, actors: HashMap::new(), requests, output })
     }
 
@@ -374,7 +331,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bundle = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--bundle", path] => path.to_owned(),
-        ["--snapshot", bundle, out] => return write_snapshot(bundle, out),
         ["--apps", ref options @ ..] => return app::run(app::Options::parse(options)?).await,
         _ => return Err(format!("usage: days --bundle <file> | days --apps {}", app::Options::USAGE).into()),
     };
@@ -393,7 +349,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let mut actors = Actors::start(&bundle, output)?;
+    let mut actors = Actors::start(&bundle, output, Boot::none(), Limits::NONE)?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         actors.line(line)?;

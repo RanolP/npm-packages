@@ -1,12 +1,13 @@
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { DaysRuntime } from "../src/runtime.js";
+import { Builtins } from "./fixtures/builtins.js";
 import { Start } from "./fixtures/isolate-start.js";
 
 const start = (fixture: string) =>
   DaysRuntime.start({ entries: [fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url))] });
 
-test("isolates started from the snapshot have their own randomness and working timers", async () => {
+test("every isolate has its own randomness and working timers", async () => {
   await using runtime = await start("isolate-start.ts");
   const [a, b] = [await runtime.spawn(Start, {}), await runtime.spawn(Start, {})];
   expect(await runtime.run(() => a.random())).not.toBe(await runtime.run(() => b.random()));
@@ -19,4 +20,12 @@ test("a bundle that leaves a timer running at load still runs that timer in ever
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(await runtime.run(() => a.ticks())).toBeGreaterThan(0);
   expect(await runtime.run(() => b.ticks())).toBeGreaterThan(0);
+});
+
+test("an actor isolate has the web APIs and Node built-ins of an app isolate", async () => {
+  await using runtime = await start("builtins.ts");
+  const actor = await runtime.spawn(Builtins, {});
+  expect(await runtime.run(() => actor.probe())).toEqual({
+    base64: "aGk=", sha256: "ca978112", heard: "ok", env: "object", text: "body", url: "https://example.com/p",
+  });
 });
