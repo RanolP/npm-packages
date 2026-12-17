@@ -1,5 +1,31 @@
 # @mekakucity/days
 
+## 1.3.0
+
+### Minor Changes
+
+- 298d36e: Breaking: timers replace scheduled detached messages. `this.asRef.<action>.schedule(options, ...args)` now returns a `Timer` value to store in an `@state` field: the field is the timer's name, assigning another timer replaces it, and `null` cancels it. A due timer runs its action, which clears the field unless it stored another timer there; a failed run is retried up to six times from 2 seconds. `ref.<action>.schedule(...).runDetached(...)` is gone, and `runDetached(...)` always sends at once.
+- 5cd7f22: A `days --apps` deploy's `limits` take `actionMs`, an hour by default: an actor action that runs longer, awaiting included, fails and its actor starts again from its last commit. An action that awaits a promise nothing in its isolate can settle now fails the same way at once, instead of failing while keeping what it changed since its last commit.
+- 50702db: Apps of `days --apps` can run actors. A deploy with `"state": "<file>"` runs the actors of `<dir>/actors.js`, each in its own isolate, and keeps them in that SQLite file, so they survive a redeploy and a restart. The app calls them through `appActorRuntime()` from the new `@mekakucity/days/app` entry, and `bundleActors` builds `actors.js`.
+- 3b0a8d0: App isolates of `days --apps` can `fetch`. The host sends the request, verifying TLS certificates against the system's roots. Request and response bodies stream both ways at the pace the client reads, and a client that goes away aborts the request's `signal`, which drops the upstream connections it holds.
+- 6445fd0: The days host gets an experimental app mode: `days --apps --listen <app.sock> --admin <admin.sock>` serves many Worker-style bundles from one process, each in its own isolate with web APIs, Node built-in subsets and `cloudflare:workers` `env`. The admin socket deploys, redeploys and removes apps over HTTP, and the app socket serves them over HTTP/1.1 or h2c.
+- 128641a: A delivered message or timer run that the process stopped during runs again without repeating what it finished. `SqliteStore` journals each run: the actors its unfinished actions committed to go back to where those actions started, and calls and spawns that finished answer from the journal instead of running twice. Closing a runtime now leaves a delivery or timer run that was still going in the store for the next runtime, instead of dropping it as failed.
+- 023bb66: `days --apps` takes `--deployments <file>`: it keeps the deployed apps, with their `env` and `state`, in that file, and a days started on the same file deploys them again. Requests sent before they load wait for them.
+- b1fb0cd: `days --apps` drains on SIGTERM: it stops accepting connections, answers 503 to new requests, and exits once the requests in flight and the apps' running actor actions finish. `--drain-timeout <seconds>` bounds that wait.
+- 44bcd81: A `days --apps` deploy takes `"actors": {"pool", "idleMs", "maxIsolates"}`, by default 4, 5 minutes and 128. An app's actor gives its isolate up once nothing ran in it for `idleMs`, or when `maxIsolates` actors have one and it was used longest ago; its next call loads it again from its last commit. `pool` sets how many isolates wait loaded for a new actor.
+- e4174cb: A `days --apps` deploy takes `"limits": {"heapMb", "blockMs"}`, by default Workers' 128 MiB and 30 s, which hold the app's isolates, its actors' included, to a V8 heap size and to how long their JavaScript may run without awaiting. An app isolate that goes over is replaced by a fresh version of the same deploy, after a growing delay when it keeps going over; an actor isolate that goes over fails its running action, and the actor starts again from its last commit.
+- 490e7bd: Actor isolates are app isolates with another entry: they have deno's web APIs, `fetch` and the `node:buffer`, `node:crypto`, `node:events` and `node:process` subsets, in tests and in `days --apps`. The actors of an app carry the app's `outbound` headers on their `fetch`, renewed with the app's, and see its `env` in `process.env`.
+
+  On SIGTERM and on a redeploy, an app's actors now close once the app's requests in flight and their `waitUntil` work ended, instead of failing a request that was still calling them.
+
+- 08d4e9f: A `days --apps` deploy takes `"outbound": [{"origin", "headers"}]`: days adds those headers to the app's requests to exactly that origin, where the app cannot read or override them, and drops them on a redirect to another origin. `PUT /apps/<name>/outbound` renews them in the running app without reloading it.
+- 6f4091b: `DaysRuntime.start({ store })` picks where committed actors, named bindings and queued detached messages live. `MemoryStore` is the default and keeps the old behaviour. `SqliteStore` from `@mekakucity/days/sqlite` keeps them in a SQLite file, so a runtime started on the same file continues after a restart and delivers the messages the previous one left queued.
+- de3e3f7: `days --apps --telemetry <url>` sends spans and logs to `url` as batches of JSON lines, in the columns of celld's telemetry. Each request gets a server span that continues the caller's `traceparent`, each actor action it calls and each `fetch` a span under it, and each console line a log under the span it ran in. `fetch` sends `traceparent` on.
+
+### Patch Changes
+
+- 7157074: `SqliteStore` no longer loses or repeats detached messages around a restart. An action's messages are written with its last commit instead of when the root call ends, a delivered message leaves the file with its action's last commit, and a second store that opens the same file throws.
+
 ## 1.2.0
 
 ### Minor Changes
