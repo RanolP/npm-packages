@@ -170,4 +170,4 @@ export default {
 - `appActorRuntime({ context })` gives actors `this.ctx`: bundle the same provider into `actors.js` with `bundleActors`'s `context`.
 - Actor isolates of an app evaluate `actors.js` instead of starting from a snapshot of it.
 
-An app isolate has deno's web APIs, a `fetch` the host sends over HTTP/1.1, HTTP/2 or HTTPS, whose response body streams in as it arrives, the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. `DurableObject` and `WorkflowEntrypoint` are empty base classes.
+An app isolate has deno's web APIs, a `fetch` the host sends over HTTP/1.1, HTTP/2 or HTTPS, whose response body streams in as it arrives, the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets apps use, and `cloudflare:workers`. Its `env` holds the deploy's `env` values and `ASSETS`. days has no Durable Objects or Workflows: an app keeps state in actors, so a bundle that imports `DurableObject` or `WorkflowEntrypoint` fails to deploy.
