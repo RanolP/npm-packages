@@ -1,4 +1,5 @@
-//! `days --apps --listen <host:port> --admin <admin.sock>` serves many Worker-style app bundles from one process.
+//! `days --apps <config.json>` serves many Worker-style app bundles from one process, on the TCP address `listen`
+//! and the admin Unix socket `admin` that the config file names.
 //! Each deployed app version runs in its own isolate on its own thread.
 //!
 //! The app port and the admin socket both speak HTTP/1.1 and HTTP/2 without TLS (h2c).
@@ -32,10 +33,10 @@
 //!
 //! On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on open ones, lets
 //! the requests in flight finish and the apps' actors finish their running actions, then exits. With
-//! `--drain-timeout SECONDS`, it exits after that long even if some have not finished; they are cut off as by a
+//! `drainTimeoutMs`, it exits after that long even if some have not finished; they are cut off as by a
 //! kill.
 //!
-//! With `--deployments FILE`, days keeps every deploy that loaded, and not removed since, in FILE (mode 0600, since
+//! With `deployments: FILE`, days keeps every deploy that loaded, and not removed since, in FILE (mode 0600, since
 //! it holds the apps' `env`). A days started on the same FILE deploys them again: requests wait for them as for a
 //! first deploy. An app whose deploy fails then stays in FILE for the next start.
 //!
@@ -723,7 +724,7 @@ struct Apps {
     stopped: Option<mpsc::UnboundedSender<(String, u64, Vec<Job>)>>,
     /// The recent stops of each app, for the delay before its next version starts.
     stops: HashMap<String, Stops>,
-    /// Where the isolates' spans and logs go, and this node's name, with `--telemetry`.
+    /// Where the isolates' spans and logs go, and this node's name, with `telemetry`.
     telemetry: Option<(mpsc::Sender<String>, String)>,
 }
 
@@ -1169,50 +1170,38 @@ fn restore(path: &Path) -> Result<std::collections::BTreeMap<String, Spec>, Box<
     }
 }
 
-/// The options of `days --apps`.
+/// The config file of `days --apps <config.json>`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
+    /// The TCP address apps are served on, such as `0.0.0.0:8080`.
     listen: String,
+    /// The Unix socket apps are managed on.
     admin: String,
+    /// The file that keeps the deployed apps across a restart.
+    #[serde(default)]
     deployments: Option<String>,
-    drain_timeout: Option<Duration>,
+    /// How long a stop waits for requests and actor actions in flight before it cuts them off.
+    #[serde(default)]
+    drain_timeout_ms: Option<u64>,
+    /// Where spans and logs go.
+    #[serde(default)]
     telemetry: Option<String>,
 }
 
 impl Options {
-    pub const USAGE: &str = "--listen <host:port> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>] [--telemetry <url>]";
+    pub const USAGE: &str = "<config.json>";
 
-    pub fn parse(args: &[&str]) -> Result<Self, Box<dyn Error>> {
-        let usage = || format!("usage: days --apps {}", Self::USAGE);
-        let (mut listen, mut admin, mut deployments, mut drain_timeout, mut telemetry) = (None, None, None, None, None);
-        for pair in args.chunks(2) {
-            let [flag, value] = pair else { return Err(usage().into()) };
-            let slot = match *flag {
-                "--listen" => &mut listen,
-                "--admin" => &mut admin,
-                "--deployments" => &mut deployments,
-                "--drain-timeout" => &mut drain_timeout,
-                "--telemetry" => &mut telemetry,
-                _ => return Err(usage().into()),
-            };
-            if slot.replace((*value).to_owned()).is_some() {
-                return Err(format!("{flag} is given twice").into());
-            }
-        }
-        let drain_timeout = drain_timeout
-            .map(|seconds| {
-                seconds
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-                    .ok_or_else(|| format!("--drain-timeout takes seconds, not {seconds:?}"))
-            })
-            .transpose()?;
-        Ok(Options { listen: listen.ok_or_else(usage)?, admin: admin.ok_or_else(usage)?, deployments, drain_timeout, telemetry })
+    /// Reads the config file at `path`. An unknown or missing key fails, so a typo does not go unnoticed.
+    pub fn load(path: &str) -> Result<Self, Box<dyn Error>> {
+        let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        Ok(serde_json::from_slice(&bytes).map_err(|error| format!("{path}: {error}"))?)
     }
 }
 
 pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
-    let Options { listen, admin: admin_path, deployments, drain_timeout, telemetry } = options;
+    let Options { listen, admin: admin_path, deployments, drain_timeout_ms, telemetry } = options;
+    let drain_timeout = drain_timeout_ms.map(Duration::from_millis);
     let (listen, admin_path, deployments) = (listen.as_str(), admin_path.as_str(), deployments.as_deref());
     let apps: Shared = Arc::default();
     let (alive, mut finished) = mpsc::channel::<()>(1);

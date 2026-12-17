@@ -56,14 +56,15 @@ const freePort = () =>
 
 /**
  * A `days --apps` process with its app port on loopback and its admin socket in a fresh directory, and `options`
- * such as `--deployments`.
+ * such as `deployments` in its config.
  */
-const apps = async (...options: string[]) => {
+const apps = async (options: { deployments?: string; drainTimeoutMs?: number; telemetry?: string } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), "days-apps-"));
   const listen = { host: "127.0.0.1", port: await freePort() };
   const admin = { socketPath: join(dir, "admin.sock") };
-  const args = ["--apps", "--listen", `${listen.host}:${listen.port}`, "--admin", admin.socketPath, ...options];
-  const child = spawn(daysBinary(), args, { stdio: ["ignore", "inherit", "inherit"] });
+  const config = join(dir, "days.json");
+  await writeFile(config, JSON.stringify({ listen: `${listen.host}:${listen.port}`, admin: admin.socketPath, ...options }));
+  const child = spawn(daysBinary(), ["--apps", config], { stdio: ["ignore", "inherit", "inherit"] });
   const closed = new Promise((resolve) => child.on("close", resolve));
   // days binds the app port before the admin socket.
   await vi.waitFor(() => expect(existsSync(admin.socketPath)).toBe(true), { timeout: 10000 });
@@ -398,7 +399,7 @@ test("a days started on the deployments file serves what was deployed, as last d
   const app = await actorApp();
   const deployments = join(await mkdtemp(join(tmpdir(), "days-deployments-")), "deployments.json");
   {
-    await using days = await apps("--deployments", deployments);
+    await using days = await apps({ deployments });
     await days.deploy("a", { NAME: "one" });
     await days.deploy("a", { NAME: "two" });
     await days.deploy("b", { NAME: "beta" });
@@ -411,7 +412,7 @@ test("a days started on the deployments file serves what was deployed, as last d
   // It holds the apps' env, so only its owner reads it.
   expect((await stat(deployments)).mode & 0o777).toBe(0o600);
 
-  await using days = await apps("--deployments", deployments);
+  await using days = await apps({ deployments });
   // Requests sent before the apps load again wait for them.
   expect((await days.request("a", "/hello?id=x")).body).toBe("hello, two from x");
   expect(await value(days.request("c", "/add?by=1"))).toBe(3);
@@ -447,7 +448,7 @@ test("SIGTERM lets requests in flight and running actions finish, then days exit
 }, 20000);
 
 test("--drain-timeout bounds how long SIGTERM waits for requests in flight", async () => {
-  await using days = await apps("--drain-timeout", "0.3");
+  await using days = await apps({ drainTimeoutMs: 300 });
   await days.deploy("a", {});
   const slow = days.open("a", "/slow?ms=5000");
   slow.request.end();
@@ -514,6 +515,18 @@ test("an actor action that awaits what nothing settles fails, and its actor star
   expect(await value(days.request("c", "/stall?ms=10"))).toEqual({ count: 1004 });
 }, 20000);
 
+test("a config with an unknown key fails at start", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "days-config-"));
+  const config = join(dir, "days.json");
+  await writeFile(config, JSON.stringify({ listen: "127.0.0.1:0", admin: join(dir, "admin.sock"), drainTimeout: 3 }));
+  const child = spawn(daysBinary(), ["--apps", config], { stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => (stderr += chunk));
+  expect(await new Promise((resolve) => child.on("close", resolve))).not.toBe(0);
+  expect(stderr).toContain("unknown field `drainTimeout`");
+  await rm(dir, { recursive: true, force: true });
+});
+
 test("a deploy's limits must be known and above 0", async () => {
   await using days = await apps();
   expect((await days.deploy("a", {}, fixture, undefined, { heapMb: 0 })).status).toBe(400);
@@ -566,7 +579,7 @@ test("an app carries its deploy's outbound headers to their origin only, and the
     JSON.parse(((await value(days.request("a", `/fetch?to=${encodeURIComponent(to)}`))) as { body: string }).body) as unknown;
   const identity = (app: string) => [{ origin: own.origin, headers: { "x-app-id": app, "x-from": "days" } }];
   {
-    await using days = await apps("--deployments", deployments);
+    await using days = await apps({ deployments });
     const deployed = await call(days.admin, "PUT", "/apps/a", JSON.stringify({ dir: fixture, env: {}, outbound: identity("a") }));
     expect(deployed.status, deployed.body).toBe(200);
     // Over the app's own x-from header.
@@ -588,7 +601,7 @@ test("an app carries its deploy's outbound headers to their origin only, and the
     expect((await call(days.admin, "PUT", "/apps/b/outbound", "[]")).status).toBe(404);
   }
   // The deployments file keeps the renewed identity.
-  await using days = await apps("--deployments", deployments);
+  await using days = await apps({ deployments });
   expect(await seen(days, `${own.origin}/id`)).toEqual({ app: "a2", from: "days" });
 }, 20000);
 
@@ -657,7 +670,7 @@ test("days sends each request's spans and logs, its actors' and fetch calls' inc
   let echoed: string;
   try {
     {
-      await using days = await apps("--telemetry", `${origin}/telemetry`);
+      await using days = await apps({ telemetry: `${origin}/telemetry` });
       expect((await days.deploy("a", {}, app.dir, app.state)).status).toBe(200);
       const answer = await new Promise<Answer>((resolve, reject) => {
         const request = httpRequest({
