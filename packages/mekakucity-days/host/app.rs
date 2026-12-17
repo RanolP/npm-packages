@@ -25,6 +25,11 @@
 //!     An actor isolate that goes over is dropped and its running action fails; the actor starts again from its
 //!     last commit in a fresh isolate.
 //!
+//!   - `"outbound": [{"origin": "https://host:port", "headers": {...}}]` gives the app an identity: days adds those
+//!     headers to the app's requests to exactly that origin, over any the app set, and the app never sees them.
+//!     A redirect to another origin drops them. `PUT /apps/<name>/outbound` with the array replaces them in the
+//!     running version, without reloading it, and in the deployments file.
+//!
 //! On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on open ones, lets
 //! the requests in flight finish and the apps' actors finish their running actions, then exits. With
 //! `--drain-timeout SECONDS`, it exits after that long even if some have not finished; they are cut off as by a
@@ -46,6 +51,7 @@ use deno_core::{
 };
 use deno_error::JsErrorBox;
 use crate::limits::{Guard, Limits};
+use crate::outbound::{Identity, Outbound, origin_of};
 use extensions::Reply;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming};
@@ -158,26 +164,66 @@ impl extensions::BodySource for HttpBody {
     }
 }
 
-/// Sends an app's outbound `fetch` calls with reqwest. Each app thread has its own client, because a client's
-/// pooled connections belong to the tokio runtime that opened them.
-struct Http(reqwest::Client);
+/// Sends an app's outbound `fetch` calls with reqwest, carrying the app's identity. Each app thread has its own
+/// client, because a client's pooled connections belong to the tokio runtime that opened them.
+struct Http {
+    client: reqwest::Client,
+    identity: Identity,
+}
+
+/// The most redirects a request follows, as reqwest's default.
+const MAX_REDIRECTS: usize = 10;
 
 impl extensions::Fetcher for Http {
     fn fetch(
         &self,
         request: extensions::FetchRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<extensions::FetchResponse, String>>>> {
-        let client = self.0.clone();
+        use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
+        let client = self.client.clone();
+        let identity = self.identity.clone();
         Box::pin(async move {
-            let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|error| error.to_string())?;
-            let mut builder = client.request(method, &request.url);
+            let mut method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|error| error.to_string())?;
+            let mut url = reqwest::Url::parse(&request.url).map_err(|error| error.to_string())?;
+            let mut headers = HeaderMap::new();
             for (name, value) in &request.headers {
-                builder = builder.header(name, value);
+                let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| error.to_string())?;
+                headers.append(name, HeaderValue::from_str(value).map_err(|error| error.to_string())?);
             }
-            if let Some(body) = request.body {
-                builder = builder.body(body.to_vec());
-            }
-            let response = builder.send().await.map_err(describe)?;
+            let mut body = request.body.map(|body| body.to_vec());
+            // Redirects are followed here, not by reqwest, so each hop carries the identity of its own origin only.
+            let mut hops = 0;
+            let response = loop {
+                let mut sent = headers.clone();
+                for (name, value) in identity.headers_for(&url).iter().flatten() {
+                    sent.insert(name.clone(), value.clone());
+                }
+                let mut builder = client.request(method.clone(), url.clone()).headers(sent);
+                if let Some(body) = &body {
+                    builder = builder.body(body.clone());
+                }
+                let response = builder.send().await.map_err(describe)?;
+                let status = response.status().as_u16();
+                let next = response.headers().get(header::LOCATION).and_then(|location| location.to_str().ok()).and_then(|location| url.join(location).ok());
+                let Some(next) = next.filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308)) else { break response };
+                hops += 1;
+                if hops > MAX_REDIRECTS {
+                    return Err(format!("{} redirected more than {MAX_REDIRECTS} times", request.url));
+                }
+                if (status == 303 && method != reqwest::Method::HEAD) || (matches!(status, 301 | 302) && method == reqwest::Method::POST) {
+                    method = reqwest::Method::GET;
+                    body = None;
+                    headers.remove(header::CONTENT_TYPE);
+                    headers.remove(header::CONTENT_LENGTH);
+                }
+                // As browsers and reqwest do, credentials the app set do not follow it to another origin.
+                if origin_of(&next) != origin_of(&url) {
+                    for name in [header::AUTHORIZATION, header::COOKIE, header::PROXY_AUTHORIZATION] {
+                        headers.remove(name);
+                    }
+                }
+                url = next;
+            };
             let status = response.status();
             let headers = response
                 .headers()
@@ -326,7 +372,7 @@ impl extensions::ActorHost for AppActors {
 }
 
 /// Starts an isolate for the app in `dir` with `vars` as its `env`, and its actors when it has a `state` file.
-async fn load(dir: &Path, vars: &str, state: Option<&Path>, limits: Limits) -> Result<(JsRuntime, Guard), Box<dyn Error>> {
+async fn load(dir: &Path, vars: &str, state: Option<&Path>, limits: Limits, identity: Identity) -> Result<(JsRuntime, Guard), Box<dyn Error>> {
     let dir = std::fs::canonicalize(dir)?;
     let mut runtime = JsRuntime::try_new(RuntimeOptions {
         extensions: extensions::extensions(),
@@ -336,15 +382,24 @@ async fn load(dir: &Path, vars: &str, state: Option<&Path>, limits: Limits) -> R
         ..Default::default()
     })?;
     let guard = Guard::new(&mut runtime, limits);
-    match evaluate(&mut runtime, &guard, &dir, vars, state, limits).await {
+    match evaluate(&mut runtime, &guard, &dir, vars, state, limits, identity).await {
         Ok(()) => Ok((runtime, guard)),
         Err(error) => Err(guard.exceeded().map_or(error, |reason| format!("The app stopped: {reason}").into())),
     }
 }
 
 /// Boots the app isolate and evaluates the app's modules.
-async fn evaluate(runtime: &mut JsRuntime, guard: &Guard, dir: &Path, vars: &str, state: Option<&Path>, limits: Limits) -> Result<(), Box<dyn Error>> {
-    let http: extensions::SharedFetcher = Rc::new(Http(reqwest::Client::builder().build()?));
+async fn evaluate(
+    runtime: &mut JsRuntime,
+    guard: &Guard,
+    dir: &Path,
+    vars: &str,
+    state: Option<&Path>,
+    limits: Limits,
+    identity: Identity,
+) -> Result<(), Box<dyn Error>> {
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+    let http: extensions::SharedFetcher = Rc::new(Http { client, identity });
     runtime.op_state().borrow_mut().put(http);
     if let Some(state) = state {
         let bundle = dir.join("actors.js");
@@ -486,10 +541,11 @@ async fn serve(
     vars: String,
     state: Option<PathBuf>,
     limits: Limits,
+    identity: Identity,
     loaded: oneshot::Sender<Result<(), String>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
 ) -> Option<(String, Vec<Job>)> {
-    let (mut runtime, guard) = match load(&dir, &vars, state.as_deref(), limits).await {
+    let (mut runtime, guard) = match load(&dir, &vars, state.as_deref(), limits, identity).await {
         Ok(loaded_version) => {
             let _ = loaded.send(Ok(()));
             loaded_version
@@ -578,6 +634,7 @@ async fn serve(
 fn spawn(
     app: &str,
     spec: &Spec,
+    identity: Identity,
     loaded: oneshot::Sender<Result<(), String>>,
     alive: mpsc::Sender<()>,
     exceeded: impl FnOnce(Vec<Job>) + Send + 'static,
@@ -590,7 +647,7 @@ fn spawn(
         let _alive = alive;
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => {
-                if let Some((reason, unstarted)) = runtime.block_on(serve(dir, vars, state, limits, loaded, receiver)) {
+                if let Some((reason, unstarted)) = runtime.block_on(serve(dir, vars, state, limits, identity, loaded, receiver)) {
                     eprintln!("days: app {name:?} was stopped: {reason}");
                     exceeded(unstarted);
                 }
@@ -606,6 +663,7 @@ fn spawn(
 struct Version {
     generation: u64,
     jobs: mpsc::UnboundedSender<Job>,
+    identity: Identity,
 }
 
 /// What a deploy asks for, as the admin socket takes it and the deployments file keeps it.
@@ -618,6 +676,8 @@ struct Spec {
     state: Option<PathBuf>,
     #[serde(default)]
     limits: Limits,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    outbound: Vec<Outbound>,
 }
 
 /// Versions serving requests, versions still loading to replace them, and the deploys to restore after a restart.
@@ -822,8 +882,10 @@ fn deploy(apps: &Shared, app: String, spec: Spec) -> impl Future<Output = Result
                 let _ = stopped.send((name, generation, unstarted));
             }
         };
-        let jobs = spawn(&app, &spec, loaded, alive, exceeded).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-        let version = Version { generation, jobs };
+        let identity = Identity::new(&spec.outbound).map_err(|error| (StatusCode::BAD_REQUEST, format!("A deploy's outbound is invalid: {error}")))?;
+        let jobs = spawn(&app, &spec, identity.clone(), loaded, alive, exceeded)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        let version = Version { generation, jobs, identity: identity.clone() };
         // The live version keeps serving until this one loads. A first version, or one replacing a version that
         // stopped, queues requests.
         if apps.live.get(&app).is_some_and(|live| !live.jobs.is_closed()) {
@@ -831,17 +893,18 @@ fn deploy(apps: &Shared, app: String, spec: Spec) -> impl Future<Output = Result
         } else {
             apps.live.insert(app.clone(), version);
         }
-        Ok(generation)
+        Ok((generation, identity))
     })();
     let apps = apps.clone();
     async move {
-        let generation = registered?;
+        let (generation, identity) = registered?;
         let result = load.await.unwrap_or_else(|_| Err("the app thread stopped".to_owned()));
         let mut apps = apps.lock().expect("apps");
         let is = |versions: &HashMap<String, Version>| versions.get(&app).is_some_and(|version| version.generation == generation);
         let (is_loading, is_live) = (is(&apps.loading), is(&apps.live));
         let keep = |apps: &mut Apps, app: String| {
-            apps.specs.insert(app, spec);
+            // `PUT /apps/<name>/outbound` may have changed the identity while the version loaded.
+            apps.specs.insert(app, Spec { outbound: identity.outbound(), ..spec });
             apps.save();
         };
         match result {
@@ -898,10 +961,52 @@ async fn deploy_request(apps: &Shared, app: String, body: Incoming) -> Response<
             Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("A deploy's limits are invalid: {error}") })),
         },
     };
-    match deploy(apps, app, Spec { dir: PathBuf::from(dir), env, state, limits }).await {
+    let outbound = match parse_outbound(spec.get("outbound").cloned().unwrap_or(Value::Null)) {
+        Ok(outbound) => outbound,
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": error })),
+    };
+    match deploy(apps, app, Spec { dir: PathBuf::from(dir), env, state, limits, outbound }).await {
         Ok(()) => json_response(StatusCode::OK, json!({ "deployed": true })),
         Err((status, message)) => json_response(status, json!({ "error": message })),
     }
+}
+
+/// A deploy's `outbound`, checked as the identity it makes.
+fn parse_outbound(value: Value) -> Result<Vec<Outbound>, String> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let outbound = serde_json::from_value::<Vec<Outbound>>(value).map_err(|error| format!("A deploy's outbound is invalid: {error}"))?;
+    Identity::new(&outbound).map_err(|error| format!("A deploy's outbound is invalid: {error}"))?;
+    Ok(outbound)
+}
+
+/// `PUT /apps/<name>/outbound`: replaces the app's identity in the versions running or loading, without reloading
+/// them, and in the deployments file.
+async fn outbound_request(apps: &Shared, app: &str, body: Incoming) -> Response<AppBody> {
+    let body = match body.collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": error.to_string() })),
+    };
+    let outbound = match serde_json::from_slice::<Value>(&body).map_err(|error| format!("Not JSON: {error}")).and_then(parse_outbound) {
+        Ok(outbound) => outbound,
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": error })),
+    };
+    let mut guard = apps.lock().expect("apps");
+    let apps = &mut *guard;
+    let versions: Vec<&Version> = apps.live.get(app).into_iter().chain(apps.loading.get(app)).collect();
+    if versions.is_empty() {
+        return json_response(StatusCode::NOT_FOUND, json!({ "error": format!("No app {app:?} is deployed") }));
+    }
+    for version in versions {
+        // Checked above, so it cannot fail.
+        let _ = version.identity.set(&outbound);
+    }
+    if let Some(spec) = apps.specs.get_mut(app) {
+        spec.outbound = outbound;
+        apps.save();
+    }
+    json_response(StatusCode::OK, json!({ "updated": true }))
 }
 
 /// The admin socket.
@@ -915,6 +1020,7 @@ async fn admin(apps: Shared, request: Request<Incoming>) -> Result<Response<AppB
             names.sort();
             json_response(StatusCode::OK, json!({ "apps": names }))
         }
+        (Method::PUT, ["apps", name, "outbound"]) => outbound_request(&apps, name, request.into_body()).await,
         (Method::PUT, ["apps", name]) if !name.is_empty() => deploy_request(&apps, (*name).to_owned(), request.into_body()).await,
         (Method::DELETE, ["apps", name]) => {
             let existed = {
