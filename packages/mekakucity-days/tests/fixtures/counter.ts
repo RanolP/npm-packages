@@ -39,6 +39,7 @@ export class Counter extends Actor<Counter, { start: number }> {
   /** The body `url` answers, fetched from the actor's isolate. */
   @action
   async fetch(url: string): Promise<string> {
+    console.log("fetching", url);
     return (await fetch(url, { headers: { "x-from": "actor" } })).text();
   }
 

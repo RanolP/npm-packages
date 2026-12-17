@@ -42,9 +42,12 @@ import {
 } from "@mekakucity/actors/runtime";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { decode, encode, errorClassesOf, type Encoded } from "../codec.js";
-import type { ActorView, CallReply, DoneLine, HostRequest, InvokeBody, InvokeLine, StateData } from "../protocol.js";
+import type { ActorView, CallReply, DoneLine, HostRequest, InvokeBody, InvokeLine, StateData, TraceContext } from "../protocol.js";
 
 declare const Deno: { readonly core: { readonly ops: { op_actor_request(body: string): Promise<string> } } };
+/** The isolate's spans, from host/app/globals.js. */
+const trace = (): { run<Result>(context: TraceContext, callback: () => Result): Result } =>
+  (globalThis as unknown as { __daysApp: { trace: ReturnType<typeof trace> } }).__daysApp.trace;
 
 const errorClasses = errorClassesOf(Actors);
 
@@ -353,7 +356,11 @@ const run = async (actor: string, body: InvokeBody): Promise<unknown> => {
   if (body.init) runtime = new IsolateActorRuntime(body.type, actor, body.init.input, body.init.snapshot, body.init.version);
   // A fresh isolate, after the actor's last one went over its limits: the runtime loads the actor again.
   if (!runtime) throw Object.assign(new ActorRuntimeError(`Actor ${actor} is not loaded in its isolate`), { isolateLost: "unstarted" });
-  return body.action === undefined ? runtime.state() : runtime.invoke(body.action, body.args ?? [], body.carried, body.origin, body.timer);
+  if (body.action === undefined) return runtime.state();
+  const { action, args = [], carried, origin, timer } = body;
+  const invoke = () => runtime!.invoke(action, args, carried, origin, timer);
+  // Its console lines and fetch calls go under the action's span.
+  return body.trace ? trace().run(body.trace, invoke) : invoke();
 };
 
 const handle = async (text: string): Promise<string> => {
