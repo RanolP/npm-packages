@@ -16,9 +16,12 @@
 //!   - `DELETE /apps/<name>` removes the app; requests in flight finish.
 //!   - `GET /apps` lists the deployed apps.
 //!
-//!   - With `"limits": {"heapMb": N, "blockMs": N}`, the app's isolates, its actors' included, may use at most N MiB
-//!     of V8 heap and run JavaScript for at most N ms without awaiting. An app isolate that goes over is dropped,
+//!   - `"limits": {"heapMb": N, "blockMs": N}` lets the app's isolates, its actors' included, use at most N MiB of
+//!     V8 heap and run JavaScript for at most N ms without awaiting. They default to Workers' 128 MiB and 30 s;
+//!     `null` turns one off. An app isolate that goes over is dropped,
 //!     its requests in flight fail, and a fresh version of the same deploy replaces it; requests wait for that one.
+//!     A version that stops again within a minute of the last stop starts after a delay that doubles from 1 s up
+//!     to 60 s; requests meanwhile get 503 with `Retry-After`.
 //!     An actor isolate that goes over is dropped and its running action fails; the actor starts again from its
 //!     last commit in a fresh isolate.
 //!
@@ -613,7 +616,7 @@ struct Spec {
     env: serde_json::Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Limits::is_none")]
+    #[serde(default)]
     limits: Limits,
 }
 
@@ -631,6 +634,40 @@ struct Apps {
     /// Takes the app and generation of a version that went over its limits and stopped, and the requests it had not
     /// started.
     stopped: Option<mpsc::UnboundedSender<(String, u64, Vec<Job>)>>,
+    /// The recent stops of each app, for the delay before its next version starts.
+    stops: HashMap<String, Stops>,
+}
+
+/// An app's versions that went over their limits in a row, each within `STOPS_FORGOTTEN` of the one before.
+struct Stops {
+    count: u32,
+    last: std::time::Instant,
+    /// When the next version starts.
+    until: std::time::Instant,
+}
+
+/// A stop this long after the one before starts a new row.
+const STOPS_FORGOTTEN: Duration = Duration::from_secs(60);
+/// The delay after the second stop in a row; it doubles with each further one, up to `RESTART_DELAY_MAX`.
+const RESTART_DELAY: Duration = Duration::from_secs(1);
+const RESTART_DELAY_MAX: Duration = Duration::from_secs(60);
+
+impl Stops {
+    /// Counts a stop now, and answers how long to wait before starting the next version: no time after the first
+    /// stop in a row.
+    fn count(&mut self, now: std::time::Instant) -> Duration {
+        if now.duration_since(self.last) > STOPS_FORGOTTEN {
+            self.count = 0;
+        }
+        self.count += 1;
+        self.last = now;
+        let delay = match self.count {
+            1 => Duration::ZERO,
+            n => RESTART_DELAY.saturating_mul(1 << (n - 2).min(16)).min(RESTART_DELAY_MAX),
+        };
+        self.until = now + delay;
+        delay
+    }
 }
 
 impl Apps {
@@ -736,6 +773,13 @@ async fn handle(apps: Shared, request: Request<Incoming>) -> Result<Response<App
             Ok(()) => break,
             // The version went over its limits and stopped taking requests; its replacement registers shortly.
             Err(mpsc::error::SendError(unsent)) => {
+                let restarting = apps.lock().expect("apps").stops.get(&app).map(|stops| stops.until);
+                if let Some(until) = restarting.filter(|until| *until > std::time::Instant::now()) {
+                    let mut answer = text(StatusCode::SERVICE_UNAVAILABLE, format!("App {app:?} is restarting\n"));
+                    let seconds = until.saturating_duration_since(std::time::Instant::now()).as_secs_f64().ceil() as u64;
+                    answer.headers_mut().insert(hyper::header::RETRY_AFTER, hyper::header::HeaderValue::from(seconds.max(1)));
+                    return Ok(answer);
+                }
                 if waiting.elapsed() > REPLACEMENT_WAIT {
                     return Ok(text(StatusCode::SERVICE_UNAVAILABLE, format!("App {app:?} is restarting\n")));
                 }
@@ -876,6 +920,7 @@ async fn admin(apps: Shared, request: Request<Incoming>) -> Result<Response<AppB
             let existed = {
                 let mut apps = apps.lock().expect("apps");
                 let existed = apps.live.remove(*name).is_some() | apps.loading.remove(*name).is_some();
+                apps.stops.remove(*name);
                 if apps.specs.remove(*name).is_some() {
                     apps.save();
                 }
@@ -921,20 +966,41 @@ where
 /// unless another deploy or a remove replaced that one meanwhile. The requests that version had not started go
 /// to whichever version serves the app then.
 fn replace_stopped(apps: &Shared, app: String, generation: u64, unstarted: Vec<Job>) {
-    let spec = {
-        let apps = apps.lock().expect("apps");
-        let current = apps.live.get(&app).is_some_and(|live| live.generation == generation) && !apps.loading.contains_key(&app);
-        apps.specs.get(&app).filter(|_| current).cloned()
+    // A deploy or a remove may replace the version that stopped.
+    fn is_current(apps: &Apps, app: &str, generation: u64) -> bool {
+        apps.live.get(app).is_some_and(|live| live.generation == generation) && !apps.loading.contains_key(app)
+    }
+    let (spec, delay) = {
+        let mut guard = apps.lock().expect("apps");
+        let apps = &mut *guard;
+        let Some(spec) = apps.specs.get(&app).filter(|_| is_current(apps, &app, generation)).cloned() else { return };
+        let now = std::time::Instant::now();
+        let stops = apps.stops.entry(app.clone()).or_insert(Stops { count: 0, last: now, until: now });
+        (spec, stops.count(now))
     };
-    if let Some(spec) = spec {
-        let loading = deploy(apps, app.clone(), spec);
-        let name = app.clone();
+    if !delay.is_zero() {
+        eprintln!("days: app {app:?} stopped again; its next version starts in {} s", delay.as_secs_f64());
+        // Dropping the requests it had not started answers them with an error.
+        drop(unstarted);
+        let apps = apps.clone();
         tokio::spawn(async move {
-            if let Err((_, message)) = loading.await {
-                eprintln!("days: could not start {name:?} again: {message}");
+            tokio::time::sleep(delay).await;
+            let spec = Some(spec).filter(|_| is_current(&apps.lock().expect("apps"), &app, generation));
+            if let Some(spec) = spec
+                && let Err((_, message)) = deploy(&apps, app.clone(), spec).await
+            {
+                eprintln!("days: could not start {app:?} again: {message}");
             }
         });
+        return;
     }
+    let loading = deploy(apps, app.clone(), spec);
+    let name = app.clone();
+    tokio::spawn(async move {
+        if let Err((_, message)) = loading.await {
+            eprintln!("days: could not start {name:?} again: {message}");
+        }
+    });
     // Dropping a request the app cannot take answers it with an error.
     if let Ok(jobs) = route(apps, &app) {
         for job in unstarted {

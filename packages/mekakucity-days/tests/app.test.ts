@@ -469,3 +469,23 @@ test("a deploy's limits must be known and above 0", async () => {
   expect((await days.deploy("a", {}, fixture, undefined, { heapMb: 0 })).status).toBe(400);
   expect((await days.deploy("a", {}, fixture, undefined, { memoryMb: 64 })).status).toBe(400);
 });
+
+test("an app without limits gets Workers' 128 MiB heap, instead of taking days down", async () => {
+  await using days = await apps();
+  await days.deploy("a", { NAME: "alpha" });
+  expect((await days.request("a", "/hog")).status).toBe(500);
+  expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1");
+}, 20000);
+
+test("an app that keeps going over its limits starts again after a delay, answering 503 meanwhile", async () => {
+  await using days = await apps();
+  await days.deploy("a", { NAME: "alpha" }, fixture, undefined, { blockMs: 100 });
+  // The first stop starts the next version at once.
+  expect((await days.request("a", "/spin?ms=5000")).status).toBe(500);
+  expect((await days.request("a", "/spin?ms=5000")).status).toBe(500);
+  // The second stop in a row waits a second.
+  const waiting = await days.request("a", "/hello");
+  expect(waiting).toMatchObject({ status: 503, body: 'App "a" is restarting\n' });
+  expect(waiting.headers["retry-after"]).toBe("1");
+  await vi.waitFor(async () => expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1"), { timeout: 5000 });
+}, 20000);

@@ -7,22 +7,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// A deploy's `limits`. A limit that is not given does not apply.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+/// A deploy's `limits`. A limit it leaves out is the Workers one: 128 MiB of memory per isolate, and 30 s, the
+/// default CPU time per request, of JavaScript at once. `null` turns a limit off.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
     /// The most V8 heap the isolate may use, in MiB.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "workers_heap_mb")]
     pub heap_mb: Option<u64>,
     /// The longest the isolate's JavaScript may run at once without awaiting, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "workers_block_ms")]
     pub block_ms: Option<u64>,
 }
 
-impl Limits {
-    pub fn is_none(&self) -> bool {
-        *self == Limits::default()
+fn workers_heap_mb() -> Option<u64> {
+    Some(128)
+}
+
+fn workers_block_ms() -> Option<u64> {
+    Some(30_000)
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { heap_mb: workers_heap_mb(), block_ms: workers_block_ms() }
     }
+}
+
+impl Limits {
+    /// No limits, for the actor isolates of tests.
+    pub const NONE: Limits = Limits { heap_mb: None, block_ms: None };
 
     pub fn check(&self) -> Result<(), String> {
         if self.heap_mb == Some(0) || self.block_ms == Some(0) {

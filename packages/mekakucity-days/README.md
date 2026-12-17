@@ -111,10 +111,11 @@ The admin socket, readable only by its owner, manages apps:
 - A deploy loads `<dir>/index.js` and serves `<dir>/assets` as `ASSETS`. Requests sent before an app's first deploy loads wait for it.
 - A redeploy keeps the running version serving until the new one loads. When the new one fails to load, the old one stays.
 - A remove lets requests in flight finish.
-- `"limits": {"heapMb": 128, "blockMs": 50}` holds every isolate of the app, its actors' included, to at most `heapMb` MiB of V8 heap and to running JavaScript for at most `blockMs` ms without awaiting. Without `limits`, neither applies.
+- `"limits": {"heapMb": 128, "blockMs": 30000}` holds every isolate of the app, its actors' included, to at most `heapMb` MiB of V8 heap and to running JavaScript for at most `blockMs` ms without awaiting. A limit left out is the Workers one, as shown; `null` turns it off.
   - An app isolate that goes over is dropped and its requests in flight fail: before their head with 500, after it with a body cut short. A fresh version of the same deploy replaces it, and later requests wait for that one.
+  - A version that stops again within a minute of the last stop starts after a delay: 1 s, doubling with each further stop up to 60 s. Requests meanwhile get 503 with `Retry-After`.
   - An actor isolate that goes over is dropped and its running action fails with `ActorRuntimeError`. The actor starts again in a fresh isolate from its last commit.
-  - `blockMs` bounds one run of JavaScript, not a request's total CPU time: a handler that awaits between steps can run longer.
+  - `blockMs` bounds one run of JavaScript, not a request's total CPU time as on Workers: a handler that awaits between steps can run longer. `heapMb` counts the V8 heap, not WebAssembly memory.
 
 On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on connections already open. It lets the requests in flight finish and the apps' actors finish their running actions, then exits. A response that never ends holds the exit until the supervisor kills days, as `docker stop` does after its timeout; `--drain-timeout <seconds>` makes days exit after that long instead, cutting off what is still running. Committed actor state stays, and an action that did not finish runs again after the next start.
 

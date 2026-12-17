@@ -318,7 +318,7 @@ struct Actors {
 
 impl Actors {
     fn start(bundle: &str, output: Output) -> Result<Self, Box<dyn Error>> {
-        Self::from(start_for(bundle)?, output, Limits::default())
+        Self::from(start_for(bundle)?, output, Limits::NONE)
     }
 
     /// Actor isolates that evaluate `bundle` instead of starting from its snapshot, each held to `limits`.
