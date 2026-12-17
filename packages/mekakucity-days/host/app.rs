@@ -17,7 +17,9 @@
 //!   - `GET /apps` lists the deployed apps.
 //!
 //! On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on open ones, lets
-//! the requests in flight finish and the apps' actors finish their running actions, then exits.
+//! the requests in flight finish and the apps' actors finish their running actions, then exits. With
+//! `--drain-timeout SECONDS`, it exits after that long even if some have not finished; they are cut off as by a
+//! kill.
 //!
 //! With `--deployments FILE`, days keeps every deploy that loaded, and not removed since, in FILE (mode 0600, since
 //! it holds the apps' `env`). A days started on the same FILE deploys them again: requests wait for them as for a
@@ -819,7 +821,49 @@ fn restore(path: &Path) -> Result<std::collections::BTreeMap<String, Spec>, Box<
     }
 }
 
-pub async fn run(listen: &str, admin_path: &str, deployments: Option<&str>) -> Result<(), Box<dyn Error>> {
+/// The options of `days --apps`.
+pub struct Options {
+    listen: String,
+    admin: String,
+    deployments: Option<String>,
+    drain_timeout: Option<Duration>,
+}
+
+impl Options {
+    pub const USAGE: &str = "--listen <app.sock> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>]";
+
+    pub fn parse(args: &[&str]) -> Result<Self, Box<dyn Error>> {
+        let usage = || format!("usage: days --apps {}", Self::USAGE);
+        let (mut listen, mut admin, mut deployments, mut drain_timeout) = (None, None, None, None);
+        for pair in args.chunks(2) {
+            let [flag, value] = pair else { return Err(usage().into()) };
+            let slot = match *flag {
+                "--listen" => &mut listen,
+                "--admin" => &mut admin,
+                "--deployments" => &mut deployments,
+                "--drain-timeout" => &mut drain_timeout,
+                _ => return Err(usage().into()),
+            };
+            if slot.replace((*value).to_owned()).is_some() {
+                return Err(format!("{flag} is given twice").into());
+            }
+        }
+        let drain_timeout = drain_timeout
+            .map(|seconds| {
+                seconds
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                    .ok_or_else(|| format!("--drain-timeout takes seconds, not {seconds:?}"))
+            })
+            .transpose()?;
+        Ok(Options { listen: listen.ok_or_else(usage)?, admin: admin.ok_or_else(usage)?, deployments, drain_timeout })
+    }
+}
+
+pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
+    let Options { listen, admin: admin_path, deployments, drain_timeout } = options;
+    let (listen, admin_path, deployments) = (listen.as_str(), admin_path.as_str(), deployments.as_deref());
     let apps: Shared = Arc::default();
     let (alive, mut finished) = mpsc::channel::<()>(1);
     apps.lock().expect("apps").alive = Some(alive);
@@ -862,7 +906,16 @@ pub async fn run(listen: &str, admin_path: &str, deployments: Option<&str>) -> R
         apps.loading.clear();
     }
     // Connections keep running on this runtime meanwhile, so responses still stream to their clients.
-    while finished.recv().await.is_some() {}
+    let drained = async { while finished.recv().await.is_some() {} };
+    match drain_timeout {
+        None => drained.await,
+        Some(limit) => {
+            if tokio::time::timeout(limit, drained).await.is_err() {
+                // Returning ends the process, and with it the app threads still running.
+                eprintln!("days: requests or actor actions were still running after the {}s drain timeout", limit.as_secs_f64());
+            }
+        }
+    }
     let _ = std::fs::remove_file(listen);
     let _ = std::fs::remove_file(admin_path);
     Ok(())
