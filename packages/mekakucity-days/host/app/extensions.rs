@@ -257,6 +257,31 @@ fn op_app_actors_close(state: &mut OpState) -> Result<(), JsErrorBox> {
     Ok(())
 }
 
+/// Where an isolate's spans and logs go: one JSON object per record, each tagged with the app and the node. The host
+/// puts one in the state of every isolate when days runs with `--telemetry`.
+#[derive(Clone)]
+pub struct Telemetry {
+    /// `"app":...,"node":...`, the fields every record starts with.
+    pub tags: Arc<str>,
+    pub records: tokio::sync::mpsc::Sender<String>,
+}
+
+/// Sends a span or log record, a JSON object, unless the telemetry queue is full or days runs without telemetry.
+#[op2(fast)]
+fn op_telemetry(state: &mut OpState, #[string] record: &str) {
+    let Some(telemetry) = state.try_borrow::<Telemetry>() else { return };
+    let Some(fields) = record.strip_prefix('{') else { return };
+    let comma = if fields.starts_with('}') { "" } else { "," };
+    // A full queue drops the record: telemetry never slows an app down or grows without bound.
+    let _ = telemetry.records.try_send(format!("{{{}{comma}{fields}", telemetry.tags));
+}
+
+/// Whether the isolate's spans and logs go anywhere.
+#[op2(fast)]
+fn op_telemetry_enabled(state: &mut OpState) -> bool {
+    state.has::<Telemetry>()
+}
+
 /// What an actor isolate asks its runtime while one of its actions runs. The host puts one in the state of every
 /// actor isolate; app isolates have none.
 pub trait ActorLink {
@@ -310,6 +335,8 @@ deno_core::extension!(
         op_app_actors_receive,
         op_app_actors_close,
         op_actor_request,
+        op_telemetry,
+        op_telemetry_enabled,
     ],
     js = [dir "host/app", "globals.js"],
     state = |state| {

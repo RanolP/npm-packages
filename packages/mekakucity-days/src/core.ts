@@ -9,7 +9,7 @@ import {
 } from "@mekakucity/actors";
 import { cloneOrThrow, isTimer } from "@mekakucity/actors/runtime";
 import type { HostRequestHandler } from "./link.js";
-import type { ActorView, CallReply, HostRequest, InvokeBody, StateData } from "./protocol.js";
+import type { ActorView, CallReply, HostRequest, InvokeBody, StateData, TraceContext } from "./protocol.js";
 import type { DaysStore, Detached, StoredActor, StoredTimer } from "./store.js";
 
 /** The isolates the actors run in. */
@@ -29,12 +29,27 @@ export interface Root {
   readonly committed: number[];
 }
 
-/** Where a call chain started, for the callee's ActorContextProvider. */
+/** Where a call chain started, for the callee's ActorContextProvider, and the span its next call goes under. */
 interface Chain {
   readonly actors: ReadonlySet<string>;
   readonly carried: unknown;
   readonly origin: ActorDescriptor | undefined;
+  readonly trace?: TraceContext | undefined;
 }
+
+/** The spans of an app isolate of `days --apps` (`__daysApp.trace`); elsewhere there are none. */
+interface Tracer {
+  readonly enabled: boolean;
+  now(): number;
+  current(): TraceContext | undefined;
+  start(name: string, kind: number, fields: Record<string, unknown>, parent: TraceContext | undefined):
+    (TraceContext & { end(result: Record<string, unknown>): void }) | null;
+}
+
+const tracer = (): Tracer | undefined => (globalThis as { __daysApp?: { trace?: Tracer } }).__daysApp?.trace;
+
+/** OpenTelemetry's SpanKind.SERVER, which celld gives a Durable Object call too. */
+const SERVER = 2;
 
 /** The action an actor is running. Its messages reach the root only if it commits. */
 interface Frame {
@@ -116,7 +131,7 @@ export class DaysCore {
 
   /** Runs one action of `target` for code outside any actor, as part of `root`. */
   call(root: Root, carried: unknown, target: ActorDescriptor, action: string, args: readonly unknown[]): Promise<CallReply> {
-    return this.#call(root, { actors: new Set(), carried, origin: undefined }, target, action, args);
+    return this.#call(root, { actors: new Set(), carried, origin: undefined, trace: tracer()?.current() }, target, action, args);
   }
 
   /** Switches to a copy of the committed state. One fork at a time; `drop()` returns to the state before it. */
@@ -190,18 +205,27 @@ export class DaysCore {
       return Promise.reject(error);
     }
     if (chain.actors.has(target.id)) return Promise.reject(new ActorReentrancyError(target.id));
+    const spans = tracer()?.enabled ? tracer() : undefined;
+    const queued = spans?.now() ?? 0;
     return this.#enqueue(target.id, async () => {
       const stored = this.#stored(target);
-      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]) }, delivers, outbox: [] };
+      // The action's span, with the time it waited in the mailbox; calls it makes go under it.
+      const span = spans?.start(`${target.type}.${action}`, SERVER, { cell: target.id, queue_wait_us: spans.now() - queued }, chain.trace) ?? null;
+      const trace = span ? { traceId: span.traceId, spanId: span.spanId } : chain.trace;
+      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, delivers, outbox: [] };
       this.#frames.set(target.id, frame);
       try {
         const { carried, origin } = chain;
         // The action's last commit stored or dropped the messages it sent.
         const value = await this.#invoke(target.id, stored, {
-          type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }),
+          type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),
         });
+        span?.end({});
         const after = this.#stored(target);
         return { value, version: after.version, snapshot: after.snapshot };
+      } catch (error) {
+        span?.end({ ok: false, error: String((error as Error | null)?.message ?? error) });
+        throw error;
       } finally {
         this.#frames.delete(target.id);
       }

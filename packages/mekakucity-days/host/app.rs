@@ -388,6 +388,7 @@ async fn load(
     limits: Limits,
     isolates: crate::Isolates,
     identity: Identity,
+    telemetry: Option<extensions::Telemetry>,
 ) -> Result<(JsRuntime, Guard), Box<dyn Error>> {
     let dir = std::fs::canonicalize(dir)?;
     let mut runtime = JsRuntime::try_new(RuntimeOptions {
@@ -398,7 +399,7 @@ async fn load(
         ..Default::default()
     })?;
     let guard = Guard::new(&mut runtime, limits);
-    match evaluate(&mut runtime, &guard, &dir, vars, state, limits, isolates, identity).await {
+    match evaluate(&mut runtime, &guard, &dir, vars, state, limits, isolates, identity, telemetry).await {
         Ok(()) => Ok((runtime, guard)),
         Err(error) => Err(guard.exceeded().map_or(error, |reason| format!("The app stopped: {reason}").into())),
     }
@@ -414,9 +415,13 @@ async fn evaluate(
     limits: Limits,
     isolates: crate::Isolates,
     identity: Identity,
+    telemetry: Option<extensions::Telemetry>,
 ) -> Result<(), Box<dyn Error>> {
-    let boot = crate::Boot { vars: vars.to_owned(), assets: Some(dir.join("assets")), identity };
+    let boot = crate::Boot { vars: vars.to_owned(), assets: Some(dir.join("assets")), identity, telemetry };
     runtime.op_state().borrow_mut().put(fetcher(boot.identity.clone())?);
+    if let Some(telemetry) = &boot.telemetry {
+        runtime.op_state().borrow_mut().put(telemetry.clone());
+    }
     if let Some(state) = state {
         let bundle = dir.join("actors.js");
         if !bundle.is_file() {
@@ -559,10 +564,11 @@ async fn serve(
     limits: Limits,
     isolates: crate::Isolates,
     identity: Identity,
+    telemetry: Option<extensions::Telemetry>,
     loaded: oneshot::Sender<Result<(), String>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
 ) -> Option<(String, Vec<Job>)> {
-    let (mut runtime, guard) = match load(&dir, &vars, state.as_deref(), limits, isolates, identity).await {
+    let (mut runtime, guard) = match load(&dir, &vars, state.as_deref(), limits, isolates, identity, telemetry).await {
         Ok(loaded_version) => {
             let _ = loaded.send(Ok(()));
             loaded_version
@@ -652,6 +658,7 @@ fn spawn(
     app: &str,
     spec: &Spec,
     identity: Identity,
+    telemetry: Option<extensions::Telemetry>,
     loaded: oneshot::Sender<Result<(), String>>,
     alive: mpsc::Sender<()>,
     exceeded: impl FnOnce(Vec<Job>) + Send + 'static,
@@ -665,7 +672,7 @@ fn spawn(
         let _alive = alive;
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => {
-                if let Some((reason, unstarted)) = runtime.block_on(serve(dir, vars, state, limits, isolates, identity, loaded, receiver)) {
+                if let Some((reason, unstarted)) = runtime.block_on(serve(dir, vars, state, limits, isolates, identity, telemetry, loaded, receiver)) {
                     eprintln!("days: app {name:?} was stopped: {reason}");
                     exceeded(unstarted);
                 }
@@ -716,6 +723,8 @@ struct Apps {
     stopped: Option<mpsc::UnboundedSender<(String, u64, Vec<Job>)>>,
     /// The recent stops of each app, for the delay before its next version starts.
     stops: HashMap<String, Stops>,
+    /// Where the isolates' spans and logs go, and this node's name, with `--telemetry`.
+    telemetry: Option<(mpsc::Sender<String>, String)>,
 }
 
 /// An app's versions that went over their limits in a row, each within `STOPS_FORGOTTEN` of the one before.
@@ -903,7 +912,11 @@ fn deploy(apps: &Shared, app: String, spec: Spec) -> impl Future<Output = Result
             }
         };
         let identity = Identity::new(&spec.outbound).map_err(|error| (StatusCode::BAD_REQUEST, format!("A deploy's outbound is invalid: {error}")))?;
-        let jobs = spawn(&app, &spec, identity.clone(), loaded, alive, exceeded)
+        let telemetry = apps.telemetry.as_ref().map(|(records, node)| extensions::Telemetry {
+            tags: Arc::from(format!("\"app\":{},\"node\":{}", json!(app), json!(node))),
+            records: records.clone(),
+        });
+        let jobs = spawn(&app, &spec, identity.clone(), telemetry, loaded, alive, exceeded)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         let version = Version { generation, jobs, identity: identity.clone() };
         // The live version keeps serving until this one loads. A first version, or one replacing a version that
@@ -1161,14 +1174,15 @@ pub struct Options {
     admin: String,
     deployments: Option<String>,
     drain_timeout: Option<Duration>,
+    telemetry: Option<String>,
 }
 
 impl Options {
-    pub const USAGE: &str = "--listen <app.sock> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>]";
+    pub const USAGE: &str = "--listen <app.sock> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>] [--telemetry <url>]";
 
     pub fn parse(args: &[&str]) -> Result<Self, Box<dyn Error>> {
         let usage = || format!("usage: days --apps {}", Self::USAGE);
-        let (mut listen, mut admin, mut deployments, mut drain_timeout) = (None, None, None, None);
+        let (mut listen, mut admin, mut deployments, mut drain_timeout, mut telemetry) = (None, None, None, None, None);
         for pair in args.chunks(2) {
             let [flag, value] = pair else { return Err(usage().into()) };
             let slot = match *flag {
@@ -1176,6 +1190,7 @@ impl Options {
                 "--admin" => &mut admin,
                 "--deployments" => &mut deployments,
                 "--drain-timeout" => &mut drain_timeout,
+                "--telemetry" => &mut telemetry,
                 _ => return Err(usage().into()),
             };
             if slot.replace((*value).to_owned()).is_some() {
@@ -1191,12 +1206,12 @@ impl Options {
                     .ok_or_else(|| format!("--drain-timeout takes seconds, not {seconds:?}"))
             })
             .transpose()?;
-        Ok(Options { listen: listen.ok_or_else(usage)?, admin: admin.ok_or_else(usage)?, deployments, drain_timeout })
+        Ok(Options { listen: listen.ok_or_else(usage)?, admin: admin.ok_or_else(usage)?, deployments, drain_timeout, telemetry })
     }
 }
 
 pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
-    let Options { listen, admin: admin_path, deployments, drain_timeout } = options;
+    let Options { listen, admin: admin_path, deployments, drain_timeout, telemetry } = options;
     let (listen, admin_path, deployments) = (listen.as_str(), admin_path.as_str(), deployments.as_deref());
     let apps: Shared = Arc::default();
     let (alive, mut finished) = mpsc::channel::<()>(1);
@@ -1206,6 +1221,11 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         apps.alive = Some(alive);
         apps.stopped = Some(stopped);
     }
+    let shipping = telemetry.map(|url| {
+        let (records, queued) = mpsc::channel(TELEMETRY_QUEUE);
+        apps.lock().expect("apps").telemetry = Some((records, node_name()));
+        tokio::spawn(ship(url, queued))
+    });
     if let Some(path) = deployments {
         let path = PathBuf::from(path);
         let kept = restore(&path)?;
@@ -1256,7 +1276,63 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    // The isolates' senders went with their threads; this one is the last. What is queued still goes out.
+    apps.lock().expect("apps").telemetry = None;
+    if let Some(shipping) = shipping
+        && tokio::time::timeout(Duration::from_secs(5), shipping).await.is_err()
+    {
+        eprintln!("days: telemetry still queued after 5 s was dropped");
+    }
     let _ = std::fs::remove_file(listen);
     let _ = std::fs::remove_file(admin_path);
     Ok(())
+}
+
+/// Spans and logs waiting to be sent. Past this many, new ones are dropped.
+const TELEMETRY_QUEUE: usize = 16_384;
+/// The most records one batch carries, and the longest a record waits for its batch.
+const TELEMETRY_BATCH: usize = 1_000;
+const TELEMETRY_FLUSH: Duration = Duration::from_secs(1);
+
+/// This machine's name, which each record carries as its `node`.
+fn node_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "days".to_owned())
+}
+
+/// POSTs the records, one JSON object per line, to `url` in batches, until every sender is gone. A batch that fails
+/// is dropped: a collector such as Vector buffers on disk, days does not.
+async fn ship(url: String, mut records: mpsc::Receiver<String>) {
+    let client = reqwest::Client::new();
+    let mut open = true;
+    while open {
+        let Some(first) = records.recv().await else { break };
+        let mut batch = first + "\n";
+        let mut count = 1;
+        let deadline = tokio::time::Instant::now() + TELEMETRY_FLUSH;
+        while count < TELEMETRY_BATCH {
+            match tokio::time::timeout_at(deadline, records.recv()).await {
+                Ok(Some(record)) => {
+                    batch.push_str(&record);
+                    batch.push('\n');
+                    count += 1;
+                }
+                Ok(None) => {
+                    open = false;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let sent = client.post(&url).header(hyper::header::CONTENT_TYPE, "application/x-ndjson").body(batch).send().await;
+        match sent.map(|response| response.status()) {
+            Ok(status) if status.is_success() => {}
+            Ok(status) => eprintln!("days: the telemetry collector answered {status}; {count} records were dropped"),
+            Err(error) => eprintln!("days: could not send telemetry: {}; {count} records were dropped", describe(error)),
+        }
+    }
 }

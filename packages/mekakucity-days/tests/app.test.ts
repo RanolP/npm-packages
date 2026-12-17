@@ -584,3 +584,60 @@ test("an app's actors fetch with the app's outbound headers, renewed with the ap
   expect((await call(days.admin, "PUT", "/apps/a/outbound", JSON.stringify([{ origin: own.origin, headers: { "x-app-id": "a2" } }]))).status).toBe(200);
   expect(await seen(`${own.origin}/id`)).toEqual({ app: "a2", from: "actor" });
 }, 20000);
+
+test("days sends each request's spans and logs, its actors' and fetch calls' included, to --telemetry", async () => {
+  const records: Record<string, unknown>[] = [];
+  const collector = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      if (request.url === "/telemetry") {
+        for (const line of Buffer.concat(chunks).toString().split("\n")) if (line) records.push(JSON.parse(line));
+        response.end();
+      } else {
+        // Echoes the trace context the fetch carried.
+        response.end(String(request.headers.traceparent));
+      }
+    });
+  });
+  await new Promise<void>((resolve) => collector.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(collector.address() as AddressInfo).port}`;
+  const app = await actorApp();
+  const caller = { traceId: "4bf92f3577b34da6a3ce929d0e0e4736", spanId: "00f067aa0ba902b7" };
+  let echoed: string;
+  try {
+    {
+      await using days = await apps("--telemetry", `${origin}/telemetry`);
+      expect((await days.deploy("a", {}, app.dir, app.state)).status).toBe(200);
+      const answer = await new Promise<Answer>((resolve, reject) => {
+        const request = httpRequest({
+          socketPath: days.listen,
+          path: `/apps/a/fetch?to=${encodeURIComponent(`${origin}/echo`)}`,
+          headers: { traceparent: `00-${caller.traceId}-${caller.spanId}-01` },
+        }, (response) => read(response).then(resolve, reject));
+        request.on("error", reject);
+        request.end();
+      });
+      expect(answer.status, answer.body).toBe(200);
+      echoed = answer.body;
+    }
+    // days sent what was queued before it exited.
+    const spans = records.filter((record) => record.signal === "traces");
+    const server = spans.find((span) => span.kind === 2 && String(span.url).includes("/apps/a/fetch"));
+    expect(server).toMatchObject({
+      app: "a", trace_id: caller.traceId, parent_span_id: caller.spanId, parent_remote: true, http_status: 200, ok: true,
+    });
+    expect(typeof server!.node).toBe("string");
+    const action = spans.find((span) => span.name === "days/test/Counter.fetch");
+    expect(action).toMatchObject({ kind: 2, trace_id: caller.traceId, parent_span_id: server!.span_id, parent_remote: false });
+    expect(action!.cell).toEqual(expect.any(String));
+    const client = spans.find((span) => span.kind === 3);
+    expect(client).toMatchObject({ trace_id: caller.traceId, parent_span_id: action!.span_id, http_status: 200, url: `${origin}/echo` });
+    expect(echoed).toBe(`00-${caller.traceId}-${client!.span_id}-01`);
+    const log = records.find((record) => record.signal === "logs" && String(record.body).startsWith("fetching"));
+    expect(log).toMatchObject({ app: "a", trace_id: caller.traceId, span_id: action!.span_id });
+  } finally {
+    collector.closeAllConnections();
+    collector.close();
+  }
+}, 20000);

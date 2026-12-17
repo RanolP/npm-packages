@@ -35,8 +35,97 @@
   defineAll(load("ext:deno_web/14_compression.js"), ["CompressionStream", "DecompressionStream"]);
   const performance = load("ext:deno_web/15_performance.js");
   defineAll(performance, ["performance", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure"]);
+  // Spans and logs, in the columns of celld's `v0-unstable` telemetry Parquet. `__daysApp.boot`
+  // turns them on when days runs with `--telemetry`. The current span follows the async context: a request's
+  // handler, the fetch calls it makes and the actor actions it calls each run inside their own.
+  let tracing = false;
+  // Made on first use: build.rs snapshots this file.
+  let contextVariable;
+  const traceContext = {
+    get: () => (contextVariable ??= new core.AsyncVariable()).get(),
+    enter: (value) => (contextVariable ??= new core.AsyncVariable()).enter(value),
+  };
+  const hexOf = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const newId = (bytes) => hexOf(globalThis.crypto.getRandomValues(new Uint8Array(bytes)));
+  const nowUs = () => Math.round((globalThis.performance.timeOrigin + globalThis.performance.now()) * 1000);
+  const emit = (record) => core.ops.op_telemetry(JSON.stringify(record));
+  const trace = {
+    get enabled() {
+      return tracing;
+    },
+    now: nowUs,
+    current: () => traceContext.get(),
+    run: (context, callback, ...args) => {
+      const previous = traceContext.enter(context);
+      try {
+        return callback(...args);
+      } finally {
+        core.setAsyncContext(previous);
+      }
+    },
+    /**
+     * A span under `parent`, the current span by default, or `null` without telemetry. `end` records it, with the
+     * columns it gives over those `fields` gave. A `parent` with `remote` came in over `traceparent`.
+     */
+    start: (name, kind, fields = {}, parent = traceContext.get()) => {
+      if (!tracing) return null;
+      const traceId = parent?.traceId ?? newId(16);
+      const spanId = newId(8);
+      const start = nowUs();
+      return {
+        traceId,
+        spanId,
+        end: (result = {}) =>
+          emit({
+            signal: "traces",
+            trace_id: traceId,
+            span_id: spanId,
+            parent_span_id: parent?.spanId ?? null,
+            parent_remote: parent?.remote === true,
+            name,
+            kind,
+            start_unix_us: start,
+            duration_us: nowUs() - start,
+            ok: true,
+            error: null,
+            cell: null,
+            queue_wait_us: null,
+            url: null,
+            http_status: null,
+            ...fields,
+            ...result,
+          }),
+      };
+    },
+  };
+  // A `traceparent` header (W3C trace context) as a remote parent span.
+  const remoteParent = (value) => {
+    const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/.exec(value?.trim() ?? "");
+    return match && !/^0+$/.test(match[1]) && !/^0+$/.test(match[2])
+      ? { traceId: match[1], spanId: match[2], remote: true }
+      : undefined;
+  };
+  // A log line, under the current span. celld prefixes warnings and errors with their level, and cuts at 8 KiB.
+  const LOG_LIMIT = 8 * 1024;
+  const log = (message, level) => {
+    const text = message.endsWith("\n") ? message.slice(0, -1) : message;
+    if (text.trim() === "") return;
+    const prefix = level >= 3 ? "ERROR " : level === 2 ? "WARN " : "";
+    const context = traceContext.get();
+    emit({
+      signal: "logs",
+      trace_id: context?.traceId ?? null,
+      span_id: context?.spanId ?? null,
+      time_unix_us: nowUs(),
+      body: (prefix + text).slice(0, LOG_LIMIT),
+    });
+  };
+
   const consoleModule = load("ext:deno_web/01_console.js");
-  define("console", new consoleModule.Console((message) => core.print(message, true)));
+  define("console", new consoleModule.Console((message, level) => {
+    core.print(message, true);
+    if (tracing) log(message, level);
+  }));
   const cryptoModule = load("ext:deno_crypto/00_crypto.js");
   defineAll(cryptoModule, ["Crypto", "CryptoKey", "SubtleCrypto"]);
   Object.defineProperty(globalThis, "crypto", {
@@ -84,11 +173,18 @@
     const cancel = core.ops.op_app_fetch_cancel_handle();
     const giveUp = () => core.tryClose(cancel);
     signal.addEventListener("abort", giveUp, { once: true });
+    // A client span until the response head arrives. The request carries it as `traceparent`, unless the app set one.
+    const span = trace.start(`${request.method} ${new URL(request.url).host}`, 3, { url: request.url });
+    const headers = [...request.headers];
+    if (span && !request.headers.has("traceparent")) headers.push(["traceparent", `00-${span.traceId}-${span.spanId}-01`]);
     let head;
     try {
-      head = await core.ops.op_app_fetch({ method: request.method, url: request.url, headers: [...request.headers], body }, cancel);
+      head = await core.ops.op_app_fetch({ method: request.method, url: request.url, headers, body }, cancel);
+      span?.end({ http_status: head.status, ok: head.status < 500 });
     } catch (error) {
-      throw signal.aborted ? signal.reason : error;
+      const failure = signal.aborted ? signal.reason : error;
+      span?.end({ ok: false, error: String(failure?.message ?? failure) });
+      throw failure;
     } finally {
       signal.removeEventListener("abort", giveUp);
       core.tryClose(cancel);
@@ -402,6 +498,7 @@
   const boot = (vars, assets, hasActors) => {
     if (hasActors) globalThis.__daysApp.actors = actors;
     performance.setTimeOrigin();
+    tracing = core.ops.op_telemetry_enabled();
     Object.assign(env, vars);
     for (const [key, value] of Object.entries(vars)) if (typeof value === "string") process.env[key] = value;
     if (assets !== null) env.ASSETS = {
@@ -433,13 +530,17 @@
     const controller = new AbortController();
     const { signal } = controller;
     inFlight.set(id, controller);
-    const work = (async () => {
+    // The request's server span: its handler, and what the handler calls, run inside it.
+    const span = trace.start(`${method} ${new URL(url).pathname}`, 2, { url }, remoteParent(headers.find(([name]) => name.toLowerCase() === "traceparent")?.[1]));
+    let status = null;
+    const work = trace.run(span ?? traceContext.get(), () => (async () => {
       const body = bodyRid === null ? null : bodyStream(bodyRid, signal);
       const request = new Request(url, { method, headers, body, signal, duplex: "half" });
       const waiting = [];
       const ctx = { waitUntil: (promise) => waiting.push(promise), passThroughOnException() {}, props: {} };
       const response = await main.default.fetch(request, env, ctx);
       signal.throwIfAborted();
+      status = response.status;
       core.ops.op_app_respond_head(id, response.status, [...response.headers]);
       if (response.body !== null) {
         const reader = response.body.getReader();
@@ -454,13 +555,19 @@
       }
       signal.throwIfAborted();
       core.ops.op_app_respond_end(id);
+      span?.end({ http_status: status, ok: status < 500 });
       // A client that goes away after this no longer aborts the request.
       inFlight.delete(id);
       for (const result of await Promise.allSettled(waiting)) {
         if (result.status === "rejected") console.error("waitUntil rejected:", result.reason);
       }
     })()
-      .catch((error) => core.ops.op_app_respond_error(id, signal.aborted ? "The request was aborted" : String(error?.stack ?? error)))
+      .catch((error) => {
+        const message = signal.aborted ? "The request was aborted" : String(error?.stack ?? error);
+        // Before its head, days answers the request with 500.
+        span?.end({ http_status: status ?? 500, ok: false, error: message });
+        core.ops.op_app_respond_error(id, message);
+      }))
       .finally(() => {
         inFlight.delete(id);
         running.delete(work);
@@ -480,5 +587,5 @@
     return true;
   });
 
-  define("__daysApp", { boot, serve, abort, drain, modules });
+  define("__daysApp", { boot, serve, abort, drain, modules, trace });
 })();

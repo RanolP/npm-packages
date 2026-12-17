@@ -53,6 +53,14 @@ export interface InvokeBody {
   readonly origin?: ActorDescriptor;
   /** The `@state` field whose due timer this invoke runs. */
   readonly timer?: string;
+  /** The span of the action, which the isolate runs it inside. */
+  readonly trace?: TraceContext;
+}
+
+/** A span, as a trace context: what work under it records as its parent. */
+export interface TraceContext {
+  readonly traceId: string;
+  readonly spanId: string;
 }
 
 /** What an isolate asks the test process for while one of its actions runs. */

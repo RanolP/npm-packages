@@ -108,12 +108,14 @@ pub struct Boot {
     pub vars: String,
     pub assets: Option<PathBuf>,
     pub identity: Identity,
+    /// Where the isolate's spans and logs go, when days runs with `--telemetry`.
+    pub telemetry: Option<extensions::Telemetry>,
 }
 
 impl Boot {
     /// For the actor isolates of tests: no `env`, no `ASSETS`, no outbound headers.
     fn none() -> Self {
-        Boot { vars: "{}".to_owned(), assets: None, identity: Identity::new(&[]).expect("no outbound rules") }
+        Boot { vars: "{}".to_owned(), assets: None, identity: Identity::new(&[]).expect("no outbound rules"), telemetry: None }
     }
 
     pub fn script(&self, has_actors: bool) -> String {
@@ -173,6 +175,9 @@ fn load(start: &Start, link: Link, boot: &Boot, limits: Limits) -> Result<Loaded
         let link: extensions::SharedActorLink = Rc::new(IsolateLink { link, actor: actor.clone() });
         state.put(link);
         state.put(app::fetcher(boot.identity.clone())?);
+        if let Some(telemetry) = &boot.telemetry {
+            state.put(telemetry.clone());
+        }
     }
     let guard = Guard::new(&mut runtime, limits);
     let evaluated = guard.run(|| -> Result<(), Box<dyn Error>> {
