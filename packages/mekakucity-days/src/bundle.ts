@@ -107,7 +107,8 @@ interface Manifest {
 
 /**
  * The bundle of the actor modules for `binary`, from a cache in the temp directory while none of the files it
- * was built from changed. Bundles are named by their content and binary.
+ * was built from changed. Bundles are named by their content and binary, so the days host can keep the V8
+ * snapshot of each one next to it.
  */
 export const cachedBundle = async (entries: readonly string[], binary: string, context?: BundledContext): Promise<string> => {
   await mkdir(cacheDirectory, { recursive: true });

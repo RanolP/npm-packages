@@ -3,7 +3,8 @@ import { Actor, action, actor, state, type ActorRef } from "@mekakucity/actors";
 // Counts module evaluations per isolate: every actor gets its own.
 let evaluations = 0;
 evaluations += 1;
-// Tells isolates apart.
+// Tells isolates apart. Made on first use: a value made while the module evaluates is in the startup
+// snapshot, so every isolate would share it.
 let isolate: string | undefined;
 
 @actor("days/test/Counter")

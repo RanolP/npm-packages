@@ -8,16 +8,18 @@
 //! - `{"t":"forget","id":N,"actors":[ID...]}` drops the isolates of those actors and answers
 //!   `{"t":"done","id":N,"ok":true}`. A later invoke of one of them gets a fresh isolate.
 //!
-//! Actor isolates are app isolates (see `host/app.rs`) with another entry: they start from the same snapshot of
-//! deno's web APIs, with the same extensions and `fetch`, then evaluate the actor bundle. The host keeps a few
-//! isolates loaded with the bundle ahead of use, so a new actor does not wait for V8 to start and the bundle to run.
+//! Actor isolates are app isolates (see `host/app.rs`) with another entry: the same extensions, web APIs and
+//! `fetch`. The host keeps a few isolates loaded with the bundle ahead of use, so a new actor does not wait for V8 to
+//! start and the bundle to run. They start from a V8 snapshot of the extensions and the evaluated bundle, which a
+//! child process (`days --snapshot <bundle> <out>`) makes in one pass: V8 runs in snapshotting mode for a whole
+//! process.
 
 mod app;
 mod limits;
 mod outbound;
 
 use app::extensions;
-use deno_core::{JsRuntime, PollEventLoopOptions, RuntimeOptions, v8};
+use deno_core::{JsRuntime, JsRuntimeForSnapshot, PollEventLoopOptions, RuntimeOptions, v8};
 use limits::{Guard, Limits};
 use outbound::Identity;
 use serde_json::{Value, json};
@@ -100,13 +102,24 @@ impl extensions::ActorLink for IsolateLink {
     }
 }
 
+/// What an actor isolate starts from: a snapshot of deno's web APIs and the evaluated bundle, made in one pass,
+/// or the app snapshot, on which it evaluates the bundle source.
+#[derive(Clone)]
+enum Start {
+    Snapshot(&'static [u8]),
+    Source(Arc<str>),
+}
+
 /// An actor isolate loaded with the bundle, and the actor it hosts once assigned one.
 type Loaded = (JsRuntime, Guard, Rc<RefCell<String>>);
 
-fn load(bundle: &str, link: Link, boot: &Boot, limits: Limits) -> Result<Loaded, Box<dyn Error>> {
+fn load(start: &Start, link: Link, boot: &Boot, limits: Limits) -> Result<Loaded, Box<dyn Error>> {
     let mut runtime = JsRuntime::try_new(RuntimeOptions {
         extensions: extensions::extensions(),
-        startup_snapshot: Some(app::SNAPSHOT),
+        startup_snapshot: Some(match start {
+            Start::Snapshot(snapshot) => snapshot,
+            Start::Source(_) => app::SNAPSHOT,
+        }),
         create_params: limits.create_params(),
         ..Default::default()
     })?;
@@ -121,13 +134,88 @@ fn load(bundle: &str, link: Link, boot: &Boot, limits: Limits) -> Result<Loaded,
     let guard = Guard::new(&mut runtime, limits);
     let evaluated = guard.run(|| -> Result<(), Box<dyn Error>> {
         runtime.execute_script("<days:boot>", boot.script(false))?;
-        runtime.execute_script("<days:bundle>", bundle.to_owned())?;
+        if let Start::Source(bundle) = start {
+            runtime.execute_script("<days:bundle>", bundle.to_string())?;
+        }
         Ok(())
     });
     if let Err(error) = evaluated {
         return Err(guard.exceeded().map_or(error, |reason| format!("The actor bundle stopped: {reason}").into()));
     }
     Ok((runtime, guard, actor))
+}
+
+/// Counts the timers the bundle leaves running while it loads, which a snapshot cannot keep: their wheel lives
+/// outside the heap. `__daysLiveTimers()` answers the count and puts the timer functions back.
+const COUNT_TIMERS: &str = r#"(() => {
+  const live = new Set();
+  const originals = { setTimeout, setInterval, clearTimeout, clearInterval };
+  const set = (start, repeat) => (callback, ...rest) => {
+    const id = start((...args) => {
+      if (!repeat) live.delete(id);
+      return callback(...args);
+    }, ...rest);
+    live.add(id);
+    return id;
+  };
+  const clear = (stop) => (id) => {
+    live.delete(id);
+    return stop(id);
+  };
+  globalThis.setTimeout = set(originals.setTimeout, false);
+  globalThis.setInterval = set(originals.setInterval, true);
+  globalThis.clearTimeout = clear(originals.clearTimeout);
+  globalThis.clearInterval = clear(originals.clearInterval);
+  globalThis.__daysLiveTimers = () => {
+    Object.assign(globalThis, originals);
+    delete globalThis.__daysLiveTimers;
+    return live.size;
+  };
+})()"#;
+
+/// `days --snapshot <bundle> <out>`: writes to `out` a V8 snapshot of the isolate extensions and the evaluated
+/// bundle, made in one pass from nothing. A snapshot of the bundle on top of the app snapshot crashes V8.
+fn write_snapshot(bundle: &str, out: &str) -> Result<(), Box<dyn Error>> {
+    let mut runtime = JsRuntimeForSnapshot::try_new(RuntimeOptions { extensions: extensions::extensions(), ..Default::default() })?;
+    runtime.execute_script("<days:timers>", COUNT_TIMERS)?;
+    runtime.execute_script("<days:bundle>", std::fs::read_to_string(bundle)?)?;
+    let timers = runtime.execute_script("<days:timers>", "globalThis.__daysLiveTimers()")?;
+    let timers = {
+        deno_core::scope!(scope, runtime);
+        v8::Local::new(scope, timers).integer_value(scope).unwrap_or(0)
+    };
+    if timers > 0 {
+        return Err(format!("the actor modules leave {timers} timer(s) running when they load").into());
+    }
+    std::fs::write(out, runtime.snapshot())?;
+    Ok(())
+}
+
+/// The snapshot of `bundle`, made in a child process unless an earlier host made it or found it impossible.
+/// Both outcomes are kept next to the bundle, so a bundle is snapshotted once however many hosts load it.
+fn start_for(bundle: &str) -> Result<Start, Box<dyn Error>> {
+    let out = format!("{bundle}.snapshot");
+    let refused = format!("{bundle}.nosnapshot");
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    if !exists(&out) && !exists(&refused) {
+        // Hosts that start together each make one; the rename keeps whole files only.
+        let partial = format!("{out}.{}", std::process::id());
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--snapshot", bundle, &partial])
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        if status.success() {
+            std::fs::rename(&partial, &out)?;
+        } else {
+            let _ = std::fs::remove_file(&partial);
+            std::fs::write(&refused, status.to_string())?;
+        }
+    }
+    if exists(&out) {
+        return Ok(Start::Snapshot(Box::leak(std::fs::read(&out)?.into_boxed_slice())));
+    }
+    eprintln!("days: the actor bundle cannot be snapshotted, so every isolate evaluates it");
+    Ok(Start::Source(Arc::from(std::fs::read_to_string(bundle)?)))
 }
 
 /// Runs one invoke line through `globalThis.__days.handle`, which answers with the whole `done` line.
@@ -161,13 +249,13 @@ fn lost(line: &str, reason: &str, ran: bool) -> String {
     json!({ "t": "done", "id": id, "ok": false, "error": error }).to_string()
 }
 
-async fn run_actor(bundle: Arc<str>, link: Link, boot: Boot, limits: Limits, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
+async fn run_actor(start: Start, link: Link, boot: Boot, limits: Limits, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
     let output = link.output.clone();
     // One isolate loads at a time, in the order they were started, so the one needed first is not slowed
     // down by the ones loading for later.
     let mut loaded = {
         let _turn = loading.lock().expect("loading lock");
-        load(&bundle, link, &boot, limits).map_err(|error| error.to_string())
+        load(&start, link, &boot, limits).map_err(|error| error.to_string())
     };
     loop {
         let line = match &mut loaded {
@@ -226,11 +314,11 @@ async fn run_actor(bundle: Arc<str>, link: Link, boot: Boot, limits: Limits, loa
 }
 
 /// Starts an isolate on its own thread. It loads the bundle at once and waits for `Command::Assign`.
-fn spawn_isolate(bundle: Arc<str>, link: Link, boot: Boot, limits: Limits, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
+fn spawn_isolate(start: Start, link: Link, boot: Boot, limits: Limits, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
     let (sender, receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name("days-isolate".to_owned()).spawn(move || {
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run_actor(bundle, link, boot, limits, loading, receiver)),
+            Ok(runtime) => runtime.block_on(run_actor(start, link, boot, limits, loading, receiver)),
             Err(error) => eprintln!("days: could not start an actor thread: {error}"),
         }
     })?;
@@ -239,7 +327,7 @@ fn spawn_isolate(bundle: Arc<str>, link: Link, boot: Boot, limits: Limits, loadi
 
 /// Isolates loading or loaded ahead of use. Taking one starts its replacement.
 struct Pool {
-    bundle: Arc<str>,
+    start: Start,
     link: Link,
     boot: Boot,
     limits: Limits,
@@ -248,15 +336,15 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(bundle: Arc<str>, link: Link, boot: Boot, limits: Limits) -> Result<Self, Box<dyn Error>> {
-        let mut pool = Pool { bundle, link, boot, limits, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
+    fn new(start: Start, link: Link, boot: Boot, limits: Limits) -> Result<Self, Box<dyn Error>> {
+        let mut pool = Pool { start, link, boot, limits, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
         pool.fill()?;
         Ok(pool)
     }
 
     fn fill(&mut self) -> Result<(), Box<dyn Error>> {
         while self.idle.len() < POOL_SIZE {
-            self.idle.push_back(spawn_isolate(self.bundle.clone(), self.link.clone(), self.boot.clone(), self.limits, self.loading.clone())?);
+            self.idle.push_back(spawn_isolate(self.start.clone(), self.link.clone(), self.boot.clone(), self.limits, self.loading.clone())?);
         }
         Ok(())
     }
@@ -264,7 +352,7 @@ impl Pool {
     fn take(&mut self, actor: String) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
         let sender = match self.idle.pop_front() {
             Some(sender) => sender,
-            None => spawn_isolate(self.bundle.clone(), self.link.clone(), self.boot.clone(), self.limits, self.loading.clone())?,
+            None => spawn_isolate(self.start.clone(), self.link.clone(), self.boot.clone(), self.limits, self.loading.clone())?,
         };
         sender.send(Command::Assign(actor)).map_err(|_| "isolate thread stopped")?;
         self.fill()?;
@@ -282,11 +370,13 @@ struct Actors {
 }
 
 impl Actors {
-    /// The actor isolates of the bundle at `path`, booted as `boot` and each held to `limits`.
-    fn start(path: &str, output: Output, boot: Boot, limits: Limits) -> Result<Self, Box<dyn Error>> {
-        let bundle = Arc::from(std::fs::read_to_string(path)?);
+    /// The actor isolates of the bundle at `path`, booted as `boot` and each held to `limits`. With `snapshot`, they
+    /// start from a snapshot of the evaluated bundle; an app's cannot, as V8 aborts when one process deserializes
+    /// both the app snapshot and a bundle snapshot.
+    fn start(path: &str, snapshot: bool, output: Output, boot: Boot, limits: Limits) -> Result<Self, Box<dyn Error>> {
+        let start = if snapshot { start_for(path)? } else { Start::Source(Arc::from(std::fs::read_to_string(path)?)) };
         let requests = Arc::new(Requests::default());
-        let pool = Pool::new(bundle, Link { output: output.clone(), requests: requests.clone() }, boot, limits)?;
+        let pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() }, boot, limits)?;
         Ok(Actors { pool, actors: HashMap::new(), requests, output })
     }
 
@@ -331,6 +421,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bundle = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--bundle", path] => path.to_owned(),
+        ["--snapshot", bundle, out] => return write_snapshot(bundle, out),
         ["--apps", ref options @ ..] => return app::run(app::Options::parse(options)?).await,
         _ => return Err(format!("usage: days --bundle <file> | days --apps {}", app::Options::USAGE).into()),
     };
@@ -349,7 +440,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let mut actors = Actors::start(&bundle, output, Boot::none(), Limits::NONE)?;
+    let mut actors = Actors::start(&bundle, true, output, Boot::none(), Limits::NONE)?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         actors.line(line)?;

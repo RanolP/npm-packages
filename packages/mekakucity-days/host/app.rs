@@ -302,7 +302,7 @@ impl extensions::ActorHost for AppActors {
             db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())).map_err(error)?;
             db.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;").map_err(error)?;
             let (output, lines) = mpsc::unbounded_channel();
-            let actors = crate::Actors::start(&self.bundle.to_string_lossy(), output, self.boot.clone(), self.limits).map_err(|error| error.to_string())?;
+            let actors = crate::Actors::start(&self.bundle.to_string_lossy(), false, output, self.boot.clone(), self.limits).map_err(|error| error.to_string())?;
             *self.lines.lock().await = Some(lines);
             *self.file.borrow_mut() = Some(StateFile { db, _lock: lock });
             *self.actors.borrow_mut() = Some(actors);
