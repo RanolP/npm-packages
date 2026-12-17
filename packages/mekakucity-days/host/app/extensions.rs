@@ -199,6 +199,64 @@ async fn op_app_body_read(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -
     Ok(chunk.map(Into::into))
 }
 
+/// An app's actors: its state file and the isolates its actors run in. The host puts one in the state of an app
+/// isolate whose deploy has a state file; build.rs never runs actors, so it does not need SQLite.
+pub trait ActorHost {
+    /// Opens the state file once no other version of the app holds it, and starts the actor isolates.
+    fn open(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + '_>>;
+    /// Runs `sql` with `params` (a JSON array). `mode` is `exec`, `run`, `get` or `all`; answers JSON.
+    fn sql(&self, sql: &str, params: &str, mode: &str) -> Result<String, String>;
+    fn close_store(&self);
+    /// Sends a protocol line to the actor isolates.
+    fn send(&self, line: String) -> Result<(), String>;
+    /// The next line from the actor isolates, or `None` once they all stopped.
+    fn receive(&self) -> Pin<Box<dyn Future<Output = Option<String>>>>;
+    fn close_actors(&self);
+}
+
+pub type SharedActorHost = Rc<dyn ActorHost>;
+
+fn actor_host(state: &OpState) -> Result<SharedActorHost, JsErrorBox> {
+    state.try_borrow::<SharedActorHost>().cloned().ok_or_else(|| JsErrorBox::type_error("This app has no state file for actors"))
+}
+
+#[op2]
+async fn op_app_actors_open(state: Rc<RefCell<OpState>>) -> Result<(), JsErrorBox> {
+    let host = actor_host(&state.borrow())?;
+    host.open().await.map_err(JsErrorBox::generic)
+}
+
+#[op2]
+#[string]
+fn op_app_actors_sql(state: &mut OpState, #[string] sql: &str, #[string] params: &str, #[string] mode: &str) -> Result<String, JsErrorBox> {
+    actor_host(state)?.sql(sql, params, mode).map_err(JsErrorBox::generic)
+}
+
+#[op2(fast)]
+fn op_app_actors_close_store(state: &mut OpState) -> Result<(), JsErrorBox> {
+    actor_host(state)?.close_store();
+    Ok(())
+}
+
+#[op2(fast)]
+fn op_app_actors_send(state: &mut OpState, #[string] line: String) -> Result<(), JsErrorBox> {
+    actor_host(state)?.send(line).map_err(JsErrorBox::generic)
+}
+
+/// The next line from the actor isolates, or `""` once they all stopped: no line is empty.
+#[op2]
+#[string]
+async fn op_app_actors_receive(state: Rc<RefCell<OpState>>) -> Result<String, JsErrorBox> {
+    let host = actor_host(&state.borrow())?;
+    Ok(host.receive().await.unwrap_or_default())
+}
+
+#[op2(fast)]
+fn op_app_actors_close(state: &mut OpState) -> Result<(), JsErrorBox> {
+    actor_host(state)?.close_actors();
+    Ok(())
+}
+
 // Headers, Request, Response and their body mixin, copied from deno_fetch; see host/app/fetch/LICENSE. The
 // extension keeps deno_fetch's name so the copied files find each other without edits.
 deno_core::extension!(
@@ -228,6 +286,12 @@ deno_core::extension!(
         op_app_fetch_cancel_handle,
         op_app_fetch,
         op_app_body_read,
+        op_app_actors_open,
+        op_app_actors_sql,
+        op_app_actors_close_store,
+        op_app_actors_send,
+        op_app_actors_receive,
+        op_app_actors_close,
     ],
     js = [dir "host/app", "globals.js"],
     state = |state| {

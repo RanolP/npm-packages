@@ -389,7 +389,18 @@
     "cloudflare:workers": { env, WorkerEntrypoint, DurableObject, WorkflowEntrypoint },
   };
 
-  const boot = (vars, assets) => {
+  // What @mekakucity/days/app runs an app's actors on, when its deploy has a state file.
+  const actors = {
+    open: () => core.ops.op_app_actors_open(),
+    sql: (sql, params, mode) => JSON.parse(core.ops.op_app_actors_sql(sql, JSON.stringify(params), mode)),
+    closeStore: () => core.ops.op_app_actors_close_store(),
+    send: (line) => core.ops.op_app_actors_send(line),
+    receive: async () => (await core.ops.op_app_actors_receive()) || null,
+    closeActors: () => core.ops.op_app_actors_close(),
+  };
+
+  const boot = (vars, assets, hasActors) => {
+    if (hasActors) globalThis.__daysApp.actors = actors;
     performance.setTimeOrigin();
     Object.assign(env, vars);
     for (const [key, value] of Object.entries(vars)) if (typeof value === "string") process.env[key] = value;

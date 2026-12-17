@@ -268,6 +268,65 @@ impl Pool {
     }
 }
 
+/// The actor isolates of one actor bundle, driven by the lines of the protocol above. What they answer goes to
+/// `output`: stdout for a test process, or the app isolate whose actors they are.
+struct Actors {
+    pool: Pool,
+    actors: HashMap<String, mpsc::UnboundedSender<Command>>,
+    requests: Arc<Requests>,
+    output: Output,
+}
+
+impl Actors {
+    fn start(bundle: &str, output: Output) -> Result<Self, Box<dyn Error>> {
+        Self::from(start_for(bundle)?, output)
+    }
+
+    /// Actor isolates that evaluate `bundle` instead of starting from its snapshot.
+    fn evaluating(bundle: &str, output: Output) -> Result<Self, Box<dyn Error>> {
+        Self::from(Start::Source(Arc::new(std::fs::read_to_string(bundle)?)), output)
+    }
+
+    fn from(start: Start, output: Output) -> Result<Self, Box<dyn Error>> {
+        let requests = Arc::new(Requests::default());
+        let pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() })?;
+        Ok(Actors { pool, actors: HashMap::new(), requests, output })
+    }
+
+    /// Takes an invoke, reply or forget line.
+    fn line(&mut self, line: String) -> Result<(), Box<dyn Error>> {
+        let envelope: Value = serde_json::from_str(&line)?;
+        match envelope.get("t").and_then(Value::as_str) {
+            Some("invoke") => {
+                let actor = envelope.get("actor").and_then(Value::as_str).ok_or("invoke without an actor")?.to_owned();
+                let sender = match self.actors.get(&actor) {
+                    Some(sender) => sender.clone(),
+                    None => {
+                        let sender = self.pool.take(actor.clone())?;
+                        self.actors.insert(actor, sender.clone());
+                        sender
+                    }
+                };
+                sender.send(Command::Line(line)).map_err(|_| "actor thread stopped")?;
+            }
+            Some("reply") => {
+                let id = envelope.get("id").and_then(Value::as_u64).ok_or("reply without an id")?;
+                if let Some(sender) = self.requests.pending.lock().expect("request table").remove(&id) {
+                    let _ = sender.send(line);
+                }
+            }
+            Some("forget") => {
+                for actor in envelope.get("actors").and_then(Value::as_array).ok_or("forget without actors")? {
+                    self.actors.remove(actor.as_str().ok_or("forget with a non-string actor")?);
+                }
+                self.output.send(json!({ "t": "done", "id": envelope.get("id"), "ok": true }).to_string())?;
+            }
+            _ => return Err(format!("unknown message: {line}").into()),
+        }
+        Ok(())
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -277,7 +336,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ["--apps", "--listen", listen, "--admin", admin] => return app::run(listen, admin).await,
         _ => return Err("usage: days --bundle <file> | days --apps --listen <app.sock> --admin <admin.sock>".into()),
     };
-    let start = start_for(&bundle)?;
     let (output, mut lines_out) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -293,39 +351,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let requests = Arc::new(Requests::default());
-    let mut pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() })?;
-    let mut actors: HashMap<String, mpsc::UnboundedSender<Command>> = HashMap::new();
+    let mut actors = Actors::start(&bundle, output)?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
-        let envelope: Value = serde_json::from_str(&line)?;
-        match envelope.get("t").and_then(Value::as_str) {
-            Some("invoke") => {
-                let actor = envelope.get("actor").and_then(Value::as_str).ok_or("invoke without an actor")?.to_owned();
-                let sender = match actors.get(&actor) {
-                    Some(sender) => sender.clone(),
-                    None => {
-                        let sender = pool.take(actor.clone())?;
-                        actors.insert(actor, sender.clone());
-                        sender
-                    }
-                };
-                sender.send(Command::Line(line)).map_err(|_| "actor thread stopped")?;
-            }
-            Some("reply") => {
-                let id = envelope.get("id").and_then(Value::as_u64).ok_or("reply without an id")?;
-                if let Some(sender) = requests.pending.lock().expect("request table").remove(&id) {
-                    let _ = sender.send(line);
-                }
-            }
-            Some("forget") => {
-                for actor in envelope.get("actors").and_then(Value::as_array).ok_or("forget without actors")? {
-                    actors.remove(actor.as_str().ok_or("forget with a non-string actor")?);
-                }
-                output.send(json!({ "t": "done", "id": envelope.get("id"), "ok": true }).to_string())?;
-            }
-            _ => return Err(format!("unknown message: {line}").into()),
-        }
+        actors.line(line)?;
     }
     Ok(())
 }

@@ -1,6 +1,5 @@
 import * as Actors from "@mekakucity/actors";
 import { ActorRuntimeError } from "@mekakucity/actors";
-import { DatabaseSync } from "node:sqlite";
 import { decode, encode, errorClassesOf, type Encoded } from "./codec.js";
 import type { StateData } from "./protocol.js";
 import { timerChanges, type DaysStore, type Delivery, type StoredActor, type StoredTimer, type StoreWrite } from "./store.js";
@@ -30,45 +29,35 @@ interface ActorRow { type: string; input: string; version: number }
 interface FieldRow { key: string; value: string }
 interface PendingRow { sequence: number; due_at: number; target_type: string; target_id: string; action: string; args: string }
 
+/** A SQLite connection, as `node:sqlite` and the days host's app isolates offer it. */
+export interface SqlDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    get(...params: (string | number | null)[]): unknown;
+    all(...params: (string | number | null)[]): unknown[];
+    run(...params: (string | number | null)[]): unknown;
+  };
+  close(): void;
+}
+
 /**
- * Keeps actors and queued detached messages in a SQLite file, so they survive the process. Every commit writes
+ * Keeps actors and queued detached messages in a SQLite database, so they survive the process. Every commit writes
  * only the fields that changed, in one transaction with the messages it queues. A message stays queued until
  * its delivery settles, so a message in flight when the process stops is delivered again after it restarts.
  *
- * One store at a time may open a file, since it caches what it read. It holds an exclusive SQLite lock on
- * `<path>.lock` until closed; the lock lives in a separate file so that readers such as Litestream can still read
- * the database, and the operating system releases it when the process dies.
+ * It caches what it read, so it must be the database's only writer. It creates its tables if needed, and closes
+ * the connection when closed.
  */
-export class SqliteStore implements DaysStore {
-  readonly #db: DatabaseSync;
-  readonly #lock: DatabaseSync;
+export class SqlStore implements DaysStore {
+  readonly #db: SqlDatabase;
   readonly #actors = new Map<string, StoredActor>();
   #pending: readonly Delivery[] | undefined;
   #timers: readonly StoredTimer[] | undefined;
+  #closed = false;
 
-  private constructor(db: DatabaseSync, lock: DatabaseSync) {
+  constructor(db: SqlDatabase) {
     this.#db = db;
-    this.#lock = lock;
-  }
-
-  /** Opens `path`, creating the file and its tables if needed. Throws if another store has it open. */
-  static open(path: string): SqliteStore {
-    const lock = new DatabaseSync(`${path}.lock`);
-    try {
-      lock.exec("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;");
-    } catch (cause) {
-      lock.close();
-      throw new ActorRuntimeError(`Another days store has ${path} open`, { cause });
-    }
-    try {
-      const db = new DatabaseSync(path);
-      db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-      db.exec(schema);
-      return new SqliteStore(db, lock);
-    } catch (error) {
-      lock.close();
-      throw error;
-    }
+    db.exec(schema);
   }
 
   actor(id: string): StoredActor | undefined {
@@ -145,12 +134,13 @@ export class SqliteStore implements DaysStore {
   }
 
   fork(): DaysStore {
-    throw new ActorRuntimeError("SqliteStore cannot fork: use MemoryStore for tests that fork");
+    throw new ActorRuntimeError("A SQLite store cannot fork: use MemoryStore for tests that fork");
   }
 
   close(): void {
-    if (this.#db.isOpen) this.#db.close();
-    if (this.#lock.isOpen) this.#lock.close();
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#db.close();
   }
 
   #writeFields(actor: string, fields: StateData): void {
