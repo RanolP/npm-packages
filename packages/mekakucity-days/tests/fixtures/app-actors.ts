@@ -23,6 +23,11 @@ export default {
             (error: Error) => json({ error: `${error.name}: ${error.message}` }),
           );
         }
+        case "isolate": {
+          // Which isolate the named counter runs in, and its count, which an isolate change keeps.
+          const counter = await Actor.ofNamed(Counter, url.searchParams.get("name")!).orSpawn(() => ({ start: 0 }));
+          return json({ isolate: await counter.isolate(), count: await counter.add(1) });
+        }
         case "fetch": {
           const counter = await Actor.ofNamed(Counter, "c").orSpawn(() => ({ start: 0 }));
           return new Response(await counter.fetch(url.searchParams.get("to")!));
