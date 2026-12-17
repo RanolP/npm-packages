@@ -210,11 +210,24 @@ export class DaysCore {
 
   async #invoke(id: string, stored: StoredActor, body: InvokeBody): Promise<unknown> {
     this.#touch(id);
-    if (!this.#loaded.has(id)) {
-      await this.#isolates.invoke(id, { type: stored.type, init: { input: stored.input, snapshot: stored.snapshot, version: stored.version } });
-      this.#loaded.add(id);
+    for (;;) {
+      if (!this.#loaded.has(id)) {
+        // From the store: an isolate the host dropped lost what the actor did after its last commit.
+        const current = this.#store.actor(id) ?? stored;
+        await this.#isolates.invoke(id, { type: current.type, init: { input: current.input, snapshot: current.snapshot, version: current.version } });
+        this.#loaded.add(id);
+      }
+      try {
+        return await this.#isolates.invoke(id, body);
+      } catch (error) {
+        // The host dropped the actor's isolate for going over its limits. An invoke that did not run in it runs
+        // again in a fresh one; one that did fails, as a crash would fail it.
+        const lost = (error as { isolateLost?: "ran" | "unstarted" } | null)?.isolateLost;
+        if (lost === undefined) throw error;
+        this.#loaded.delete(id);
+        if (lost === "ran") throw error;
+      }
     }
-    return this.#isolates.invoke(id, body);
   }
 
   #touch(id: string): void {

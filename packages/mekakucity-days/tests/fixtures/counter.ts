@@ -27,6 +27,15 @@ export class Counter extends Actor<Counter, { start: number }> {
     return (isolate ??= crypto.randomUUID());
   }
 
+  /** Adds 1000, then runs without awaiting for `ms` before it can commit. */
+  @action
+  async spin(ms: number): Promise<number> {
+    this.count += 1000;
+    const end = Date.now() + ms;
+    while (Date.now() < end);
+    return this.count;
+  }
+
   @action
   async addThenFail(amount: number): Promise<never> {
     this.count += amount;

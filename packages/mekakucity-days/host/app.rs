@@ -16,6 +16,12 @@
 //!   - `DELETE /apps/<name>` removes the app; requests in flight finish.
 //!   - `GET /apps` lists the deployed apps.
 //!
+//!   - With `"limits": {"heapMb": N, "blockMs": N}`, the app's isolates, its actors' included, may use at most N MiB
+//!     of V8 heap and run JavaScript for at most N ms without awaiting. An app isolate that goes over is dropped,
+//!     its requests in flight fail, and a fresh version of the same deploy replaces it; requests wait for that one.
+//!     An actor isolate that goes over is dropped and its running action fails; the actor starts again from its
+//!     last commit in a fresh isolate.
+//!
 //! On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on open ones, lets
 //! the requests in flight finish and the apps' actors finish their running actions, then exits. With
 //! `--drain-timeout SECONDS`, it exits after that long even if some have not finished; they are cut off as by a
@@ -36,6 +42,7 @@ use deno_core::{
     ResolutionKind, RuntimeOptions, resolve_import, v8,
 };
 use deno_error::JsErrorBox;
+use crate::limits::{Guard, Limits};
 use extensions::Reply;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming};
@@ -211,6 +218,7 @@ fn take_lock(path: &Path) -> Result<Option<rusqlite::Connection>, String> {
 /// The actors of an app version: the isolates of `bundle`, and the state file their core in the app isolate keeps.
 struct AppActors {
     bundle: PathBuf,
+    limits: Limits,
     state: PathBuf,
     file: RefCell<Option<StateFile>>,
     actors: RefCell<Option<crate::Actors>>,
@@ -237,7 +245,7 @@ impl extensions::ActorHost for AppActors {
             db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())).map_err(error)?;
             db.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;").map_err(error)?;
             let (output, lines) = mpsc::unbounded_channel();
-            let actors = crate::Actors::evaluating(&self.bundle.to_string_lossy(), output).map_err(|error| error.to_string())?;
+            let actors = crate::Actors::evaluating(&self.bundle.to_string_lossy(), output, self.limits).map_err(|error| error.to_string())?;
             *self.lines.lock().await = Some(lines);
             *self.file.borrow_mut() = Some(StateFile { db, _lock: lock });
             *self.actors.borrow_mut() = Some(actors);
@@ -315,14 +323,24 @@ impl extensions::ActorHost for AppActors {
 }
 
 /// Starts an isolate for the app in `dir` with `vars` as its `env`, and its actors when it has a `state` file.
-async fn load(dir: &Path, vars: &str, state: Option<&Path>) -> Result<JsRuntime, Box<dyn Error>> {
+async fn load(dir: &Path, vars: &str, state: Option<&Path>, limits: Limits) -> Result<(JsRuntime, Guard), Box<dyn Error>> {
     let dir = std::fs::canonicalize(dir)?;
     let mut runtime = JsRuntime::try_new(RuntimeOptions {
         extensions: extensions::extensions(),
         startup_snapshot: Some(SNAPSHOT),
         module_loader: Some(Rc::new(Loader)),
+        create_params: limits.create_params(),
         ..Default::default()
     })?;
+    let guard = Guard::new(&mut runtime, limits);
+    match evaluate(&mut runtime, &guard, &dir, vars, state, limits).await {
+        Ok(()) => Ok((runtime, guard)),
+        Err(error) => Err(guard.exceeded().map_or(error, |reason| format!("The app stopped: {reason}").into())),
+    }
+}
+
+/// Boots the app isolate and evaluates the app's modules.
+async fn evaluate(runtime: &mut JsRuntime, guard: &Guard, dir: &Path, vars: &str, state: Option<&Path>, limits: Limits) -> Result<(), Box<dyn Error>> {
     let http: extensions::SharedFetcher = Rc::new(Http(reqwest::Client::builder().build()?));
     runtime.op_state().borrow_mut().put(http);
     if let Some(state) = state {
@@ -332,6 +350,7 @@ async fn load(dir: &Path, vars: &str, state: Option<&Path>) -> Result<JsRuntime,
         }
         let actors: extensions::SharedActorHost = Rc::new(AppActors {
             bundle,
+            limits,
             state: state.to_owned(),
             file: RefCell::default(),
             actors: RefCell::default(),
@@ -342,13 +361,13 @@ async fn load(dir: &Path, vars: &str, state: Option<&Path>) -> Result<JsRuntime,
 
     let assets = serde_json::to_string(&dir.join("assets").to_string_lossy())?;
     let has_actors = state.is_some();
-    runtime.execute_script("<days:app-boot>", format!("globalThis.__daysApp.boot({vars}, {assets}, {has_actors})"))?;
+    guard.run(|| runtime.execute_script("<days:app-boot>", format!("globalThis.__daysApp.boot({vars}, {assets}, {has_actors})")))?;
 
     let main = ModuleSpecifier::from_file_path(dir.join("index.js")).map_err(|()| "the app directory is not absolute")?;
-    let id = runtime.load_main_es_module(&main).await?;
-    let evaluated = runtime.mod_evaluate(id);
-    runtime.run_event_loop(PollEventLoopOptions::default()).await?;
-    evaluated.await?;
+    let id = guard.timed(runtime.load_main_es_module(&main)).await?;
+    let evaluated = guard.run(|| runtime.mod_evaluate(id));
+    guard.timed(runtime.run_event_loop(PollEventLoopOptions::default())).await?;
+    guard.timed(evaluated).await?;
     let namespace = runtime.get_module_namespace(id)?;
     {
         deno_core::scope!(scope, runtime);
@@ -357,7 +376,7 @@ async fn load(dir: &Path, vars: &str, state: Option<&Path>) -> Result<JsRuntime,
         let key = v8::String::new(scope, "__daysAppMain").ok_or("v8 string")?;
         global.set(scope, key.into(), namespace.into());
     }
-    Ok(runtime)
+    Ok(())
 }
 
 /// An incoming request body, as JS reads it.
@@ -424,25 +443,53 @@ fn abort(runtime: &mut JsRuntime, id: u32) {
 }
 
 /// Runs a script of the app isolate whose result nothing waits for.
-fn script(runtime: &mut JsRuntime, name: &'static str, code: &'static str) {
-    if let Err(error) = runtime.execute_script(name, code) {
+fn script(runtime: &mut JsRuntime, guard: &Guard, name: &'static str, code: &'static str) {
+    if let Err(error) = guard.run(|| runtime.execute_script(name, code)) {
         eprintln!("days: {name} failed: {error}");
     }
 }
 
+/// Fails the requests the app isolate was answering when it went over its limits: before their head with an error
+/// status, after it by cutting the body short.
+fn cut_off(runtime: &mut JsRuntime, reason: &str) {
+    let exchanges = std::mem::take(&mut runtime.op_state().borrow_mut().borrow_mut::<extensions::Exchanges>().0);
+    let mut bodies = Vec::new();
+    for (_, exchange) in exchanges {
+        match exchange.reply {
+            Some(reply) => {
+                let _ = reply.send(Reply::Error(format!("The app stopped: {reason}")));
+            }
+            None => bodies.push(exchange.body),
+        }
+    }
+    if bodies.is_empty() {
+        return;
+    }
+    // A body gets the error once its client took the chunk before it; this thread does not wait for that.
+    let reason = reason.to_owned();
+    std::thread::spawn(move || {
+        for body in bodies {
+            let _ = body.blocking_send(Err(format!("The app stopped: {reason}")));
+        }
+    });
+}
+
 /// Runs one app version on the current thread: loads it, reports the load on `loaded`, then serves jobs until
 /// `jobs` closes, and finishes the requests in flight, and its actors' running actions, before it returns.
+/// Answers why the version went over its limits, if it did, with the requests it had not started; it stops taking
+/// requests at once then.
 async fn serve(
     dir: PathBuf,
     vars: String,
     state: Option<PathBuf>,
+    limits: Limits,
     loaded: oneshot::Sender<Result<(), String>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
-) {
-    let mut runtime = match load(&dir, &vars, state.as_deref()).await {
-        Ok(runtime) => {
+) -> Option<(String, Vec<Job>)> {
+    let (mut runtime, guard) = match load(&dir, &vars, state.as_deref(), limits).await {
+        Ok(loaded_version) => {
             let _ = loaded.send(Ok(()));
-            runtime
+            loaded_version
         }
         Err(error) => {
             let error = error.to_string();
@@ -451,7 +498,7 @@ async fn serve(
             while let Some(job) = jobs.recv().await {
                 let _ = job.reply.send(Reply::Error(format!("The app did not load: {error}")));
             }
-            return;
+            return None;
         }
     };
     // Delivers what the app's actors left queued, without waiting for a request. It waits for the state file
@@ -459,6 +506,7 @@ async fn serve(
     if state.is_some() {
         script(
             &mut runtime,
+            &guard,
             "<days:actors-start>",
             "globalThis.__daysActors?.start().catch((error) => console.error(\"days: the app's actors did not start:\", error))",
         );
@@ -476,13 +524,14 @@ async fn serve(
                 match job {
                     Some(job) => {
                         next = next.wrapping_add(1);
-                        start(&mut runtime, next, job, &aborts_in);
+                        guard.run(|| start(&mut runtime, next, job, &aborts_in));
                     }
                     None => {
                         open = false;
                         if state.is_some() {
                             script(
                                 &mut runtime,
+                                &guard,
                                 "<days:actors-close>",
                                 "globalThis.__daysActors?.close().catch((error) => console.error(\"days: the app's actors did not close:\", error))",
                             );
@@ -492,10 +541,13 @@ async fn serve(
             }
             Some(id) = aborts.recv() => {
                 idle = false;
-                abort(&mut runtime, id);
+                guard.run(|| abort(&mut runtime, id));
             }
-            result = runtime.run_event_loop(PollEventLoopOptions::default()), if !idle => {
-                if let Err(error) = result {
+            result = guard.timed(runtime.run_event_loop(PollEventLoopOptions::default())), if !idle => {
+                // A version that went over its limits stops below; its terminated event loop is not a failure.
+                if let Err(error) = result
+                    && guard.exceeded().is_none()
+                {
                     eprintln!("days: app event loop failed: {error}");
                 }
                 if !open {
@@ -504,24 +556,42 @@ async fn serve(
                 idle = true;
             }
         }
+        if let Some(reason) = guard.exceeded() {
+            jobs.close();
+            let mut unstarted = Vec::new();
+            while let Ok(job) = jobs.try_recv() {
+                unstarted.push(job);
+            }
+            cut_off(&mut runtime, &reason);
+            return Some((reason, unstarted));
+        }
     }
+    None
 }
 
 /// Starts an app version on its own thread.
+/// Starts a version of `app` from `spec` on its own thread. `exceeded` runs once the version went over its limits
+/// and stopped, with the requests it had not started.
 fn spawn(
     app: &str,
-    dir: PathBuf,
-    vars: String,
-    state: Option<PathBuf>,
+    spec: &Spec,
     loaded: oneshot::Sender<Result<(), String>>,
     alive: mpsc::Sender<()>,
+    exceeded: impl FnOnce(Vec<Job>) + Send + 'static,
 ) -> std::io::Result<mpsc::UnboundedSender<Job>> {
     let (jobs, receiver) = mpsc::unbounded_channel();
+    let (dir, vars, state, limits) = (spec.dir.clone(), Value::Object(spec.env.clone()).to_string(), spec.state.clone(), spec.limits);
+    let name = app.to_owned();
     std::thread::Builder::new().name(format!("days-app-{app}")).spawn(move || {
         // Held until the thread ends, so a drain can wait for every app thread.
         let _alive = alive;
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(serve(dir, vars, state, loaded, receiver)),
+            Ok(runtime) => {
+                if let Some((reason, unstarted)) = runtime.block_on(serve(dir, vars, state, limits, loaded, receiver)) {
+                    eprintln!("days: app {name:?} was stopped: {reason}");
+                    exceeded(unstarted);
+                }
+            }
             Err(error) => {
                 let _ = loaded.send(Err(format!("could not start the app thread: {error}")));
             }
@@ -543,6 +613,8 @@ struct Spec {
     env: serde_json::Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Limits::is_none")]
+    limits: Limits,
 }
 
 /// Versions serving requests, versions still loading to replace them, and the deploys to restore after a restart.
@@ -556,6 +628,9 @@ struct Apps {
     record: Option<PathBuf>,
     /// Every app thread holds a clone. `None` once days drains: it starts no more versions.
     alive: Option<mpsc::Sender<()>>,
+    /// Takes the app and generation of a version that went over its limits and stopped, and the requests it had not
+    /// started.
+    stopped: Option<mpsc::UnboundedSender<(String, u64, Vec<Job>)>>,
 }
 
 impl Apps {
@@ -612,19 +687,24 @@ fn json_response(status: StatusCode, value: Value) -> Response<AppBody> {
     response
 }
 
+/// Where requests for `app` go now, or the answer to them when they cannot go anywhere.
+fn route(apps: &Shared, app: &str) -> Result<mpsc::UnboundedSender<Job>, Response<AppBody>> {
+    let apps = apps.lock().expect("apps");
+    if apps.alive.is_none() {
+        return Err(text(StatusCode::SERVICE_UNAVAILABLE, "days is shutting down\n"));
+    }
+    apps.live.get(app).map(|version| version.jobs.clone()).ok_or_else(|| text(StatusCode::NOT_FOUND, format!("No app {app:?} is deployed\n")))
+}
+
+/// How long a request waits for the version that replaces one that went over its limits.
+const REPLACEMENT_WAIT: Duration = Duration::from_secs(10);
+
 /// The app socket: runs `/apps/<name>/...` through app `<name>`.
 async fn handle(apps: Shared, request: Request<Incoming>) -> Result<Response<AppBody>, Infallible> {
     let app = request.uri().path().strip_prefix("/apps/").and_then(|rest| rest.split('/').next()).unwrap_or("").to_owned();
-    let (draining, jobs) = {
-        let apps = apps.lock().expect("apps");
-        (apps.alive.is_none(), apps.live.get(&app).map(|version| version.jobs.clone()))
-    };
-    if draining {
-        return Ok(text(StatusCode::SERVICE_UNAVAILABLE, "days is shutting down\n"));
+    if let Err(answer) = route(&apps, &app) {
+        return Ok(answer);
     }
-    let Some(jobs) = jobs else {
-        return Ok(text(StatusCode::NOT_FOUND, format!("No app {app:?} is deployed\n")));
-    };
     let (parts, body) = request.into_parts();
     let host = parts
         .headers
@@ -645,8 +725,24 @@ async fn handle(apps: Shared, request: Request<Incoming>) -> Result<Response<App
     let (chunks, chunks_out) = mpsc::channel(1);
     let (gone, gone_in) = oneshot::channel();
     let job = Job { method: parts.method.to_string(), url, headers, body, reply, chunks, gone: gone_in };
-    if jobs.send(job).is_err() {
-        return Ok(text(StatusCode::SERVICE_UNAVAILABLE, format!("App {app:?} is shutting down\n")));
+    let mut job = job;
+    let waiting = std::time::Instant::now();
+    loop {
+        let jobs = match route(&apps, &app) {
+            Ok(jobs) => jobs,
+            Err(answer) => return Ok(answer),
+        };
+        match jobs.send(job) {
+            Ok(()) => break,
+            // The version went over its limits and stopped taking requests; its replacement registers shortly.
+            Err(mpsc::error::SendError(unsent)) => {
+                if waiting.elapsed() > REPLACEMENT_WAIT {
+                    return Ok(text(StatusCode::SERVICE_UNAVAILABLE, format!("App {app:?} is restarting\n")));
+                }
+                job = unsent;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
     Ok(match replied.await {
         Ok(Reply::Head { status, headers }) => {
@@ -675,12 +771,18 @@ fn deploy(apps: &Shared, app: String, spec: Spec) -> impl Future<Output = Result
         let alive = apps.alive.clone().ok_or((StatusCode::SERVICE_UNAVAILABLE, "days is shutting down".to_owned()))?;
         apps.generation += 1;
         let generation = apps.generation;
-        let vars = Value::Object(spec.env.clone()).to_string();
-        let jobs = spawn(&app, spec.dir.clone(), vars, spec.state.clone(), loaded, alive)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        let stopped = apps.stopped.clone();
+        let name = app.clone();
+        let exceeded = move |unstarted| {
+            if let Some(stopped) = stopped {
+                let _ = stopped.send((name, generation, unstarted));
+            }
+        };
+        let jobs = spawn(&app, &spec, loaded, alive, exceeded).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         let version = Version { generation, jobs };
-        // The live version keeps serving until this one loads. A first version queues requests.
-        if apps.live.contains_key(&app) {
+        // The live version keeps serving until this one loads. A first version, or one replacing a version that
+        // stopped, queues requests.
+        if apps.live.get(&app).is_some_and(|live| !live.jobs.is_closed()) {
             apps.loading.insert(app.clone(), version);
         } else {
             apps.live.insert(app.clone(), version);
@@ -745,7 +847,14 @@ async fn deploy_request(apps: &Shared, app: String, body: Incoming) -> Response<
         Some(Value::String(path)) => Some(PathBuf::from(path)),
         Some(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "A deploy's state must be a file path" })),
     };
-    match deploy(apps, app, Spec { dir: PathBuf::from(dir), env, state }).await {
+    let limits = match spec.get("limits") {
+        None | Some(Value::Null) => Limits::default(),
+        Some(limits) => match serde_json::from_value::<Limits>(limits.clone()).map_err(|error| error.to_string()).and_then(|limits| limits.check().map(|()| limits)) {
+            Ok(limits) => limits,
+            Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("A deploy's limits are invalid: {error}") })),
+        },
+    };
+    match deploy(apps, app, Spec { dir: PathBuf::from(dir), env, state, limits }).await {
         Ok(()) => json_response(StatusCode::OK, json!({ "deployed": true })),
         Err((status, message)) => json_response(status, json!({ "error": message })),
     }
@@ -808,6 +917,32 @@ where
     });
 }
 
+/// Starts a fresh version of `app` in place of its version `generation`, which went over its limits and stopped,
+/// unless another deploy or a remove replaced that one meanwhile. The requests that version had not started go
+/// to whichever version serves the app then.
+fn replace_stopped(apps: &Shared, app: String, generation: u64, unstarted: Vec<Job>) {
+    let spec = {
+        let apps = apps.lock().expect("apps");
+        let current = apps.live.get(&app).is_some_and(|live| live.generation == generation) && !apps.loading.contains_key(&app);
+        apps.specs.get(&app).filter(|_| current).cloned()
+    };
+    if let Some(spec) = spec {
+        let loading = deploy(apps, app.clone(), spec);
+        let name = app.clone();
+        tokio::spawn(async move {
+            if let Err((_, message)) = loading.await {
+                eprintln!("days: could not start {name:?} again: {message}");
+            }
+        });
+    }
+    // Dropping a request the app cannot take answers it with an error.
+    if let Ok(jobs) = route(apps, &app) {
+        for job in unstarted {
+            let _ = jobs.send(job);
+        }
+    }
+}
+
 /// The deploys a deployments file keeps; none when it does not exist yet.
 fn restore(path: &Path) -> Result<std::collections::BTreeMap<String, Spec>, Box<dyn Error>> {
     #[derive(serde::Deserialize)]
@@ -866,7 +1001,12 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let (listen, admin_path, deployments) = (listen.as_str(), admin_path.as_str(), deployments.as_deref());
     let apps: Shared = Arc::default();
     let (alive, mut finished) = mpsc::channel::<()>(1);
-    apps.lock().expect("apps").alive = Some(alive);
+    let (stopped, mut stops) = mpsc::unbounded_channel();
+    {
+        let mut apps = apps.lock().expect("apps");
+        apps.alive = Some(alive);
+        apps.stopped = Some(stopped);
+    }
     if let Some(path) = deployments {
         let path = PathBuf::from(path);
         let kept = restore(&path)?;
@@ -892,6 +1032,7 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         tokio::select! {
             accepted = app_listener.accept() => accept(accepted, &apps, handle),
             accepted = admin_listener.accept() => accept(accepted, &apps, admin),
+            Some((app, generation, unstarted)) = stops.recv() => replace_stopped(&apps, app, generation, unstarted),
             _ = terminate.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
