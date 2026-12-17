@@ -14,7 +14,6 @@ deno_error = "=0.7.1"
 deno_web = "=0.291.0"
 deno_webidl = "=0.260.0"
 deno_crypto = "=0.274.0"
-getrandom = "=0.3.4"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "=0.1.22", features = ["server-auto", "tokio"] }

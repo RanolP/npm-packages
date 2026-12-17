@@ -36,6 +36,12 @@ export class Counter extends Actor<Counter, { start: number }> {
     return this.count;
   }
 
+  /** The body `url` answers, fetched from the actor's isolate. */
+  @action
+  async fetch(url: string): Promise<string> {
+    return (await fetch(url, { headers: { "x-from": "actor" } })).text();
+  }
+
   @action
   async addThenFail(amount: number): Promise<never> {
     this.count += amount;

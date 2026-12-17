@@ -541,3 +541,19 @@ test("an app carries its deploy's outbound headers to their origin only, and the
   await using days = await apps("--deployments", deployments);
   expect(await seen(days, `${own.origin}/id`)).toEqual({ app: "a2", from: "days" });
 }, 20000);
+
+test("an app's actors fetch with the app's outbound headers, renewed with the app's", async () => {
+  using own = await identityServer();
+  using other = await identityServer();
+  const app = await actorApp();
+  await using days = await apps();
+  const deploy = (id: string) =>
+    call(days.admin, "PUT", "/apps/a", JSON.stringify({ dir: app.dir, env: {}, state: app.state, outbound: [{ origin: own.origin, headers: { "x-app-id": id, "x-from": "days" } }] }));
+  const seen = (to: string) => value(days.request("a", `/fetch?to=${encodeURIComponent(to)}`));
+  expect((await deploy("a")).status).toBe(200);
+  expect(await seen(`${own.origin}/id`)).toEqual({ app: "a", from: "days" });
+  expect(await seen(`${other.origin}/id`)).toEqual({ app: null, from: "actor" });
+  // The actor's isolate is already running: the new headers reach it without a reload.
+  expect((await call(days.admin, "PUT", "/apps/a/outbound", JSON.stringify([{ origin: own.origin, headers: { "x-app-id": "a2" } }]))).status).toBe(200);
+  expect(await seen(`${own.origin}/id`)).toEqual({ app: "a2", from: "actor" });
+}, 20000);

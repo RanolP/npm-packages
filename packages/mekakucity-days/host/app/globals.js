@@ -1,4 +1,4 @@
-// The globals and built-in modules an app isolate gets: deno's web APIs, plus the parts of Node and
+// The globals and built-in modules every isolate, app and actor alike, gets: deno's web APIs, plus the parts of Node and
 // `cloudflare:workers` that app bundles import. build.rs runs this into the app snapshot, so it must not start
 // timers or read the clock; `__daysApp.boot` does that once the isolate runs.
 // Anything printed goes to stderr: stdout carries the protocol with the controller.
@@ -404,7 +404,7 @@
     performance.setTimeOrigin();
     Object.assign(env, vars);
     for (const [key, value] of Object.entries(vars)) if (typeof value === "string") process.env[key] = value;
-    env.ASSETS = {
+    if (assets !== null) env.ASSETS = {
       fetch: async (input) => {
         const url = new URL(input instanceof Request ? input.url : String(input));
         const body = core.ops.op_app_asset(assets, decodeURIComponent(url.pathname));
@@ -427,11 +427,13 @@
   // goes back through `op_app_respond_head`, `op_app_respond_chunk` for each piece of the body as the app produces
   // it, and `op_app_respond_end`; or `op_app_respond_error` instead of whatever has not been sent yet.
   const inFlight = new Map();
+  // Requests until their response and waitUntil work ended.
+  const running = new Set();
   const serve = (main, id, method, url, headers, bodyRid) => {
     const controller = new AbortController();
     const { signal } = controller;
     inFlight.set(id, controller);
-    (async () => {
+    const work = (async () => {
       const body = bodyRid === null ? null : bodyStream(bodyRid, signal);
       const request = new Request(url, { method, headers, body, signal, duplex: "half" });
       const waiting = [];
@@ -459,14 +461,24 @@
       }
     })()
       .catch((error) => core.ops.op_app_respond_error(id, signal.aborted ? "The request was aborted" : String(error?.stack ?? error)))
-      .finally(() => inFlight.delete(id));
+      .finally(() => {
+        inFlight.delete(id);
+        running.delete(work);
+      });
+    running.add(work);
+  };
+  // Once the host stopped sending requests: lets the ones in flight end, then the app's actors finish their running
+  // actions and close.
+  const drain = async () => {
+    while (running.size > 0) await Promise.allSettled([...running]);
+    await globalThis.__daysActors?.close();
   };
   const abort = (id) => inFlight.get(id)?.abort(new DOMException("The request was aborted", "AbortError"));
 
   core.setUnhandledPromiseRejectionHandler((_promise, reason) => {
-    console.error("Unhandled promise rejection in app isolate:", reason);
+    console.error("Unhandled promise rejection:", reason);
     return true;
   });
 
-  define("__daysApp", { boot, serve, abort, modules });
+  define("__daysApp", { boot, serve, abort, drain, modules });
 })();

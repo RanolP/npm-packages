@@ -92,7 +92,7 @@ const days = useDays({
 
 ## What an actor isolate has
 
-`structuredClone`, `setTimeout`/`setInterval`, `console` (written to stderr), `crypto.getRandomValues` and `crypto.randomUUID`, and `TextEncoder`/`TextDecoder`. Importing any other `node:*` module fails when the actors are bundled. `this.ctx` throws `ActorContextUnavailableError` unless `useDays` gets a `context`.
+What an app isolate of `days --apps` has (see below): deno's web APIs, `fetch`, `console` (written to stderr) and the `node:async_hooks`, `node:buffer`, `node:crypto`, `node:events`, `node:process` and `node:util` subsets. Importing any other `node:*` module fails when the actors are bundled. In tests, `fetch` sends the request as it is; the actors of an app carry the app's `outbound` headers, and see its `env` in `process.env`. `this.ctx` throws `ActorContextUnavailableError` unless `useDays` gets a `context`.
 
 With the default `MemoryStore`, state lives in the process's memory. Nothing survives the process, and detached messages run on its timers.
 
