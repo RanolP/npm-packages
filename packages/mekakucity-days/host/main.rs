@@ -37,8 +37,51 @@ use tokio::sync::{mpsc, oneshot};
 
 type Output = mpsc::UnboundedSender<String>;
 
-/// Isolates kept loaded and waiting for an actor.
-const POOL_SIZE: usize = 4;
+/// How the actor isolates of a bundle are kept: a deploy's `actors`. An app's actors default to 4 isolates loaded
+/// ahead of use, an isolate stopped once its actor sat idle for 5 minutes, and at most 128 actor isolates.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Isolates {
+    /// Isolates loaded with the bundle and waiting for an actor.
+    #[serde(default = "default_pool")]
+    pub pool: usize,
+    /// How long an actor's isolate stays once nothing runs in it, in milliseconds; `null` keeps it.
+    #[serde(default = "default_idle_ms")]
+    pub idle_ms: Option<u64>,
+    /// The most actors with an isolate at once; the one used longest ago gives its isolate up. `null` for no limit.
+    #[serde(default = "default_max_isolates")]
+    pub max_isolates: Option<usize>,
+}
+
+fn default_pool() -> usize {
+    4
+}
+
+fn default_idle_ms() -> Option<u64> {
+    Some(300_000)
+}
+
+fn default_max_isolates() -> Option<usize> {
+    Some(128)
+}
+
+impl Default for Isolates {
+    fn default() -> Self {
+        Isolates { pool: default_pool(), idle_ms: default_idle_ms(), max_isolates: default_max_isolates() }
+    }
+}
+
+impl Isolates {
+    /// For tests: an actor keeps its isolate until the runtime forgets it.
+    const KEPT: Isolates = Isolates { pool: 4, idle_ms: None, max_isolates: None };
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.idle_ms == Some(0) || self.max_isolates == Some(0) {
+            return Err("idleMs and maxIsolates must be above 0".to_owned());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Requests {
@@ -249,7 +292,17 @@ fn lost(line: &str, reason: &str, ran: bool) -> String {
     json!({ "t": "done", "id": id, "ok": false, "error": error }).to_string()
 }
 
-async fn run_actor(start: Start, link: Link, boot: Boot, limits: Limits, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
+/// Runs an actor isolate until its commands close, it goes over its limits, or its actor sits idle for `idle`: with
+/// no invoke running and nothing left in its event loop, such as a timer.
+async fn run_actor(
+    start: Start,
+    link: Link,
+    boot: Boot,
+    limits: Limits,
+    idle: Option<std::time::Duration>,
+    loading: Arc<Mutex<()>>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+) {
     let output = link.output.clone();
     // One isolate loads at a time, in the order they were started, so the one needed first is not slowed
     // down by the ones loading for later.
@@ -260,19 +313,29 @@ async fn run_actor(start: Start, link: Link, boot: Boot, limits: Limits, loading
     loop {
         let line = match &mut loaded {
             // Timers the actor left running keep firing between invocations.
-            Ok((runtime, guard, _)) => tokio::select! {
-                biased;
-                line = commands.recv() => line,
-                result = guard.timed(runtime.run_event_loop(PollEventLoopOptions::default())) => {
-                    if guard.exceeded().is_some() {
-                        break;
+            Ok((runtime, guard, hosted)) => {
+                // An isolate waiting in the pool has no actor to be idle for.
+                let idle = idle.filter(|_| !hosted.borrow().is_empty());
+                tokio::select! {
+                    biased;
+                    line = commands.recv() => line,
+                    result = guard.timed(runtime.run_event_loop(PollEventLoopOptions::default())) => {
+                        if guard.exceeded().is_some() {
+                            break;
+                        }
+                        if let Err(error) = result {
+                            eprintln!("days: actor event loop failed: {error}");
+                        }
+                        match idle {
+                            Some(idle) => match tokio::time::timeout(idle, commands.recv()).await {
+                                Ok(line) => line,
+                                Err(_) => break,
+                            },
+                            None => commands.recv().await,
+                        }
                     }
-                    if let Err(error) = result {
-                        eprintln!("days: actor event loop failed: {error}");
-                    }
-                    commands.recv().await
                 }
-            },
+            }
             Err(_) => commands.recv().await,
         };
         let line = match line {
@@ -302,23 +365,32 @@ async fn run_actor(start: Start, link: Link, boot: Boot, limits: Limits, loading
             return;
         }
     }
-    // Went over its limits. The dispatcher sends the actor's next line to a fresh isolate once this closes; lines
-    // already sent here get told the isolate is gone, so the runtime starts the actor again from its last commit.
+    // Went over its limits or sat idle. The dispatcher sends the actor's next line to a fresh isolate once this
+    // closes; lines already sent here get told the isolate is gone, so the runtime starts the actor again from its
+    // last commit.
     commands.close();
     while let Some(command) = commands.recv().await {
         if let Command::Line(line) = command {
-            let reason = loaded.as_ref().ok().and_then(|(_, guard, _)| guard.exceeded()).unwrap_or_default();
+            let exceeded = loaded.as_ref().ok().and_then(|(_, guard, _)| guard.exceeded());
+            let reason = exceeded.unwrap_or_else(|| "its actor was idle".to_owned());
             let _ = output.send(lost(&line, &reason, false));
         }
     }
 }
 
 /// Starts an isolate on its own thread. It loads the bundle at once and waits for `Command::Assign`.
-fn spawn_isolate(start: Start, link: Link, boot: Boot, limits: Limits, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
+fn spawn_isolate(
+    start: Start,
+    link: Link,
+    boot: Boot,
+    limits: Limits,
+    idle: Option<std::time::Duration>,
+    loading: Arc<Mutex<()>>,
+) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
     let (sender, receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name("days-isolate".to_owned()).spawn(move || {
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run_actor(start, link, boot, limits, loading, receiver)),
+            Ok(runtime) => runtime.block_on(run_actor(start, link, boot, limits, idle, loading, receiver)),
             Err(error) => eprintln!("days: could not start an actor thread: {error}"),
         }
     })?;
@@ -331,28 +403,34 @@ struct Pool {
     link: Link,
     boot: Boot,
     limits: Limits,
+    isolates: Isolates,
     loading: Arc<Mutex<()>>,
     idle: VecDeque<mpsc::UnboundedSender<Command>>,
 }
 
 impl Pool {
-    fn new(start: Start, link: Link, boot: Boot, limits: Limits) -> Result<Self, Box<dyn Error>> {
-        let mut pool = Pool { start, link, boot, limits, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
+    fn new(start: Start, link: Link, boot: Boot, limits: Limits, isolates: Isolates) -> Result<Self, Box<dyn Error>> {
+        let mut pool = Pool { start, link, boot, limits, isolates, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
         pool.fill()?;
         Ok(pool)
     }
 
     fn fill(&mut self) -> Result<(), Box<dyn Error>> {
-        while self.idle.len() < POOL_SIZE {
-            self.idle.push_back(spawn_isolate(self.start.clone(), self.link.clone(), self.boot.clone(), self.limits, self.loading.clone())?);
+        while self.idle.len() < self.isolates.pool {
+            self.idle.push_back(self.spawn()?);
         }
         Ok(())
+    }
+
+    fn spawn(&self) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
+        let idle = self.isolates.idle_ms.map(std::time::Duration::from_millis);
+        spawn_isolate(self.start.clone(), self.link.clone(), self.boot.clone(), self.limits, idle, self.loading.clone())
     }
 
     fn take(&mut self, actor: String) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
         let sender = match self.idle.pop_front() {
             Some(sender) => sender,
-            None => spawn_isolate(self.start.clone(), self.link.clone(), self.boot.clone(), self.limits, self.loading.clone())?,
+            None => self.spawn()?,
         };
         sender.send(Command::Assign(actor)).map_err(|_| "isolate thread stopped")?;
         self.fill()?;
@@ -364,20 +442,22 @@ impl Pool {
 /// `output`: stdout for a test process, or the app isolate whose actors they are.
 struct Actors {
     pool: Pool,
-    actors: HashMap<String, mpsc::UnboundedSender<Command>>,
+    /// The isolate of each actor that has one, and when the actor was last used.
+    actors: HashMap<String, (mpsc::UnboundedSender<Command>, u64)>,
+    uses: u64,
     requests: Arc<Requests>,
     output: Output,
 }
 
 impl Actors {
-    /// The actor isolates of the bundle at `path`, booted as `boot` and each held to `limits`. With `snapshot`, they
+    /// The actor isolates of the bundle at `path`, booted as `boot`, each held to `limits` and kept as `isolates` says. With `snapshot`, they
     /// start from a snapshot of the evaluated bundle; an app's cannot, as V8 aborts when one process deserializes
     /// both the app snapshot and a bundle snapshot.
-    fn start(path: &str, snapshot: bool, output: Output, boot: Boot, limits: Limits) -> Result<Self, Box<dyn Error>> {
+    fn start(path: &str, snapshot: bool, output: Output, boot: Boot, limits: Limits, isolates: Isolates) -> Result<Self, Box<dyn Error>> {
         let start = if snapshot { start_for(path)? } else { Start::Source(Arc::from(std::fs::read_to_string(path)?)) };
         let requests = Arc::new(Requests::default());
-        let pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() }, boot, limits)?;
-        Ok(Actors { pool, actors: HashMap::new(), requests, output })
+        let pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() }, boot, limits, isolates)?;
+        Ok(Actors { pool, actors: HashMap::new(), uses: 0, requests, output })
     }
 
     /// Takes an invoke, reply or forget line.
@@ -386,16 +466,19 @@ impl Actors {
         match envelope.get("t").and_then(Value::as_str) {
             Some("invoke") => {
                 let actor = envelope.get("actor").and_then(Value::as_str).ok_or("invoke without an actor")?.to_owned();
-                // An isolate that went over its limits closes; the actor's next line goes to a fresh one.
+                self.uses += 1;
+                // An isolate that went over its limits or sat idle closes; the actor's next line goes to a fresh one.
                 let mut command = Command::Line(line);
-                if let Some(sender) = self.actors.get(&actor).filter(|sender| !sender.is_closed()) {
+                if let Some((sender, used)) = self.actors.get_mut(&actor).filter(|(sender, _)| !sender.is_closed()) {
+                    *used = self.uses;
                     match sender.send(command) {
                         Ok(()) => return Ok(()),
                         Err(mpsc::error::SendError(unsent)) => command = unsent,
                     }
                 }
+                self.make_room(&actor);
                 let sender = self.pool.take(actor.clone())?;
-                self.actors.insert(actor, sender.clone());
+                self.actors.insert(actor, (sender.clone(), self.uses));
                 sender.send(command).map_err(|_| "actor thread stopped")?;
             }
             Some("reply") => {
@@ -413,6 +496,17 @@ impl Actors {
             _ => return Err(format!("unknown message: {line}").into()),
         }
         Ok(())
+    }
+
+    /// Below `maxIsolates`, lets the actor used longest ago give its isolate up for `actor`. Dropping its commands
+    /// stops the isolate once it answered what it was sent; the runtime loads the actor again on its next use.
+    fn make_room(&mut self, actor: &str) {
+        let Some(max) = self.pool.isolates.max_isolates else { return };
+        self.actors.retain(|id, (sender, _)| id != actor && !sender.is_closed());
+        while self.actors.len() >= max {
+            let Some(oldest) = self.actors.iter().min_by_key(|(_, (_, used))| *used).map(|(id, _)| id.clone()) else { break };
+            self.actors.remove(&oldest);
+        }
     }
 }
 
@@ -440,7 +534,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let mut actors = Actors::start(&bundle, true, output, Boot::none(), Limits::NONE)?;
+    let mut actors = Actors::start(&bundle, true, output, Boot::none(), Limits::NONE, Isolates::KEPT)?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         actors.line(line)?;

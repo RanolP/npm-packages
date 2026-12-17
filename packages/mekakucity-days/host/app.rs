@@ -275,6 +275,7 @@ fn take_lock(path: &Path) -> Result<Option<rusqlite::Connection>, String> {
 struct AppActors {
     bundle: PathBuf,
     limits: Limits,
+    isolates: crate::Isolates,
     boot: crate::Boot,
     state: PathBuf,
     file: RefCell<Option<StateFile>>,
@@ -302,7 +303,7 @@ impl extensions::ActorHost for AppActors {
             db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())).map_err(error)?;
             db.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;").map_err(error)?;
             let (output, lines) = mpsc::unbounded_channel();
-            let actors = crate::Actors::start(&self.bundle.to_string_lossy(), false, output, self.boot.clone(), self.limits).map_err(|error| error.to_string())?;
+            let actors = crate::Actors::start(&self.bundle.to_string_lossy(), false, output, self.boot.clone(), self.limits, self.isolates).map_err(|error| error.to_string())?;
             *self.lines.lock().await = Some(lines);
             *self.file.borrow_mut() = Some(StateFile { db, _lock: lock });
             *self.actors.borrow_mut() = Some(actors);
@@ -380,7 +381,14 @@ impl extensions::ActorHost for AppActors {
 }
 
 /// Starts an isolate for the app in `dir` with `vars` as its `env`, and its actors when it has a `state` file.
-async fn load(dir: &Path, vars: &str, state: Option<&Path>, limits: Limits, identity: Identity) -> Result<(JsRuntime, Guard), Box<dyn Error>> {
+async fn load(
+    dir: &Path,
+    vars: &str,
+    state: Option<&Path>,
+    limits: Limits,
+    isolates: crate::Isolates,
+    identity: Identity,
+) -> Result<(JsRuntime, Guard), Box<dyn Error>> {
     let dir = std::fs::canonicalize(dir)?;
     let mut runtime = JsRuntime::try_new(RuntimeOptions {
         extensions: extensions::extensions(),
@@ -390,7 +398,7 @@ async fn load(dir: &Path, vars: &str, state: Option<&Path>, limits: Limits, iden
         ..Default::default()
     })?;
     let guard = Guard::new(&mut runtime, limits);
-    match evaluate(&mut runtime, &guard, &dir, vars, state, limits, identity).await {
+    match evaluate(&mut runtime, &guard, &dir, vars, state, limits, isolates, identity).await {
         Ok(()) => Ok((runtime, guard)),
         Err(error) => Err(guard.exceeded().map_or(error, |reason| format!("The app stopped: {reason}").into())),
     }
@@ -404,6 +412,7 @@ async fn evaluate(
     vars: &str,
     state: Option<&Path>,
     limits: Limits,
+    isolates: crate::Isolates,
     identity: Identity,
 ) -> Result<(), Box<dyn Error>> {
     let boot = crate::Boot { vars: vars.to_owned(), assets: Some(dir.join("assets")), identity };
@@ -416,6 +425,7 @@ async fn evaluate(
         let actors: extensions::SharedActorHost = Rc::new(AppActors {
             bundle,
             limits,
+            isolates,
             boot: boot.clone(),
             state: state.to_owned(),
             file: RefCell::default(),
@@ -547,11 +557,12 @@ async fn serve(
     vars: String,
     state: Option<PathBuf>,
     limits: Limits,
+    isolates: crate::Isolates,
     identity: Identity,
     loaded: oneshot::Sender<Result<(), String>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
 ) -> Option<(String, Vec<Job>)> {
-    let (mut runtime, guard) = match load(&dir, &vars, state.as_deref(), limits, identity).await {
+    let (mut runtime, guard) = match load(&dir, &vars, state.as_deref(), limits, isolates, identity).await {
         Ok(loaded_version) => {
             let _ = loaded.send(Ok(()));
             loaded_version
@@ -646,14 +657,15 @@ fn spawn(
     exceeded: impl FnOnce(Vec<Job>) + Send + 'static,
 ) -> std::io::Result<mpsc::UnboundedSender<Job>> {
     let (jobs, receiver) = mpsc::unbounded_channel();
-    let (dir, vars, state, limits) = (spec.dir.clone(), Value::Object(spec.env.clone()).to_string(), spec.state.clone(), spec.limits);
+    let (dir, vars, state, limits, isolates) =
+        (spec.dir.clone(), Value::Object(spec.env.clone()).to_string(), spec.state.clone(), spec.limits, spec.actors);
     let name = app.to_owned();
     std::thread::Builder::new().name(format!("days-app-{app}")).spawn(move || {
         // Held until the thread ends, so a drain can wait for every app thread.
         let _alive = alive;
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => {
-                if let Some((reason, unstarted)) = runtime.block_on(serve(dir, vars, state, limits, identity, loaded, receiver)) {
+                if let Some((reason, unstarted)) = runtime.block_on(serve(dir, vars, state, limits, isolates, identity, loaded, receiver)) {
                     eprintln!("days: app {name:?} was stopped: {reason}");
                     exceeded(unstarted);
                 }
@@ -684,6 +696,8 @@ struct Spec {
     limits: Limits,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outbound: Vec<Outbound>,
+    #[serde(default)]
+    actors: crate::Isolates,
 }
 
 /// Versions serving requests, versions still loading to replace them, and the deploys to restore after a restart.
@@ -967,11 +981,18 @@ async fn deploy_request(apps: &Shared, app: String, body: Incoming) -> Response<
             Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("A deploy's limits are invalid: {error}") })),
         },
     };
+    let actors = match spec.get("actors") {
+        None | Some(Value::Null) => crate::Isolates::default(),
+        Some(actors) => match serde_json::from_value::<crate::Isolates>(actors.clone()).map_err(|error| error.to_string()).and_then(|actors| actors.check().map(|()| actors)) {
+            Ok(actors) => actors,
+            Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("A deploy's actors are invalid: {error}") })),
+        },
+    };
     let outbound = match parse_outbound(spec.get("outbound").cloned().unwrap_or(Value::Null)) {
         Ok(outbound) => outbound,
         Err(error) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": error })),
     };
-    match deploy(apps, app, Spec { dir: PathBuf::from(dir), env, state, limits, outbound }).await {
+    match deploy(apps, app, Spec { dir: PathBuf::from(dir), env, state, limits, outbound, actors }).await {
         Ok(()) => json_response(StatusCode::OK, json!({ "deployed": true })),
         Err((status, message)) => json_response(status, json!({ "error": message })),
     }

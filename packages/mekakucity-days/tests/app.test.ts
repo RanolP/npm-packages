@@ -542,6 +542,33 @@ test("an app carries its deploy's outbound headers to their origin only, and the
   expect(await seen(days, `${own.origin}/id`)).toEqual({ app: "a2", from: "days" });
 }, 20000);
 
+test("an actor gives its isolate up once idle or used longest ago, and keeps its state", async () => {
+  const app = await actorApp();
+  await using days = await apps();
+  const deploy = (actors: object) => call(days.admin, "PUT", "/apps/a", JSON.stringify({ dir: app.dir, env: {}, state: app.state, actors }));
+  const isolate = async (name: string) => (await value(days.request("a", `/isolate?name=${name}`))) as { isolate: string; count: number };
+
+  expect((await deploy({ idleMs: 300, maxIsolates: null })).status).toBe(200);
+  const first = await isolate("x");
+  // Used again before it was idle that long: the same isolate.
+  expect(await isolate("x")).toEqual({ isolate: first.isolate, count: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const after = await isolate("x");
+  expect(after.isolate).not.toBe(first.isolate);
+  expect(after.count).toBe(3);
+
+  expect((await deploy({ idleMs: null, maxIsolates: 1 })).status).toBe(200);
+  const x = await isolate("x");
+  expect((await isolate("x")).isolate).toBe(x.isolate);
+  // A second actor takes the only isolate; the first comes back in a new one, from its last commit.
+  await isolate("y");
+  expect(await isolate("x")).toMatchObject({ count: x.count + 2 });
+  expect((await isolate("x")).isolate).not.toBe(x.isolate);
+
+  expect((await deploy({ maxIsolates: 0 })).status).toBe(400);
+  expect((await deploy({ pools: 1 })).status).toBe(400);
+}, 20000);
+
 test("an app's actors fetch with the app's outbound headers, renewed with the app's", async () => {
   using own = await identityServer();
   using other = await identityServer();
