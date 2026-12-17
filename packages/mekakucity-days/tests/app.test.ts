@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { type ClientRequest, type IncomingMessage, type ServerResponse, createServer, request as httpRequest } from "node:http";
 import { connect as http2Connect } from "node:http2";
-import { type AddressInfo, connect as netConnect } from "node:net";
+import { type AddressInfo, connect as netConnect, createServer as netServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,32 +24,49 @@ const read = (response: IncomingMessage) =>
     response.on("error", reject);
   });
 
-/** An HTTP/1.1 request on the Unix socket at `socketPath`. `answered` resolves at the response head. */
-const open = (socketPath: string, method: string, path: string, body?: string) => {
+/** Where days listens: its app port on loopback, or its admin socket. */
+type Target = { host: string; port: number } | { socketPath: string };
+
+/** An HTTP/1.1 request to `target`. `answered` resolves at the response head. */
+const open = (target: Target, method: string, path: string, body?: string) => {
   let request!: ClientRequest;
   const answered = new Promise<IncomingMessage>((resolve, reject) => {
-    request = httpRequest({ socketPath, method, path }, resolve);
+    request = httpRequest({ ...target, method, path }, resolve);
     request.on("error", reject);
   });
   if (body !== undefined) request.end(body);
   return { request, answered };
 };
 
-const call = async (socketPath: string, method: string, path: string, body?: string) => {
-  const { request, answered } = open(socketPath, method, path, body);
+const call = async (target: Target, method: string, path: string, body?: string) => {
+  const { request, answered } = open(target, method, path, body);
   if (body === undefined) request.end();
   return read(await answered);
 };
 
-/** A `days --apps` process with its app and admin sockets in a fresh directory, and `options` such as `--deployments`. */
+/** A loopback port no one listens on now. */
+const freePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const server = netServer().once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+
+/**
+ * A `days --apps` process with its app port on loopback and its admin socket in a fresh directory, and `options`
+ * such as `--deployments`.
+ */
 const apps = async (...options: string[]) => {
   const dir = await mkdtemp(join(tmpdir(), "days-apps-"));
-  const listen = join(dir, "app.sock");
-  const admin = join(dir, "admin.sock");
-  const args = ["--apps", "--listen", listen, "--admin", admin, ...options];
+  const listen = { host: "127.0.0.1", port: await freePort() };
+  const admin = { socketPath: join(dir, "admin.sock") };
+  const args = ["--apps", "--listen", `${listen.host}:${listen.port}`, "--admin", admin.socketPath, ...options];
   const child = spawn(daysBinary(), args, { stdio: ["ignore", "inherit", "inherit"] });
   const closed = new Promise((resolve) => child.on("close", resolve));
-  await vi.waitFor(() => expect(existsSync(listen) && existsSync(admin)).toBe(true), { timeout: 10000 });
+  // days binds the app port before the admin socket.
+  await vi.waitFor(() => expect(existsSync(admin.socketPath)).toBe(true), { timeout: 10000 });
   return {
     listen,
     admin,
@@ -127,7 +144,7 @@ test("an app isolate runs a Worker bundle's fetch handler with its bindings and 
 test("one h2c connection carries concurrent requests, each with its own async context", async () => {
   await using days = await apps();
   await days.deploy("a", {});
-  const session = http2Connect("http://app.local", { createConnection: () => netConnect(days.listen) });
+  const session = http2Connect("http://app.local", { createConnection: () => netConnect(days.listen.port, days.listen.host) });
   try {
     const finished: string[] = [];
     const get = (id: string, ms: number) =>
@@ -631,7 +648,7 @@ test("days sends each request's spans and logs, its actors' and fetch calls' inc
       expect((await days.deploy("a", {}, app.dir, app.state)).status).toBe(200);
       const answer = await new Promise<Answer>((resolve, reject) => {
         const request = httpRequest({
-          socketPath: days.listen,
+          ...days.listen,
           path: `/apps/a/fetch?to=${encodeURIComponent(`${origin}/echo`)}`,
           headers: { traceparent: `00-${caller.traceId}-${caller.spanId}-01` },
         }, (response) => read(response).then(resolve, reject));

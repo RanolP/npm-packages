@@ -99,7 +99,7 @@ With the default `MemoryStore`, state lives in the process's memory. Nothing sur
 
 ## Serve Worker-style apps (experimental)
 
-`days --apps --listen <app.sock> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>] [--telemetry <url>]` serves many Worker-style bundles from one process. Each app runs in its own isolate on its own thread. Both Unix sockets speak HTTP/1.1 and HTTP/2 without TLS (h2c).
+`days --apps --listen <host:port> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>] [--telemetry <url>]` serves many Worker-style bundles from one process. Each app runs in its own isolate on its own thread. Apps are served on the TCP address `--listen`, such as `0.0.0.0:8080` behind a reverse proxy, and managed on the Unix socket `--admin`, which only its owner can open. Both speak HTTP/1.1 and HTTP/2 without TLS (h2c).
 
 The admin socket, readable only by its owner, manages apps:
 
@@ -131,7 +131,7 @@ Add `--telemetry <url>` to send spans and logs. days POSTs them to `url` as batc
 
 Add `--deployments <file>` to keep the deployed apps across a restart. days writes every deploy that loaded, and drops every remove, into that file, which holds the apps' `env` and is readable only by its owner. A days started on the same file deploys those apps again; requests sent before they load wait for them. An app that fails to load then stays in the file for the next start.
 
-The app socket sends `/apps/<name>/...` to app `<name>` with the URL unchanged, so a bundle built for the base path `/apps/<name>` routes as it would anywhere else.
+The app port sends `/apps/<name>/...` to app `<name>` with the URL unchanged, so a bundle built for the base path `/apps/<name>` routes as it would anywhere else.
 
 - Request and response bodies stream both ways. HTTP/1.1 holds each connection, and HTTP/2 each stream, to the pace its client reads, so a slow client slows only its own request, and an upstream body the app streams from stops being read with it.
 - A client that goes away aborts the request's `signal` and cancels its response body, so an upstream `fetch` given that signal, or whose body the app returns, drops its connection.
