@@ -112,6 +112,8 @@ The admin socket, readable only by its owner, manages apps:
 - A redeploy keeps the running version serving until the new one loads. When the new one fails to load, the old one stays.
 - A remove lets requests in flight finish.
 
+Add `--deployments <file>` to keep the deployed apps across a restart. days writes every deploy that loaded, and drops every remove, into that file, which holds the apps' `env` and is readable only by its owner. A days started on the same file deploys those apps again; requests sent before they load wait for them. An app that fails to load then stays in the file for the next start.
+
 The app socket sends `/apps/<name>/...` to app `<name>` with the URL unchanged, so a bundle built for the base path `/apps/<name>` routes as it would anywhere else.
 
 - Request and response bodies stream both ways. HTTP/1.1 holds each connection, and HTTP/2 each stream, to the pace its client reads, so a slow client slows only its own request, and an upstream body the app streams from stops being read with it.

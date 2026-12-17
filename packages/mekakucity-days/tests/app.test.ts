@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { type ClientRequest, type IncomingMessage, type ServerResponse, createServer, request as httpRequest } from "node:http";
 import { connect as http2Connect } from "node:http2";
 import { type AddressInfo, connect as netConnect } from "node:net";
@@ -41,12 +41,13 @@ const call = async (socketPath: string, method: string, path: string, body?: str
   return read(await answered);
 };
 
-/** A `days --apps` process with its app and admin sockets in a fresh directory. */
-const apps = async () => {
+/** A `days --apps` process with its app and admin sockets in a fresh directory, keeping `deployments` if given. */
+const apps = async (deployments?: string) => {
   const dir = await mkdtemp(join(tmpdir(), "days-apps-"));
   const listen = join(dir, "app.sock");
   const admin = join(dir, "admin.sock");
-  const child = spawn(daysBinary(), ["--apps", "--listen", listen, "--admin", admin], { stdio: ["ignore", "inherit", "inherit"] });
+  const args = ["--apps", "--listen", listen, "--admin", admin, ...(deployments ? ["--deployments", deployments] : [])];
+  const child = spawn(daysBinary(), args, { stdio: ["ignore", "inherit", "inherit"] });
   const closed = new Promise((resolve) => child.on("close", resolve));
   await vi.waitFor(() => expect(existsSync(listen) && existsSync(admin)).toBe(true), { timeout: 10000 });
   return {
@@ -360,3 +361,28 @@ test("a deploy with a state file needs the actors bundle", async () => {
   expect(answer.status).toBe(422);
   expect(answer.body).toContain("actors.js is missing");
 });
+
+test("a days started on the deployments file serves what was deployed, as last deployed", async () => {
+  const app = await actorApp();
+  const deployments = join(await mkdtemp(join(tmpdir(), "days-deployments-")), "deployments.json");
+  {
+    await using days = await apps(deployments);
+    await days.deploy("a", { NAME: "one" });
+    await days.deploy("a", { NAME: "two" });
+    await days.deploy("b", { NAME: "beta" });
+    await days.remove("b");
+    await days.deploy("c", {}, app.dir, app.state);
+    expect(await value(days.request("c", "/add?by=2"))).toBe(2);
+    // A failed deploy keeps the version before it, in the file too.
+    expect((await days.deploy("a", {}, join(app.dir, "missing"))).status).toBe(422);
+  }
+  // It holds the apps' env, so only its owner reads it.
+  expect((await stat(deployments)).mode & 0o777).toBe(0o600);
+
+  await using days = await apps(deployments);
+  // Requests sent before the apps load again wait for them.
+  expect((await days.request("a", "/hello?id=x")).body).toBe("hello, two from x");
+  expect(await value(days.request("c", "/add?by=1"))).toBe(3);
+  expect(await days.request("b", "/hello")).toMatchObject({ status: 404 });
+  expect(JSON.parse((await call(days.admin, "GET", "/apps")).body)).toEqual({ apps: ["a", "c"] });
+}, 20000);
