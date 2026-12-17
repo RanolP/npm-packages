@@ -49,6 +49,20 @@ export class Counter extends Actor<Counter, { start: number }> {
     throw new RangeError(`refused ${amount}`);
   }
 
+  /**
+   * Adds 1, has `other` add 5, adds 10, and then waits until `until`, so a runtime that stops before then stops
+   * during it.
+   */
+  @action
+  async relay(other: ActorRef<Counter>, until: number): Promise<number> {
+    this.count += 1;
+    await other.add(5);
+    this.count += 10;
+    await other.add(0);
+    if (Date.now() < until) await new Promise((resolve) => setTimeout(resolve, until - Date.now()));
+    return this.count;
+  }
+
   @action
   async addAcross(amount: number, other: ActorRef<Counter>): Promise<number> {
     this.count += amount;

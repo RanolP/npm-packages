@@ -2,7 +2,16 @@ import * as Actors from "@mekakucity/actors";
 import { ActorRuntimeError } from "@mekakucity/actors";
 import { decode, encode, errorClassesOf, type Encoded } from "./codec.js";
 import type { StateData } from "./protocol.js";
-import { timerChanges, type DaysStore, type Delivery, type StoredActor, type StoredTimer, type StoreWrite } from "./store.js";
+import {
+  timerChanges,
+  type DaysStore,
+  type Delivery,
+  type JournalEntry,
+  type JournalReply,
+  type StoredActor,
+  type StoredTimer,
+  type StoreWrite,
+} from "./store.js";
 
 const errorClasses = errorClassesOf(Actors);
 
@@ -23,7 +32,12 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS pending_by_due ON pending (due_at, sequence);
   CREATE TABLE IF NOT EXISTS timers (actor TEXT NOT NULL, field TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (actor, field)) STRICT;
+  CREATE TABLE IF NOT EXISTS journal_entries (key TEXT PRIMARY KEY, actor TEXT NOT NULL, snapshot TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS journal_replies (key TEXT PRIMARY KEY, call TEXT NOT NULL, value TEXT NOT NULL) STRICT;
 `;
+
+/** Deletes the rows of a run's journal, its own key and every key under it. */
+const forgetRun = (table: string) => `DELETE FROM ${table} WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || '/'`;
 
 interface ActorRow { type: string; input: string; version: number }
 interface FieldRow { key: string; value: string }
@@ -82,8 +96,9 @@ export class SqlStore implements DaysStore {
     return `actor_${row.id}`;
   }
 
-  create(id: string, actor: Omit<StoredActor, "version">, key: string | null): void {
+  create(id: string, actor: Omit<StoredActor, "version">, key: string | null, reply?: JournalReply): void {
     this.#transaction(() => {
+      if (reply) this.#writeReply(reply);
       this.#db.prepare("INSERT INTO actors (id, type, input, version) VALUES (?, ?, ?, 0)").run(id, actor.type, pack(actor.input));
       this.#writeFields(id, actor.snapshot);
       this.#indexTimers(id, actor.snapshot);
@@ -92,7 +107,7 @@ export class SqlStore implements DaysStore {
     this.#actors.set(id, { ...actor, version: 0 });
   }
 
-  write({ commit, send = [], settle }: StoreWrite): readonly number[] {
+  write({ commit, send = [], settle, begin, finish, forget }: StoreWrite): readonly number[] {
     const stored = commit && this.actor(commit.actor);
     if (commit && !stored) throw new ActorRuntimeError(`Cannot commit unknown actor ${commit.actor}`);
     const sequences = this.#transaction(() => {
@@ -102,6 +117,17 @@ export class SqlStore implements DaysStore {
         this.#indexTimers(commit.actor, commit.changed);
       }
       if (settle !== undefined) this.#db.prepare("DELETE FROM pending WHERE sequence = ?").run(settle);
+      if (begin) {
+        this.#db.prepare("INSERT OR REPLACE INTO journal_entries (key, actor, snapshot) VALUES (?, ?, ?)").run(begin.key, begin.actor, pack(begin.snapshot));
+      }
+      if (finish) {
+        this.#db.prepare("DELETE FROM journal_entries WHERE key = ?").run(finish.key);
+        if (finish.reply) this.#writeReply(finish.reply);
+      }
+      if (forget !== undefined) {
+        this.#db.prepare(forgetRun("journal_entries")).run(forget);
+        this.#db.prepare(forgetRun("journal_replies")).run(forget);
+      }
       const insert = this.#db.prepare(
         "INSERT INTO pending (due_at, target_type, target_id, action, args) VALUES (?, ?, ?, ?, ?) RETURNING sequence",
       );
@@ -133,6 +159,16 @@ export class SqlStore implements DaysStore {
     return this.#timers;
   }
 
+  replied(key: string): JournalReply | undefined {
+    const row = this.#db.prepare("SELECT call, value FROM journal_replies WHERE key = ?").get(key) as { call: string; value: string } | undefined;
+    return row && { key, call: row.call, value: unpack(row.value) };
+  }
+
+  unfinished(): readonly JournalEntry[] {
+    const rows = this.#db.prepare("SELECT key, actor, snapshot FROM journal_entries").all() as { key: string; actor: string; snapshot: string }[];
+    return rows.map((row) => ({ key: row.key, actor: row.actor, snapshot: unpack(row.snapshot) as StateData }));
+  }
+
   fork(): DaysStore {
     throw new ActorRuntimeError("A SQLite store cannot fork: use MemoryStore for tests that fork");
   }
@@ -141,6 +177,10 @@ export class SqlStore implements DaysStore {
     if (this.#closed) return;
     this.#closed = true;
     this.#db.close();
+  }
+
+  #writeReply(reply: JournalReply): void {
+    this.#db.prepare("INSERT OR REPLACE INTO journal_replies (key, call, value) VALUES (?, ?, ?)").run(reply.key, reply.call, pack(reply.value));
   }
 
   #writeFields(actor: string, fields: StateData): void {

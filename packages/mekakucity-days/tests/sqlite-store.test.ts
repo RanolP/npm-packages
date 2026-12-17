@@ -99,6 +99,31 @@ test("messages a committed action sent survive a stop before their root ends", a
   });
 });
 
+test("a delivery the process stopped during runs again without repeating what it finished", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "days-sqlite-")), "state.db");
+  const until = Date.now() + 1500;
+
+  {
+    await using runtime = await start(file);
+    await runtime.run(async () => {
+      const other = await Actor.ofNamed(Counter, "other").orSpawn(() => ({ start: 0 }));
+      const relay = await Actor.ofNamed(Counter, "relay").orSpawn(() => ({ start: 0 }));
+      relay.relay.runDetached(other, until);
+    });
+    // The delivery commits both its segments, and the runtime stops while it waits.
+    await settle(300);
+  }
+
+  await settle(until - Date.now() + 50);
+  await using runtime = await start(file);
+  await settle(300);
+  await runtime.run(async () => {
+    // The rerun starts from the state before the delivery, and `other` added 5 once.
+    expect(await (await Actor.ofNamed(Counter, "relay").orThrow()).add(0)).toBe(11);
+    expect(await (await Actor.ofNamed(Counter, "other").orThrow()).add(0)).toBe(5);
+  });
+});
+
 test("one store at a time opens a file", () => {
   const file = join(mkdtempSync(join(tmpdir(), "days-sqlite-")), "state.db");
   const first = SqliteStore.open(file);
