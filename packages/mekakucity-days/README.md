@@ -98,7 +98,7 @@ With the default `MemoryStore`, state lives in the process's memory. Nothing sur
 
 ## Serve Worker-style apps (experimental)
 
-`days --apps --listen <app.sock> --admin <admin.sock>` serves many Worker-style bundles from one process. Each app runs in its own isolate on its own thread. Both Unix sockets speak HTTP/1.1 and HTTP/2 without TLS (h2c).
+`days --apps --listen <app.sock> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>]` serves many Worker-style bundles from one process. Each app runs in its own isolate on its own thread. Both Unix sockets speak HTTP/1.1 and HTTP/2 without TLS (h2c).
 
 The admin socket, readable only by its owner, manages apps:
 
@@ -111,6 +111,8 @@ The admin socket, readable only by its owner, manages apps:
 - A deploy loads `<dir>/index.js` and serves `<dir>/assets` as `ASSETS`. Requests sent before an app's first deploy loads wait for it.
 - A redeploy keeps the running version serving until the new one loads. When the new one fails to load, the old one stays.
 - A remove lets requests in flight finish.
+
+On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on connections already open. It lets the requests in flight finish and the apps' actors finish their running actions, then exits. A response that never ends holds the exit until the supervisor kills days, as `docker stop` does after its timeout; `--drain-timeout <seconds>` makes days exit after that long instead, cutting off what is still running. Committed actor state stays, and an action that did not finish runs again after the next start.
 
 Add `--deployments <file>` to keep the deployed apps across a restart. days writes every deploy that loaded, and drops every remove, into that file, which holds the apps' `env` and is readable only by its owner. A days started on the same file deploys those apps again; requests sent before they load wait for them. An app that fails to load then stays in the file for the next start.
 

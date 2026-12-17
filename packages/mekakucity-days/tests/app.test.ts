@@ -41,12 +41,12 @@ const call = async (socketPath: string, method: string, path: string, body?: str
   return read(await answered);
 };
 
-/** A `days --apps` process with its app and admin sockets in a fresh directory, keeping `deployments` if given. */
-const apps = async (deployments?: string) => {
+/** A `days --apps` process with its app and admin sockets in a fresh directory, and `options` such as `--deployments`. */
+const apps = async (...options: string[]) => {
   const dir = await mkdtemp(join(tmpdir(), "days-apps-"));
   const listen = join(dir, "app.sock");
   const admin = join(dir, "admin.sock");
-  const args = ["--apps", "--listen", listen, "--admin", admin, ...(deployments ? ["--deployments", deployments] : [])];
+  const args = ["--apps", "--listen", listen, "--admin", admin, ...options];
   const child = spawn(daysBinary(), args, { stdio: ["ignore", "inherit", "inherit"] });
   const closed = new Promise((resolve) => child.on("close", resolve));
   await vi.waitFor(() => expect(existsSync(listen) && existsSync(admin)).toBe(true), { timeout: 10000 });
@@ -60,6 +60,8 @@ const apps = async (deployments?: string) => {
       call(listen, method, `/apps/${app}${path}`, body),
     /** A request whose body the test writes and whose response it reads as it streams. */
     open: (app: string, path: string, method = "GET") => open(listen, method, `/apps/${app}${path}`),
+    terminate: () => child.kill("SIGTERM"),
+    closed,
     async [Symbol.asyncDispose]() {
       child.kill("SIGTERM");
       expect(await closed).toBe(0);
@@ -366,7 +368,7 @@ test("a days started on the deployments file serves what was deployed, as last d
   const app = await actorApp();
   const deployments = join(await mkdtemp(join(tmpdir(), "days-deployments-")), "deployments.json");
   {
-    await using days = await apps(deployments);
+    await using days = await apps("--deployments", deployments);
     await days.deploy("a", { NAME: "one" });
     await days.deploy("a", { NAME: "two" });
     await days.deploy("b", { NAME: "beta" });
@@ -379,10 +381,52 @@ test("a days started on the deployments file serves what was deployed, as last d
   // It holds the apps' env, so only its owner reads it.
   expect((await stat(deployments)).mode & 0o777).toBe(0o600);
 
-  await using days = await apps(deployments);
+  await using days = await apps("--deployments", deployments);
   // Requests sent before the apps load again wait for them.
   expect((await days.request("a", "/hello?id=x")).body).toBe("hello, two from x");
   expect(await value(days.request("c", "/add?by=1"))).toBe(3);
   expect(await days.request("b", "/hello")).toMatchObject({ status: 404 });
   expect(JSON.parse((await call(days.admin, "GET", "/apps")).body)).toEqual({ apps: ["a", "c"] });
 }, 20000);
+
+test("SIGTERM lets requests in flight and running actions finish, then days exits", async () => {
+  const app = await actorApp();
+  await using days = await apps();
+  await days.deploy("a", {});
+  await days.deploy("c", {}, app.dir, app.state);
+  const slow = days.open("a", "/slow?ms=500&id=late");
+  slow.request.end();
+  // Its action ends after its request answered; the drain waits for it too.
+  const ring = days.request("c", "/ring");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  days.terminate();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  // New requests are refused: a new connection fails, and a kept-alive one gets 503.
+  await days.request("a", "/hello").then(
+    (answer) => expect(answer).toMatchObject({ status: 503, body: "days is shutting down\n" }),
+    (error: NodeJS.ErrnoException) => expect(error.code).toMatch(/ECONNREFUSED|ENOENT|ECONNRESET/),
+  );
+  expect(await read(await slow.answered)).toMatchObject({ status: 200, body: JSON.stringify({ id: "late" }) });
+  expect((await ring).status).toBe(200);
+  expect(await days.closed).toBe(0);
+
+  // The ringing actor's detached message, sent with its commit, survived the stop.
+  await using again = await apps();
+  await again.deploy("c", {}, app.dir, app.state);
+  await vi.waitFor(async () => expect(await value(again.request("c", "/order"))).toEqual(["early", "late"]), { timeout: 5000 });
+}, 20000);
+
+test("--drain-timeout bounds how long SIGTERM waits for requests in flight", async () => {
+  await using days = await apps("--drain-timeout", "0.3");
+  await days.deploy("a", {});
+  const slow = days.open("a", "/slow?ms=5000");
+  slow.request.end();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  // Handled before days cuts it off, which can come before days exits.
+  const cutOff = expect(slow.answered).rejects.toThrow();
+  const stopped = Date.now();
+  days.terminate();
+  expect(await days.closed).toBe(0);
+  expect(Date.now() - stopped).toBeLessThan(2000);
+  await cutOff;
+});

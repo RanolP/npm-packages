@@ -333,13 +333,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let bundle = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--bundle", path] => path.to_owned(),
         ["--snapshot", bundle, out] => return write_snapshot(bundle, out),
-        ["--apps", "--listen", listen, "--admin", admin] => return app::run(listen, admin, None).await,
-        ["--apps", "--listen", listen, "--admin", admin, "--deployments", file] => return app::run(listen, admin, Some(file)).await,
-        _ => {
-            return Err(
-                "usage: days --bundle <file> | days --apps --listen <app.sock> --admin <admin.sock> [--deployments <file>]".into(),
-            );
-        }
+        ["--apps", ref options @ ..] => return app::run(app::Options::parse(options)?).await,
+        _ => return Err(format!("usage: days --bundle <file> | days --apps {}", app::Options::USAGE).into()),
     };
     let (output, mut lines_out) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {

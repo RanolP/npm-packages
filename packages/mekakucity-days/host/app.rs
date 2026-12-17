@@ -16,6 +16,11 @@
 //!   - `DELETE /apps/<name>` removes the app; requests in flight finish.
 //!   - `GET /apps` lists the deployed apps.
 //!
+//! On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on open ones, lets
+//! the requests in flight finish and the apps' actors finish their running actions, then exits. With
+//! `--drain-timeout SECONDS`, it exits after that long even if some have not finished; they are cut off as by a
+//! kill.
+//!
 //! With `--deployments FILE`, days keeps every deploy that loaded, and not removed since, in FILE (mode 0600, since
 //! it holds the apps' `env`). A days started on the same FILE deploys them again: requests wait for them as for a
 //! first deploy. An app whose deploy fails then stays in FILE for the next start.
@@ -509,9 +514,12 @@ fn spawn(
     vars: String,
     state: Option<PathBuf>,
     loaded: oneshot::Sender<Result<(), String>>,
+    alive: mpsc::Sender<()>,
 ) -> std::io::Result<mpsc::UnboundedSender<Job>> {
     let (jobs, receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name(format!("days-app-{app}")).spawn(move || {
+        // Held until the thread ends, so a drain can wait for every app thread.
+        let _alive = alive;
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime.block_on(serve(dir, vars, state, loaded, receiver)),
             Err(error) => {
@@ -546,6 +554,8 @@ struct Apps {
     specs: std::collections::BTreeMap<String, Spec>,
     /// The deployments file, if days keeps one.
     record: Option<PathBuf>,
+    /// Every app thread holds a clone. `None` once days drains: it starts no more versions.
+    alive: Option<mpsc::Sender<()>>,
 }
 
 impl Apps {
@@ -605,7 +615,13 @@ fn json_response(status: StatusCode, value: Value) -> Response<AppBody> {
 /// The app socket: runs `/apps/<name>/...` through app `<name>`.
 async fn handle(apps: Shared, request: Request<Incoming>) -> Result<Response<AppBody>, Infallible> {
     let app = request.uri().path().strip_prefix("/apps/").and_then(|rest| rest.split('/').next()).unwrap_or("").to_owned();
-    let jobs = apps.lock().expect("apps").live.get(&app).map(|version| version.jobs.clone());
+    let (draining, jobs) = {
+        let apps = apps.lock().expect("apps");
+        (apps.alive.is_none(), apps.live.get(&app).map(|version| version.jobs.clone()))
+    };
+    if draining {
+        return Ok(text(StatusCode::SERVICE_UNAVAILABLE, "days is shutting down\n"));
+    }
     let Some(jobs) = jobs else {
         return Ok(text(StatusCode::NOT_FOUND, format!("No app {app:?} is deployed\n")));
     };
@@ -656,10 +672,11 @@ fn deploy(apps: &Shared, app: String, spec: Spec) -> impl Future<Output = Result
     let (loaded, load) = oneshot::channel();
     let registered = (|| {
         let mut apps = apps.lock().expect("apps");
+        let alive = apps.alive.clone().ok_or((StatusCode::SERVICE_UNAVAILABLE, "days is shutting down".to_owned()))?;
         apps.generation += 1;
         let generation = apps.generation;
         let vars = Value::Object(spec.env.clone()).to_string();
-        let jobs = spawn(&app, spec.dir.clone(), vars, spec.state.clone(), loaded)
+        let jobs = spawn(&app, spec.dir.clone(), vars, spec.state.clone(), loaded, alive)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         let version = Version { generation, jobs };
         // The live version keeps serving until this one loads. A first version queues requests.
@@ -804,8 +821,52 @@ fn restore(path: &Path) -> Result<std::collections::BTreeMap<String, Spec>, Box<
     }
 }
 
-pub async fn run(listen: &str, admin_path: &str, deployments: Option<&str>) -> Result<(), Box<dyn Error>> {
+/// The options of `days --apps`.
+pub struct Options {
+    listen: String,
+    admin: String,
+    deployments: Option<String>,
+    drain_timeout: Option<Duration>,
+}
+
+impl Options {
+    pub const USAGE: &str = "--listen <app.sock> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>]";
+
+    pub fn parse(args: &[&str]) -> Result<Self, Box<dyn Error>> {
+        let usage = || format!("usage: days --apps {}", Self::USAGE);
+        let (mut listen, mut admin, mut deployments, mut drain_timeout) = (None, None, None, None);
+        for pair in args.chunks(2) {
+            let [flag, value] = pair else { return Err(usage().into()) };
+            let slot = match *flag {
+                "--listen" => &mut listen,
+                "--admin" => &mut admin,
+                "--deployments" => &mut deployments,
+                "--drain-timeout" => &mut drain_timeout,
+                _ => return Err(usage().into()),
+            };
+            if slot.replace((*value).to_owned()).is_some() {
+                return Err(format!("{flag} is given twice").into());
+            }
+        }
+        let drain_timeout = drain_timeout
+            .map(|seconds| {
+                seconds
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                    .ok_or_else(|| format!("--drain-timeout takes seconds, not {seconds:?}"))
+            })
+            .transpose()?;
+        Ok(Options { listen: listen.ok_or_else(usage)?, admin: admin.ok_or_else(usage)?, deployments, drain_timeout })
+    }
+}
+
+pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
+    let Options { listen, admin: admin_path, deployments, drain_timeout } = options;
+    let (listen, admin_path, deployments) = (listen.as_str(), admin_path.as_str(), deployments.as_deref());
     let apps: Shared = Arc::default();
+    let (alive, mut finished) = mpsc::channel::<()>(1);
+    apps.lock().expect("apps").alive = Some(alive);
     if let Some(path) = deployments {
         let path = PathBuf::from(path);
         let kept = restore(&path)?;
@@ -833,6 +894,26 @@ pub async fn run(listen: &str, admin_path: &str, deployments: Option<&str>) -> R
             accepted = admin_listener.accept() => accept(accepted, &apps, admin),
             _ = terminate.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+    drop((app_listener, admin_listener));
+    // Closing every version's jobs makes its thread finish its requests in flight and its actors' running
+    // actions, then end. The deployments file keeps the apps for the next start.
+    {
+        let mut apps = apps.lock().expect("apps");
+        apps.alive = None;
+        apps.live.clear();
+        apps.loading.clear();
+    }
+    // Connections keep running on this runtime meanwhile, so responses still stream to their clients.
+    let drained = async { while finished.recv().await.is_some() {} };
+    match drain_timeout {
+        None => drained.await,
+        Some(limit) => {
+            if tokio::time::timeout(limit, drained).await.is_err() {
+                // Returning ends the process, and with it the app threads still running.
+                eprintln!("days: requests or actor actions were still running after the {}s drain timeout", limit.as_secs_f64());
+            }
         }
     }
     let _ = std::fs::remove_file(listen);
