@@ -489,3 +489,55 @@ test("an app that keeps going over its limits starts again after a delay, answer
   expect(waiting.headers["retry-after"]).toBe("1");
   await vi.waitFor(async () => expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1"), { timeout: 5000 });
 }, 20000);
+
+/** An upstream that answers the identity headers it got, and redirects `/hop?to=<url>`. */
+const identityServer = async () => {
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://upstream");
+    request.resume();
+    if (url.pathname === "/hop") response.writeHead(302, { location: url.searchParams.get("to")! }).end();
+    else response.end(JSON.stringify({ app: request.headers["x-app-id"] ?? null, from: request.headers["x-from"] ?? null }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    [Symbol.dispose]() {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+};
+
+test("an app carries its deploy's outbound headers to their origin only, and they change without a reload", async () => {
+  using own = await identityServer();
+  using other = await identityServer();
+  const deployments = join(await mkdtemp(join(tmpdir(), "days-outbound-")), "deployments.json");
+  const seen = async (days: Awaited<ReturnType<typeof apps>>, to: string) =>
+    JSON.parse(((await value(days.request("a", `/fetch?to=${encodeURIComponent(to)}`))) as { body: string }).body) as unknown;
+  const identity = (app: string) => [{ origin: own.origin, headers: { "x-app-id": app, "x-from": "days" } }];
+  {
+    await using days = await apps("--deployments", deployments);
+    const deployed = await call(days.admin, "PUT", "/apps/a", JSON.stringify({ dir: fixture, env: {}, outbound: identity("a") }));
+    expect(deployed.status, deployed.body).toBe(200);
+    // Over the app's own x-from header.
+    expect(await seen(days, `${own.origin}/id`)).toEqual({ app: "a", from: "days" });
+    expect(await seen(days, `${other.origin}/id`)).toEqual({ app: null, from: "app" });
+    // A redirect keeps them within their origin only.
+    expect(await seen(days, `${own.origin}/hop?to=${encodeURIComponent(`${own.origin}/id`)}`)).toEqual({ app: "a", from: "days" });
+    expect(await seen(days, `${own.origin}/hop?to=${encodeURIComponent(`${other.origin}/id`)}`)).toEqual({ app: null, from: "app" });
+
+    // Renewed in the running version: a request in flight across the change still finishes.
+    const slow = days.open("a", "/slow?ms=300&id=kept");
+    slow.request.end();
+    expect(await call(days.admin, "PUT", "/apps/a/outbound", JSON.stringify(identity("a2")))).toMatchObject({ status: 200 });
+    expect(await read(await slow.answered)).toMatchObject({ status: 200, body: JSON.stringify({ id: "kept" }) });
+    expect(await seen(days, `${own.origin}/id`)).toEqual({ app: "a2", from: "days" });
+
+    expect((await call(days.admin, "PUT", "/apps/a/outbound", JSON.stringify([{ origin: `${own.origin}/path`, headers: {} }]))).status).toBe(400);
+    expect((await call(days.admin, "PUT", "/apps/a/outbound", JSON.stringify([{ origin: own.origin, headers: { host: "x" } }]))).status).toBe(400);
+    expect((await call(days.admin, "PUT", "/apps/b/outbound", "[]")).status).toBe(404);
+  }
+  // The deployments file keeps the renewed identity.
+  await using days = await apps("--deployments", deployments);
+  expect(await seen(days, `${own.origin}/id`)).toEqual({ app: "a2", from: "days" });
+}, 20000);
