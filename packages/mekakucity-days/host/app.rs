@@ -1,9 +1,9 @@
-//! `days --apps --listen <app.sock> --admin <admin.sock>` serves many Worker-style app bundles from one process.
+//! `days --apps --listen <host:port> --admin <admin.sock>` serves many Worker-style app bundles from one process.
 //! Each deployed app version runs in its own isolate on its own thread.
 //!
-//! Both sockets speak HTTP/1.1 and HTTP/2 without TLS (h2c).
+//! The app port and the admin socket both speak HTTP/1.1 and HTTP/2 without TLS (h2c).
 //!
-//! - The app socket sends `/apps/<name>/...` to app `<name>`, with the URL unchanged. Bodies stream both ways, and
+//! - The app port sends `/apps/<name>/...` to app `<name>`, with the URL unchanged. Bodies stream both ways, and
 //!   the connection's (HTTP/1.1) or stream's (HTTP/2) flow control holds an app to the pace its client reads. A
 //!   client that goes away aborts its request's `signal`.
 //! - The admin socket, readable only by its owner, manages apps:
@@ -825,7 +825,7 @@ fn route(apps: &Shared, app: &str) -> Result<mpsc::UnboundedSender<Job>, Respons
 /// How long a request waits for the version that replaces one that went over its limits.
 const REPLACEMENT_WAIT: Duration = Duration::from_secs(10);
 
-/// The app socket: runs `/apps/<name>/...` through app `<name>`.
+/// The app port: runs `/apps/<name>/...` through app `<name>`.
 async fn handle(apps: Shared, request: Request<Incoming>) -> Result<Response<AppBody>, Infallible> {
     let app = request.uri().path().strip_prefix("/apps/").and_then(|rest| rest.split('/').next()).unwrap_or("").to_owned();
     if let Err(answer) = route(&apps, &app) {
@@ -1088,8 +1088,9 @@ fn bind(path: &str) -> std::io::Result<UnixListener> {
 }
 
 /// Serves HTTP/1.1 or h2c on an accepted connection with `handler`.
-fn accept<F>(accepted: std::io::Result<(tokio::net::UnixStream, tokio::net::unix::SocketAddr)>, apps: &Shared, handler: fn(Shared, Request<Incoming>) -> F)
+fn accept<S, A, F>(accepted: std::io::Result<(S, A)>, apps: &Shared, handler: fn(Shared, Request<Incoming>) -> F)
 where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     F: Future<Output = Result<Response<AppBody>, Infallible>> + Send + 'static,
 {
     let stream = match accepted {
@@ -1178,7 +1179,7 @@ pub struct Options {
 }
 
 impl Options {
-    pub const USAGE: &str = "--listen <app.sock> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>] [--telemetry <url>]";
+    pub const USAGE: &str = "--listen <host:port> --admin <admin.sock> [--deployments <file>] [--drain-timeout <seconds>] [--telemetry <url>]";
 
     pub fn parse(args: &[&str]) -> Result<Self, Box<dyn Error>> {
         let usage = || format!("usage: days --apps {}", Self::USAGE);
@@ -1243,13 +1244,13 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
             });
         }
     }
-    let app_listener = bind(listen)?;
+    let app_listener = tokio::net::TcpListener::bind(listen).await.map_err(|error| format!("--listen {listen}: {error}"))?;
     let admin_listener = bind(admin_path)?;
     std::fs::set_permissions(admin_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
-            accepted = app_listener.accept() => accept(accepted, &apps, handle),
+            accepted = app_listener.accept() => accept(accepted.inspect(|(stream, _)| { let _ = stream.set_nodelay(true); }), &apps, handle),
             accepted = admin_listener.accept() => accept(accepted, &apps, admin),
             Some((app, generation, unstarted)) = stops.recv() => replace_stopped(&apps, app, generation, unstarted),
             _ = terminate.recv() => break,
@@ -1283,7 +1284,6 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     {
         eprintln!("days: telemetry still queued after 5 s was dropped");
     }
-    let _ = std::fs::remove_file(listen);
     let _ = std::fs::remove_file(admin_path);
     Ok(())
 }
