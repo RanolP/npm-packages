@@ -422,9 +422,11 @@ test("--drain-timeout bounds how long SIGTERM waits for requests in flight", asy
   const slow = days.open("a", "/slow?ms=5000");
   slow.request.end();
   await new Promise((resolve) => setTimeout(resolve, 100));
+  // Handled before days cuts it off, which can come before days exits.
+  const cutOff = expect(slow.answered).rejects.toThrow();
   const stopped = Date.now();
   days.terminate();
   expect(await days.closed).toBe(0);
   expect(Date.now() - stopped).toBeLessThan(2000);
-  await expect(slow.answered).rejects.toThrow();
+  await cutOff;
 });
