@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 type Output = mpsc::UnboundedSender<String>;
 
 /// How the actor isolates of a bundle are kept: a deploy's `actors`. An app's actors default to 4 isolates loaded
-/// ahead of use, an isolate stopped once its actor sat idle for 5 minutes, and at most 256 actor isolates.
+/// ahead of use, an isolate stopped once its actor sat idle for 5 minutes, and at most 128 actor isolates.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Isolates {
@@ -62,7 +62,7 @@ fn default_idle_ms() -> Option<u64> {
 }
 
 fn default_max_isolates() -> Option<usize> {
-    Some(256)
+    Some(128)
 }
 
 impl Default for Isolates {
