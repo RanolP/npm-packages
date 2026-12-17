@@ -351,7 +351,8 @@ let runtime: IsolateActorRuntime | undefined;
 
 const run = async (actor: string, body: InvokeBody): Promise<unknown> => {
   if (body.init) runtime = new IsolateActorRuntime(body.type, actor, body.init.input, body.init.snapshot, body.init.version);
-  if (!runtime) throw new ActorRuntimeError(`Actor ${actor} is not loaded in its isolate`);
+  // A fresh isolate, after the actor's last one went over its limits: the runtime loads the actor again.
+  if (!runtime) throw Object.assign(new ActorRuntimeError(`Actor ${actor} is not loaded in its isolate`), { isolateLost: "unstarted" });
   return body.action === undefined ? runtime.state() : runtime.invoke(body.action, body.args ?? [], body.carried, body.origin, body.timer);
 };
 

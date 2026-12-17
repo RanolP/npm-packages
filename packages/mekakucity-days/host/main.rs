@@ -13,9 +13,11 @@
 //! process (`days --snapshot <bundle> <out>`) makes: V8 runs in snapshotting mode for a whole process.
 
 mod app;
+mod limits;
 
 use deno_core::{JsRuntime, JsRuntimeForSnapshot, OpState, PollEventLoopOptions, RuntimeOptions, op2, v8};
 use deno_error::JsErrorBox;
+use limits::{Guard, Limits};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -90,24 +92,29 @@ enum Start {
     Source(Arc<String>),
 }
 
-fn load(start: &Start, link: Link) -> Result<JsRuntime, Box<dyn Error>> {
-    match start {
-        Start::Snapshot(snapshot) => Ok(JsRuntime::try_new(RuntimeOptions {
-            extensions: vec![days_host::init(link)],
-            startup_snapshot: Some(snapshot),
-            ..Default::default()
-        })?),
-        Start::Source(bundle) => {
-            let mut runtime = JsRuntime::try_new(RuntimeOptions {
-                extensions: vec![days_host::init(link)],
-                ..Default::default()
-            })?;
+fn load(start: &Start, link: Link, limits: Limits) -> Result<(JsRuntime, Guard), Box<dyn Error>> {
+    let mut runtime = JsRuntime::try_new(RuntimeOptions {
+        extensions: vec![days_host::init(link)],
+        startup_snapshot: match start {
+            Start::Snapshot(snapshot) => Some(snapshot),
+            Start::Source(_) => None,
+        },
+        create_params: limits.create_params(),
+        ..Default::default()
+    })?;
+    let guard = Guard::new(&mut runtime, limits);
+    if let Start::Source(bundle) = start {
+        let evaluated = guard.run(|| -> Result<(), Box<dyn Error>> {
             runtime.execute_script("<days:prelude>", include_str!("prelude.js"))?;
             runtime.execute_script("<days:bundle>", bundle.to_string())?;
             runtime.execute_script("<days:timers>", "delete globalThis.__daysLiveTimers")?;
-            Ok(runtime)
+            Ok(())
+        });
+        if let Err(error) = evaluated {
+            return Err(guard.exceeded().map_or(error, |reason| format!("The actor bundle stopped: {reason}").into()));
         }
     }
+    Ok((runtime, guard))
 }
 
 /// `days --snapshot <bundle> <out>`: evaluates the bundle and writes a V8 snapshot of the result to `out`.
@@ -180,21 +187,34 @@ fn failure(line: &str, message: &str) -> String {
     json!({ "t": "done", "id": id, "ok": false, "error": error }).to_string()
 }
 
-async fn run_actor(start: Start, link: Link, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
+/// A `done` line for an invoke whose isolate went over its limits and was dropped: an `ActorRuntimeError` whose
+/// `isolateLost` tells whether the invoke ran in the dropped isolate (`ran`) or got to it after (`unstarted`).
+fn lost(line: &str, reason: &str, ran: bool) -> String {
+    let id = serde_json::from_str::<Value>(line).ok().and_then(|value| value.get("id").cloned()).unwrap_or(Value::Null);
+    let message = format!("The actor's isolate was stopped: {reason}");
+    let lost = if ran { "ran" } else { "unstarted" };
+    let error = json!({ "t": "e", "v": { "name": "ActorRuntimeError", "message": message, "stack": null, "fields": { "isolateLost": lost } } });
+    json!({ "t": "done", "id": id, "ok": false, "error": error }).to_string()
+}
+
+async fn run_actor(start: Start, link: Link, limits: Limits, loading: Arc<Mutex<()>>, mut commands: mpsc::UnboundedReceiver<Command>) {
     let output = link.output.clone();
     // One isolate loads at a time, in the order they were started, so the one needed first is not slowed
     // down by the ones loading for later.
     let mut loaded = {
         let _turn = loading.lock().expect("loading lock");
-        load(&start, link).map_err(|error| error.to_string())
+        load(&start, link, limits).map_err(|error| error.to_string())
     };
     loop {
         let line = match &mut loaded {
             // Timers the actor left running keep firing between invocations.
-            Ok(runtime) => tokio::select! {
+            Ok((runtime, guard)) => tokio::select! {
                 biased;
                 line = commands.recv() => line,
-                result = runtime.run_event_loop(PollEventLoopOptions::default()) => {
+                result = guard.timed(runtime.run_event_loop(PollEventLoopOptions::default())) => {
+                    if guard.exceeded().is_some() {
+                        break;
+                    }
                     if let Err(error) = result {
                         eprintln!("days: actor event loop failed: {error}");
                     }
@@ -206,7 +226,7 @@ async fn run_actor(start: Start, link: Link, loading: Arc<Mutex<()>>, mut comman
         let line = match line {
             None => break,
             Some(Command::Assign(actor)) => {
-                if let Ok(runtime) = &mut loaded {
+                if let Ok((runtime, _)) = &mut loaded {
                     runtime.op_state().borrow_mut().put(Hosted(actor));
                 }
                 continue;
@@ -214,21 +234,39 @@ async fn run_actor(start: Start, link: Link, loading: Arc<Mutex<()>>, mut comman
             Some(Command::Line(line)) => line,
         };
         let reply = match &mut loaded {
-            Ok(runtime) => handle(runtime, &line).await.unwrap_or_else(|error| failure(&line, &error.to_string())),
+            Ok((runtime, guard)) => {
+                let reply = guard.timed(handle(runtime, &line)).await;
+                match guard.exceeded() {
+                    Some(reason) => {
+                        let _ = output.send(lost(&line, &reason, true));
+                        break;
+                    }
+                    None => reply.unwrap_or_else(|error| failure(&line, &error.to_string())),
+                }
+            }
             Err(error) => failure(&line, &format!("Could not load the actor bundle: {error}")),
         };
         if output.send(reply).is_err() {
-            break;
+            return;
+        }
+    }
+    // Went over its limits. The dispatcher sends the actor's next line to a fresh isolate once this closes; lines
+    // already sent here get told the isolate is gone, so the runtime starts the actor again from its last commit.
+    commands.close();
+    while let Some(command) = commands.recv().await {
+        if let Command::Line(line) = command {
+            let reason = loaded.as_ref().ok().and_then(|(_, guard)| guard.exceeded()).unwrap_or_default();
+            let _ = output.send(lost(&line, &reason, false));
         }
     }
 }
 
 /// Starts an isolate on its own thread. It loads the bundle at once and waits for `Command::Assign`.
-fn spawn_isolate(start: Start, link: Link, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
+fn spawn_isolate(start: Start, link: Link, limits: Limits, loading: Arc<Mutex<()>>) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
     let (sender, receiver) = mpsc::unbounded_channel();
     std::thread::Builder::new().name("days-isolate".to_owned()).spawn(move || {
         match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run_actor(start, link, loading, receiver)),
+            Ok(runtime) => runtime.block_on(run_actor(start, link, limits, loading, receiver)),
             Err(error) => eprintln!("days: could not start an actor thread: {error}"),
         }
     })?;
@@ -239,20 +277,21 @@ fn spawn_isolate(start: Start, link: Link, loading: Arc<Mutex<()>>) -> Result<mp
 struct Pool {
     start: Start,
     link: Link,
+    limits: Limits,
     loading: Arc<Mutex<()>>,
     idle: VecDeque<mpsc::UnboundedSender<Command>>,
 }
 
 impl Pool {
-    fn new(start: Start, link: Link) -> Result<Self, Box<dyn Error>> {
-        let mut pool = Pool { start, link, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
+    fn new(start: Start, link: Link, limits: Limits) -> Result<Self, Box<dyn Error>> {
+        let mut pool = Pool { start, link, limits, loading: Arc::new(Mutex::new(())), idle: VecDeque::new() };
         pool.fill()?;
         Ok(pool)
     }
 
     fn fill(&mut self) -> Result<(), Box<dyn Error>> {
         while self.idle.len() < POOL_SIZE {
-            self.idle.push_back(spawn_isolate(self.start.clone(), self.link.clone(), self.loading.clone())?);
+            self.idle.push_back(spawn_isolate(self.start.clone(), self.link.clone(), self.limits, self.loading.clone())?);
         }
         Ok(())
     }
@@ -260,7 +299,7 @@ impl Pool {
     fn take(&mut self, actor: String) -> Result<mpsc::UnboundedSender<Command>, Box<dyn Error>> {
         let sender = match self.idle.pop_front() {
             Some(sender) => sender,
-            None => spawn_isolate(self.start.clone(), self.link.clone(), self.loading.clone())?,
+            None => spawn_isolate(self.start.clone(), self.link.clone(), self.limits, self.loading.clone())?,
         };
         sender.send(Command::Assign(actor)).map_err(|_| "isolate thread stopped")?;
         self.fill()?;
@@ -279,17 +318,17 @@ struct Actors {
 
 impl Actors {
     fn start(bundle: &str, output: Output) -> Result<Self, Box<dyn Error>> {
-        Self::from(start_for(bundle)?, output)
+        Self::from(start_for(bundle)?, output, Limits::NONE)
     }
 
-    /// Actor isolates that evaluate `bundle` instead of starting from its snapshot.
-    fn evaluating(bundle: &str, output: Output) -> Result<Self, Box<dyn Error>> {
-        Self::from(Start::Source(Arc::new(std::fs::read_to_string(bundle)?)), output)
+    /// Actor isolates that evaluate `bundle` instead of starting from its snapshot, each held to `limits`.
+    fn evaluating(bundle: &str, output: Output, limits: Limits) -> Result<Self, Box<dyn Error>> {
+        Self::from(Start::Source(Arc::new(std::fs::read_to_string(bundle)?)), output, limits)
     }
 
-    fn from(start: Start, output: Output) -> Result<Self, Box<dyn Error>> {
+    fn from(start: Start, output: Output, limits: Limits) -> Result<Self, Box<dyn Error>> {
         let requests = Arc::new(Requests::default());
-        let pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() })?;
+        let pool = Pool::new(start, Link { output: output.clone(), requests: requests.clone() }, limits)?;
         Ok(Actors { pool, actors: HashMap::new(), requests, output })
     }
 
@@ -299,15 +338,17 @@ impl Actors {
         match envelope.get("t").and_then(Value::as_str) {
             Some("invoke") => {
                 let actor = envelope.get("actor").and_then(Value::as_str).ok_or("invoke without an actor")?.to_owned();
-                let sender = match self.actors.get(&actor) {
-                    Some(sender) => sender.clone(),
-                    None => {
-                        let sender = self.pool.take(actor.clone())?;
-                        self.actors.insert(actor, sender.clone());
-                        sender
+                // An isolate that went over its limits closes; the actor's next line goes to a fresh one.
+                let mut command = Command::Line(line);
+                if let Some(sender) = self.actors.get(&actor).filter(|sender| !sender.is_closed()) {
+                    match sender.send(command) {
+                        Ok(()) => return Ok(()),
+                        Err(mpsc::error::SendError(unsent)) => command = unsent,
                     }
-                };
-                sender.send(Command::Line(line)).map_err(|_| "actor thread stopped")?;
+                }
+                let sender = self.pool.take(actor.clone())?;
+                self.actors.insert(actor, sender.clone());
+                sender.send(command).map_err(|_| "actor thread stopped")?;
             }
             Some("reply") => {
                 let id = envelope.get("id").and_then(Value::as_u64).ok_or("reply without an id")?;

@@ -36,6 +36,15 @@ export default {
         return new Response(upstream.body, { status: upstream.status, headers: upstream.headers });
       }
       if (path === "/throw") throw new Error("handler failed");
+      if (path === "/hog") {
+        const kept = [];
+        for (;;) kept.push(new Array(100000).fill(Math.random()));
+      }
+      if (path === "/spin") {
+        const end = Date.now() + Number(url.searchParams.get("ms"));
+        while (Date.now() < end);
+        return new Response("spun");
+      }
       return env.ASSETS.fetch(new URL(path, url));
     });
   },

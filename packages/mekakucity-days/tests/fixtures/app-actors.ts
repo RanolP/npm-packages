@@ -16,6 +16,13 @@ export default {
           const counter = await Actor.ofNamed(Counter, "c").orSpawn(() => ({ start: 0 }));
           return json(await counter.add(Number(url.searchParams.get("by"))));
         }
+        case "spin": {
+          const counter = await Actor.ofNamed(Counter, "c").orSpawn(() => ({ start: 0 }));
+          return counter.spin(Number(url.searchParams.get("ms"))).then(
+            (count) => json({ count }),
+            (error: Error) => json({ error: `${error.name}: ${error.message}` }),
+          );
+        }
         case "ring":
           await (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).ringLate();
           return json(null);

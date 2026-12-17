@@ -53,8 +53,8 @@ const apps = async (...options: string[]) => {
   return {
     listen,
     admin,
-    deploy: (app: string, env: Record<string, string>, appDir = fixture, state?: string) =>
-      call(admin, "PUT", `/apps/${app}`, JSON.stringify({ dir: appDir, env, state })),
+    deploy: (app: string, env: Record<string, string>, appDir = fixture, state?: string, limits?: object) =>
+      call(admin, "PUT", `/apps/${app}`, JSON.stringify({ dir: appDir, env, state, limits })),
     remove: (app: string) => call(admin, "DELETE", `/apps/${app}`),
     request: (app: string, path: string, { method = "GET", body }: { method?: string; body?: string } = {}) =>
       call(listen, method, `/apps/${app}${path}`, body),
@@ -430,3 +430,62 @@ test("--drain-timeout bounds how long SIGTERM waits for requests in flight", asy
   expect(Date.now() - stopped).toBeLessThan(2000);
   await cutOff;
 });
+
+test("an app isolate that goes over its heap limit is replaced, and the other apps keep serving", async () => {
+  await using days = await apps();
+  await days.deploy("a", { NAME: "alpha" }, fixture, undefined, { heapMb: 64 });
+  await days.deploy("b", { NAME: "beta" });
+  expect((await days.request("a", "/hog")).status).toBe(500);
+  // The next request waits for the fresh version.
+  expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1");
+  expect((await days.request("b", "/hello?id=2")).body).toBe("hello, beta from 2");
+}, 20000);
+
+test("an app isolate whose JavaScript runs too long without awaiting is replaced", async () => {
+  await using days = await apps();
+  await days.deploy("a", { NAME: "alpha" }, fixture, undefined, { blockMs: 200 });
+  const started = Date.now();
+  expect((await days.request("a", "/spin?ms=5000")).status).toBe(500);
+  expect(Date.now() - started).toBeLessThan(2000);
+  expect(await days.request("a", "/spin?ms=10")).toMatchObject({ status: 200, body: "spun" });
+  expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1");
+}, 20000);
+
+test("an actor whose isolate goes over its limits fails that action and starts again from its last commit", async () => {
+  const app = await actorApp();
+  await using days = await apps();
+  await days.deploy("c", {}, app.dir, app.state, { blockMs: 200 });
+  expect(await value(days.request("c", "/add?by=2"))).toBe(2);
+  expect(await value(days.request("c", "/spin?ms=5000"))).toEqual({
+    error: "ActorRuntimeError: The actor's isolate was stopped: its JavaScript ran for over 200 ms without awaiting",
+  });
+  // The spin's +1000 never committed.
+  expect(await value(days.request("c", "/add?by=1"))).toBe(3);
+  expect(await value(days.request("c", "/spin?ms=10"))).toEqual({ count: 1003 });
+}, 20000);
+
+test("a deploy's limits must be known and above 0", async () => {
+  await using days = await apps();
+  expect((await days.deploy("a", {}, fixture, undefined, { heapMb: 0 })).status).toBe(400);
+  expect((await days.deploy("a", {}, fixture, undefined, { memoryMb: 64 })).status).toBe(400);
+});
+
+test("an app without limits gets Workers' 128 MiB heap, instead of taking days down", async () => {
+  await using days = await apps();
+  await days.deploy("a", { NAME: "alpha" });
+  expect((await days.request("a", "/hog")).status).toBe(500);
+  expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1");
+}, 20000);
+
+test("an app that keeps going over its limits starts again after a delay, answering 503 meanwhile", async () => {
+  await using days = await apps();
+  await days.deploy("a", { NAME: "alpha" }, fixture, undefined, { blockMs: 100 });
+  // The first stop starts the next version at once.
+  expect((await days.request("a", "/spin?ms=5000")).status).toBe(500);
+  expect((await days.request("a", "/spin?ms=5000")).status).toBe(500);
+  // The second stop in a row waits a second.
+  const waiting = await days.request("a", "/hello");
+  expect(waiting).toMatchObject({ status: 503, body: 'App "a" is restarting\n' });
+  expect(waiting.headers["retry-after"]).toBe("1");
+  await vi.waitFor(async () => expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1"), { timeout: 5000 });
+}, 20000);
