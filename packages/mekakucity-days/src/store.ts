@@ -30,6 +30,24 @@ export interface StoredTimer {
   readonly at: number;
 }
 
+/**
+ * The call journal of a delivery or timer run that may run again after a restart. Keys form a tree: the run's own
+ * key, then `<parent>/<n>` for the n-th call or spawn an action under that key made.
+ */
+export interface JournalEntry {
+  /** The state an action under `key` started from, kept from its first commit until its last. */
+  readonly key: string;
+  readonly actor: string;
+  readonly snapshot: StateData;
+}
+
+/** What a finished call or spawn answered, and what it was, so a run that made another one does not reuse it. */
+export interface JournalReply {
+  readonly key: string;
+  readonly call: string;
+  readonly value: unknown;
+}
+
 /** What one {@link DaysStore.write} changes, all or nothing. */
 export interface StoreWrite {
   /** An actor's commit: the state fields that changed, and the version they make. */
@@ -38,6 +56,12 @@ export interface StoreWrite {
   readonly send?: readonly Detached[];
   /** A queued message that was delivered or dropped. Settling a message that is not queued does nothing. */
   readonly settle?: number;
+  /** Keeps the state an action started from, at its first commit. */
+  readonly begin?: JournalEntry;
+  /** Ends an action under a journal key: drops its start state, and keeps its answer when given. */
+  readonly finish?: { readonly key: string; readonly reply?: JournalReply };
+  /** Drops the journal of a run, every key under it included, once the run settled. */
+  readonly forget?: string;
 }
 
 /**
@@ -50,12 +74,16 @@ export interface DaysStore {
   named(type: string, key: string): string | undefined;
   /** An id no actor of this store has had. */
   newId(): string;
-  /** Stores a new actor at version 0, bound to `key` when given. */
-  create(id: string, actor: Omit<StoredActor, "version">, key: string | null): void;
+  /** Stores a new actor at version 0, bound to `key` when given, and keeps `reply` in the journal with it. */
+  create(id: string, actor: Omit<StoredActor, "version">, key: string | null, reply?: JournalReply): void;
   /** Applies `write` whole and answers the sequences of the messages it queued, in send order. */
   write(write: StoreWrite): readonly number[];
   /** Queued messages by due time, then sequence. */
   pending(): readonly Delivery[];
+  /** The journaled answer of the call or spawn at `key`. */
+  replied(key: string): JournalReply | undefined;
+  /** The start states of actions that began under a journal key and never ended: a process stopped during them. */
+  unfinished(): readonly JournalEntry[];
   /** The timers in the actors' state fields, by due time. A store keeps them in step with every commit. */
   timers(): readonly StoredTimer[];
   /** A copy whose writes leave this store unchanged. Stores that cannot copy themselves throw. */
@@ -80,17 +108,24 @@ export const timerChanges = (actor: string, fields: StateData): { set: StoredTim
 
 const timerKey = (actor: string, field: string): string => `${actor}\0${field}`;
 
+/** Whether journal key `key` is `run` or under it. */
+export const underRun = (key: string, run: string): boolean => key === run || key.startsWith(`${run}/`);
+
 /** Keeps everything in this process's memory: nothing survives it. The default store, and the one tests fork. */
 export class MemoryStore implements DaysStore {
   #actors: Map<string, StoredActor>;
   #named: Map<string, string>;
   #pending: readonly Delivery[];
   #timers: Map<string, StoredTimer>;
+  #entries: Map<string, JournalEntry>;
+  #replies: Map<string, JournalReply>;
   #nextId: number;
   #nextSequence: number;
 
   constructor() {
     this.#timers = new Map();
+    this.#entries = new Map();
+    this.#replies = new Map();
     this.#actors = new Map();
     this.#named = new Map();
     this.#pending = [];
@@ -110,18 +145,27 @@ export class MemoryStore implements DaysStore {
     return `actor_${this.#nextId++}`;
   }
 
-  create(id: string, actor: Omit<StoredActor, "version">, key: string | null): void {
+  create(id: string, actor: Omit<StoredActor, "version">, key: string | null, reply?: JournalReply): void {
+    if (reply) this.#replies.set(reply.key, reply);
     this.#actors.set(id, { ...actor, version: 0 });
     if (key !== null) this.#named.set(namedKey(actor.type, key), id);
     this.#indexTimers(id, actor.snapshot);
   }
 
-  write({ commit, send = [], settle }: StoreWrite): readonly number[] {
+  write({ commit, send = [], settle, begin, finish, forget }: StoreWrite): readonly number[] {
     if (commit) {
       const stored = this.#actors.get(commit.actor);
       if (!stored) throw new ActorRuntimeError(`Cannot commit unknown actor ${commit.actor}`);
       this.#actors.set(commit.actor, { ...stored, snapshot: { ...stored.snapshot, ...commit.changed }, version: commit.version });
       this.#indexTimers(commit.actor, commit.changed);
+    }
+    if (begin) this.#entries.set(begin.key, begin);
+    if (finish) {
+      this.#entries.delete(finish.key);
+      if (finish.reply) this.#replies.set(finish.key, finish.reply);
+    }
+    if (forget !== undefined) {
+      for (const map of [this.#entries, this.#replies]) for (const key of [...map.keys()]) if (underRun(key, forget)) map.delete(key);
     }
     const queued = send.map((message) => ({ ...message, sequence: this.#nextSequence++ }));
     const kept = settle === undefined ? this.#pending : this.#pending.filter((message) => message.sequence !== settle);
@@ -137,6 +181,14 @@ export class MemoryStore implements DaysStore {
     return [...this.#timers.values()].sort((left, right) => left.at - right.at);
   }
 
+  replied(key: string): JournalReply | undefined {
+    return this.#replies.get(key);
+  }
+
+  unfinished(): readonly JournalEntry[] {
+    return [...this.#entries.values()];
+  }
+
   fork(): DaysStore {
     const copy = new MemoryStore();
     // Entries are never mutated, so copies of the maps are enough.
@@ -144,6 +196,8 @@ export class MemoryStore implements DaysStore {
     copy.#named = new Map(this.#named);
     copy.#pending = this.#pending;
     copy.#timers = new Map(this.#timers);
+    copy.#entries = new Map(this.#entries);
+    copy.#replies = new Map(this.#replies);
     copy.#nextId = this.#nextId;
     copy.#nextSequence = this.#nextSequence;
     return copy;

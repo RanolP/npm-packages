@@ -55,6 +55,11 @@ export interface InvokeBody {
   readonly timer?: string;
   /** The span of the action, which the isolate runs it inside. */
   readonly trace?: TraceContext;
+  /**
+   * The action is journaled: it may run again after a restart. Its last commit is sent even with no changes, and
+   * carries its result when it returns, so the journal keeps the answer with the commit.
+   */
+  readonly journaled?: true;
 }
 
 /** A span, as a trace context: what work under it records as its parent. */
@@ -69,7 +74,7 @@ export type HostRequest =
    * `changed` holds only the fields whose values changed since the actor's last commit. `end` marks the
    * action's last commit: `return` commits the detached messages it sent with it, `throw` drops them.
    */
-  | { readonly op: "commit"; readonly changed: StateData; readonly end?: "return" | "throw" }
+  | { readonly op: "commit"; readonly changed: StateData; readonly end?: "return" | "throw"; readonly result?: unknown }
   | { readonly op: "spawn"; readonly type: string; readonly input: unknown; readonly key: string | null }
   | { readonly op: "resolve"; readonly type: string; readonly key: string }
   | { readonly op: "call"; readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[] }

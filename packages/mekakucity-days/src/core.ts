@@ -51,10 +51,27 @@ const tracer = (): Tracer | undefined => (globalThis as { __daysApp?: { trace?: 
 /** OpenTelemetry's SpanKind.SERVER, which celld gives a Durable Object call too. */
 const SERVER = 2;
 
+/**
+ * Where an action stands in the journal of a delivery or timer run, which runs again if the process stops during
+ * it. `key` is the run's own key for the action that starts it, else `<caller's key>/<n>`.
+ */
+interface Journaled {
+  readonly key: string;
+  /** The action that starts the run: its last commit drops the run's journal. */
+  readonly run: boolean;
+  /** What the action is, so a run that makes another call at this key does not take its answer. */
+  readonly call: string;
+  /** Calls and spawns the action made so far, which number their keys. */
+  calls: number;
+  /** Its first commit kept the state it started from. */
+  begun: boolean;
+}
+
 /** The action an actor is running. Its messages reach the root only if it commits. */
 interface Frame {
   readonly root: Root;
   readonly chain: Chain;
+  readonly journal: Journaled | undefined;
   /** The queued message this action delivers; it leaves the store with the action's last commit. */
   readonly delivers: number | undefined;
   readonly outbox: { readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[]; readonly schedule: ActorDetachedSchedule }[];
@@ -88,11 +105,17 @@ export class DaysCore {
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** Set by `drain()`: nothing more is delivered. */
   #draining = false;
+  /**
+   * Set by `close()`: a delivery or timer run that its isolate stopping ends stays in the store, so the next
+   * runtime runs it again.
+   */
+  #closing = false;
 
   /** `connect` starts the isolates, which send the requests of running actions to the handler it gets. */
   constructor(connect: (onRequest: HostRequestHandler) => ActorIsolates, store: DaysStore) {
     this.#stores = [store];
     this.#isolates = connect((actor, request) => this.#answer(actor, request));
+    this.#recover();
     // Messages a previous runtime left queued in the store.
     this.#arm();
   }
@@ -107,14 +130,18 @@ export class DaysCore {
     this.#schedule(own);
   }
 
-  async spawn(type: string, input: unknown, key: string | null): Promise<ActorView> {
+  /** Spawns an actor. With `journal`, a key the run journals the spawn at, a run that spawned there already reuses it. */
+  async spawn(type: string, input: unknown, key: string | null, journal?: string): Promise<ActorView> {
     const store = this.#store;
+    const call = `spawn:${type}`;
+    const spawned = journal === undefined ? undefined : store.replied(journal);
+    if (spawned?.call === call && store.actor(spawned.value as string)) return this.read({ type, id: spawned.value as string });
     const id = store.newId();
     const cloned = cloneOrThrow(input, (cause) => new ActorRuntimeError("Actor input must be structuredClone-serializable", { cause }));
     this.#touch(id);
     const snapshot = await this.#isolates.invoke(id, { type, init: { input: cloned, snapshot: null, version: 0 } }) as StateData;
     this.#loaded.add(id);
-    store.create(id, { type, input: cloned, snapshot }, key);
+    store.create(id, { type, input: cloned, snapshot }, key, journal === undefined ? undefined : { key: journal, call, value: id });
     return { id, version: 0, snapshot };
   }
 
@@ -172,6 +199,7 @@ export class DaysCore {
   /** Stops deliveries and the isolates, then closes the store. */
   async close(): Promise<void> {
     this.#draining = true;
+    this.#closing = true;
     clearTimeout(this.#timer);
     this.#timer = undefined;
     await this.#isolates.close();
@@ -194,13 +222,34 @@ export class DaysCore {
     return stored;
   }
 
-  /** Runs one action in the target's mailbox. Joins the mailbox synchronously, so callers keep their order. */
+  /**
+   * After a stop during delivery and timer runs, puts each actor an unfinished action of theirs committed to back
+   * at the state the action started from. The runs go again, and the calls their actions finished answer from the
+   * journal instead of running twice.
+   */
+  #recover(): void {
+    for (const { key, actor, snapshot } of this.#store.unfinished()) {
+      const stored = this.#store.actor(actor);
+      this.#store.write({ ...(stored ? { commit: { actor, changed: snapshot, version: stored.version + 1 } } : {}), finish: { key } });
+    }
+  }
+
+  /**
+   * Runs one action in the target's mailbox. Joins the mailbox synchronously, so callers keep their order. With
+   * `key`, the action is journaled there: a run that finished it already answers from the journal.
+   */
   #call(
     root: Root, chain: Chain, target: ActorDescriptor, action: string, args: readonly unknown[], delivers?: number,
-    timer?: string,
+    timer?: string, key?: string,
   ): Promise<CallReply> {
+    const call = `${target.id}.${action}`;
     try {
       this.#stored(target);
+      const replied = key === undefined ? undefined : this.#store.replied(key);
+      if (replied?.call === call) {
+        const after = this.#stored(target);
+        return Promise.resolve({ value: replied.value, version: after.version, snapshot: after.snapshot });
+      }
     } catch (error) {
       return Promise.reject(error);
     }
@@ -212,13 +261,15 @@ export class DaysCore {
       // The action's span, with the time it waited in the mailbox; calls it makes go under it.
       const span = spans?.start(`${target.type}.${action}`, SERVER, { cell: target.id, queue_wait_us: spans.now() - queued }, chain.trace) ?? null;
       const trace = span ? { traceId: span.traceId, spanId: span.spanId } : chain.trace;
-      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, delivers, outbox: [] };
+      const journal = key === undefined ? undefined : { key, run: delivers !== undefined || timer !== undefined, call, calls: 0, begun: false };
+      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, journal, delivers, outbox: [] };
       this.#frames.set(target.id, frame);
       try {
         const { carried, origin } = chain;
         // The action's last commit stored or dropped the messages it sent.
         const value = await this.#invoke(target.id, stored, {
           type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),
+          ...(journal ? { journaled: true as const } : {}),
         });
         span?.end({});
         const after = this.#stored(target);
@@ -276,7 +327,8 @@ export class DaysCore {
       case "commit": {
         const stored = this.#store.actor(actor);
         if (!stored) throw new ActorKilledError(actor);
-        const { changed, end } = request;
+        const { changed, end, result } = request;
+        const { journal } = frame;
         // A commit with no changes only carries messages, and keeps the version for read observers.
         const version = Object.keys(changed).length > 0 ? stored.version + 1 : stored.version;
         const committedAt = Date.now();
@@ -286,10 +338,19 @@ export class DaysCore {
           : [];
         // The last commit of a delivered action settles its message in the same write, so a restart never runs
         // an action twice once it finished.
+        // A journaled action keeps the state it started from with its first commit, until its last; that one keeps
+        // its answer, or ends the run's journal for the action that starts the run.
+        const begins = journal && !end && !journal.begun && version !== stored.version;
+        if (begins) journal.begun = true;
         const sequences = this.#store.write({
           ...(version === stored.version ? {} : { commit: { actor, changed, version } }),
           send,
           ...(end && frame.delivers !== undefined ? { settle: frame.delivers } : {}),
+          ...(begins ? { begin: { key: journal.key, actor, snapshot: stored.snapshot } } : {}),
+          ...(journal && end && journal.run ? { forget: journal.key } : {}),
+          ...(journal && end && !journal.run
+            ? { finish: { key: journal.key, ...(end === "return" ? { reply: { key: journal.key, call: journal.call, value: result } } : {}) } }
+            : {}),
         });
         for (const sequence of sequences) this.#held.add(sequence);
         frame.root.committed.push(...sequences);
@@ -298,17 +359,22 @@ export class DaysCore {
         return version;
       }
       case "spawn":
-        return this.spawn(request.type, request.input, request.key);
+        return this.spawn(request.type, request.input, request.key, this.#nextKey(frame));
       case "resolve":
         return this.resolve(request.type, request.key);
       case "read":
         return this.read(request.target);
       case "call":
-        return this.#call(frame.root, frame.chain, request.target, request.action, request.args);
+        return this.#call(frame.root, frame.chain, request.target, request.action, request.args, undefined, undefined, this.#nextKey(frame));
       case "detach":
         frame.outbox.push({ target: request.target, action: request.action, args: request.args, schedule: request.schedule });
         return null;
     }
+  }
+
+  /** The journal key of the next call or spawn a journaled action makes. */
+  #nextKey(frame: Frame): string | undefined {
+    return frame.journal && `${frame.journal.key}/${frame.journal.calls++}`;
   }
 
   #schedule(messages: readonly Detached[]): void {
@@ -351,12 +417,14 @@ export class DaysCore {
       const chain: Chain = { actors: new Set(), carried: undefined, origin: message.target };
       // A failed delivery is dropped; messages its action committed before failing still go out. The action's
       // last commit already settled the message if it wrote anything; this settles it otherwise.
+      const key = `m${message.sequence}`;
       const settle = () => {
+        if (this.#closing) return;
         this.#inFlight.delete(message.sequence);
-        this.#store.write({ settle: message.sequence });
+        this.#store.write({ settle: message.sequence, forget: key });
         this.#release(root.committed);
       };
-      const delivery = this.#call(root, chain, message.target, message.action, message.args, message.sequence)
+      const delivery = this.#call(root, chain, message.target, message.action, message.args, message.sequence, undefined, key)
         .then(settle, settle)
         .finally(() => this.#deliveries.delete(delivery));
       this.#deliveries.add(delivery);
@@ -381,8 +449,12 @@ export class DaysCore {
     const root = this.root();
     // Like a detached action, a timer's run carries no context and starts a chain that originates at its actor.
     const chain: Chain = { actors: new Set(), carried: undefined, origin: target };
+    // A retry is due at another time, so it is another run.
+    const run = `t${JSON.stringify([actor, field, timer.at])}`;
     const settle = (error?: unknown) => {
+      if (this.#closing) return;
       this.#firing.delete(key);
+      this.#store.write({ forget: run });
       if (this.#store.actor(actor)?.snapshot[field] === timer) {
         // The run failed before the isolate could write its field, so running it again would fail the same way.
         this.#stuck.add(key);
@@ -390,10 +462,10 @@ export class DaysCore {
       }
       this.#release(root.committed);
     };
-    const run = this.#call(root, chain, target, timer.$timer, timer.params, undefined, field)
+    const running = this.#call(root, chain, target, timer.$timer, timer.params, undefined, field, run)
       .then(() => settle(), settle)
-      .finally(() => this.#deliveries.delete(run));
-    this.#deliveries.add(run);
+      .finally(() => this.#deliveries.delete(running));
+    this.#deliveries.add(running);
   }
 
   #runnable({ actor, field }: StoredTimer): boolean {

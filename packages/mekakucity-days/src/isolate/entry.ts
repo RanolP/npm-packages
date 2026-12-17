@@ -91,6 +91,8 @@ class IsolateActorRuntime extends ActorRuntime {
   #sent = false;
   /** Timers the running action made; each must end up in a top-level `@state` field. */
   #made = new Set<AnyTimer>();
+  /** The running action is journaled: its last commit always goes out, with its result. */
+  #journaled = false;
 
   constructor(type: string, id: string, input: unknown, snapshot: StateData | null, version: number) {
     super();
@@ -113,7 +115,9 @@ class IsolateActorRuntime extends ActorRuntime {
    */
   async invoke(
     actionName: string, args: readonly unknown[], carried: unknown, origin: ActorDescriptor | undefined, timer?: string,
+    journaled = false,
   ): Promise<unknown> {
+    this.#journaled = journaled;
     const entry = this.#values();
     const fired = timer === undefined ? undefined : entry[timer];
     if (timer !== undefined && !isTimer(fired)) throw new ActorRuntimeError(`Actor ${this.#self.id} has no timer in ${timer}`);
@@ -132,7 +136,7 @@ class IsolateActorRuntime extends ActorRuntime {
       }
       // A timer's run ends it, unless the action stored another timer in its field.
       if (timer !== undefined && this.#values()[timer] === fired) restoreState(this.#record(), { [timer]: null }, (value) => value);
-      await this.#commit("return");
+      await this.#commit("return", result);
     } catch (error) {
       this.#open.delete(invocation);
       restoreState(this.#record(), entry, (value) => value);
@@ -287,15 +291,19 @@ class IsolateActorRuntime extends ActorRuntime {
    * Persists the fields that changed since the last commit, and reports the new version. The action's last
    * commit (`end`) is also where the test process stores or drops the detached messages the action sent.
    */
-  async #commit(end?: "return" | "throw"): Promise<void> {
+  async #commit(end?: "return" | "throw", result?: unknown): Promise<void> {
     const next = this.#values();
     const changed = Object.keys(next).filter((key) => next[key] !== this.#committed[key]);
-    if (changed.length === 0 && !(end === "return" && this.#sent)) return;
+    if (changed.length === 0 && !(end === "return" && this.#sent) && !(end && this.#journaled)) return;
     const fields = cloneOrThrow(
       Object.fromEntries(changed.map((key) => [key, next[key]])),
       (cause) => new ActorStateSerializationError(this.#self.id, cause),
     );
-    const version = await request(end ? { op: "commit", changed: fields, end } : { op: "commit", changed: fields }) as number;
+    const version = await request(
+      end
+        ? { op: "commit", changed: fields, end, ...(this.#journaled && end === "return" ? { result } : {}) }
+        : { op: "commit", changed: fields },
+    ) as number;
     this.#committed = next;
     this.#version = version;
     if (changed.length === 0) return;
@@ -357,8 +365,8 @@ const run = async (actor: string, body: InvokeBody): Promise<unknown> => {
   // A fresh isolate, after the actor's last one went over its limits: the runtime loads the actor again.
   if (!runtime) throw Object.assign(new ActorRuntimeError(`Actor ${actor} is not loaded in its isolate`), { isolateLost: "unstarted" });
   if (body.action === undefined) return runtime.state();
-  const { action, args = [], carried, origin, timer } = body;
-  const invoke = () => runtime!.invoke(action, args, carried, origin, timer);
+  const { action, args = [], carried, origin, timer, journaled } = body;
+  const invoke = () => runtime!.invoke(action, args, carried, origin, timer, journaled === true);
   // Its console lines and fetch calls go under the action's span.
   return body.trace ? trace().run(body.trace, invoke) : invoke();
 };
