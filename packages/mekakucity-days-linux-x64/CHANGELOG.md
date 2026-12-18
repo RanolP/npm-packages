@@ -1,5 +1,7 @@
 # @mekakucity/days-linux-x64
 
+## 1.9.0
+
 ## 1.8.0
 
 ## 1.7.0
