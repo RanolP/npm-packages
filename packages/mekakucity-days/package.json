@@ -25,6 +25,11 @@
       "types": "./dist/vitest.d.ts",
       "import": "./dist/vitest.js",
       "default": "./dist/vitest.js"
+    },
+    "./vitest-pool": {
+      "types": "./dist/vitest-pool.d.ts",
+      "import": "./dist/vitest-pool.js",
+      "default": "./dist/vitest-pool.js"
     }
   },
   "repository": {
@@ -40,7 +45,7 @@
   "license": "MIT",
   "peerDependencies": {
     "@mekakucity/actors": ">=0.10.0 <1",
-    "vitest": "^4.1.0"
+    "vitest": "~4.1.0"
   },
   "peerDependenciesMeta": {
     "vitest": {
@@ -52,12 +57,13 @@
   },
   "optionalDependencies": {
     "@mekakucity/days-darwin-arm64": "workspace:*",
-    "@mekakucity/days-linux-x64": "workspace:*",
-    "@mekakucity/days-linux-arm64": "workspace:*"
+    "@mekakucity/days-linux-arm64": "workspace:*",
+    "@mekakucity/days-linux-x64": "workspace:*"
   },
   "devDependencies": {
     "@mekakucity/actors": "workspace:*",
     "@types/node": "^24.0.1",
+    "pathe": "^2.0.3",
     "tsdown": "^0.12.7",
     "typescript": "catalog:",
     "vitest": "^4.1.0"

@@ -2,7 +2,7 @@ import { build, type Plugin } from "esbuild";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/ ships with the package, so this resolves from both src/*.ts and dist/*.js.
@@ -93,39 +93,58 @@ const fingerprint = async (path: string): Promise<string> => {
   return `${stats.size}:${stats.mtimeMs}`;
 };
 
-const writeWhole = async (path: string, data: string): Promise<void> => {
+/** Writes `data` to `path` so that readers see the old file or the whole new one. */
+export const writeWhole = async (path: string, data: string): Promise<void> => {
   const partial = `${path}.${randomUUID()}`;
   await writeFile(partial, data);
   await rename(partial, path);
 };
 
 interface Manifest {
-  readonly bundle: string;
-  /** Fingerprints of the files the bundle was built from. */
+  readonly output: string;
+  /** Fingerprints of the files the output was built from. */
   readonly inputs: Record<string, string>;
 }
+
+/** A built text and the files it was built from. */
+export interface Built {
+  readonly text: string;
+  readonly inputs: readonly string[];
+}
+
+/**
+ * The output of `build`, from a cache in the temp directory while none of the files it was built from changed.
+ * `key` names what is built; `name` places an output in the cache directory by its digest, which also covers
+ * `salt`.
+ */
+export const cachedBuild = async (
+  key: unknown, salt: string, name: (digest: string) => string, build: () => Promise<Built>,
+): Promise<string> => {
+  await mkdir(cacheDirectory, { recursive: true });
+  const manifestPath = join(cacheDirectory, `${digest(JSON.stringify({ key, salt }))}.json`);
+  const manifest = await readFile(manifestPath, "utf8").then((text) => JSON.parse(text) as Manifest, () => undefined);
+  if (manifest) {
+    const paths = [manifest.output, ...Object.keys(manifest.inputs)];
+    const current = await Promise.all(paths.map((path) => fingerprint(path).catch(() => undefined)));
+    if (current[0] !== undefined && paths.slice(1).every((path, index) => current[index + 1] === manifest.inputs[path])) {
+      return manifest.output;
+    }
+  }
+  const { text, inputs } = await build();
+  const output = join(cacheDirectory, name(digest(`${salt}\0${text}`)));
+  const prints = await Promise.all(inputs.map(fingerprint));
+  if (!(await fingerprint(output).then(() => true, () => false))) {
+    await mkdir(dirname(output), { recursive: true });
+    await writeWhole(output, text);
+  }
+  await writeWhole(manifestPath, JSON.stringify({ output, inputs: Object.fromEntries(inputs.map((path, index) => [path, prints[index]])) } satisfies Manifest));
+  return output;
+};
 
 /**
  * The bundle of the actor modules for `binary`, from a cache in the temp directory while none of the files it
  * was built from changed. Bundles are named by their content and binary, so the days host can keep the V8
  * snapshot of each one next to it.
  */
-export const cachedBundle = async (entries: readonly string[], binary: string, context?: BundledContext): Promise<string> => {
-  await mkdir(cacheDirectory, { recursive: true });
-  const host = `${binary}\0${await fingerprint(binary)}`;
-  const manifestPath = join(cacheDirectory, `${digest(JSON.stringify({ entries, context, host }))}.json`);
-  const manifest = await readFile(manifestPath, "utf8").then((text) => JSON.parse(text) as Manifest, () => undefined);
-  if (manifest) {
-    const paths = [manifest.bundle, ...Object.keys(manifest.inputs)];
-    const current = await Promise.all(paths.map((path) => fingerprint(path).catch(() => undefined)));
-    if (current[0] !== undefined && paths.slice(1).every((path, index) => current[index + 1] === manifest.inputs[path])) {
-      return manifest.bundle;
-    }
-  }
-  const { text, inputs } = await buildBundle(entries, context);
-  const bundle = join(cacheDirectory, `${digest(`${host}\0${text}`)}.js`);
-  const prints = await Promise.all(inputs.map(fingerprint));
-  if (!(await fingerprint(bundle).then(() => true, () => false))) await writeWhole(bundle, text);
-  await writeWhole(manifestPath, JSON.stringify({ bundle, inputs: Object.fromEntries(inputs.map((path, index) => [path, prints[index]])) } satisfies Manifest));
-  return bundle;
-};
+export const cachedBundle = async (entries: readonly string[], binary: string, context?: BundledContext): Promise<string> =>
+  cachedBuild({ entries, context }, `${binary}\0${await fingerprint(binary)}`, (digest) => `${digest}.js`, () => buildBundle(entries, context));
