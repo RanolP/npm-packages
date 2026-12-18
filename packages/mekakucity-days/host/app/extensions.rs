@@ -393,6 +393,7 @@ deno_core::extension!(
         op_telemetry,
         op_telemetry_enabled,
     ],
+    lazy_loaded_js = [dir "host/app", "node/vendor.js"],
     js = [dir "host/app", "globals.js"],
     state = |state| {
         state.put(Exchanges::default());

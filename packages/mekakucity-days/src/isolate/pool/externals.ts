@@ -27,7 +27,11 @@ export const provide = (id: string, namespace: Record<string, unknown>): void =>
 };
 const instances = new Map<string, { exports: unknown }>();
 
-const isBuiltin = (id: string): boolean => id.startsWith("node:") || shims[id] !== undefined;
+/** The built-ins of the app isolate, as production code gets them. They come before the worker's shims. */
+const hosted = (globalThis as { __daysApp?: { modules?: Record<string, unknown> } }).__daysApp?.modules ?? {};
+const inHost = (name: string): boolean => hosted[`node:${name}`] !== undefined;
+
+const isBuiltin = (id: string): boolean => id.startsWith("node:") || inHost(id) || shims[id] !== undefined;
 
 const fetchSource = (id: string): Promise<Source> => {
   let source = sources.get(id);
@@ -35,7 +39,7 @@ const fetchSource = (id: string): Promise<Source> => {
     source = isBuiltin(id)
       ? (async (): Promise<Builtin> => {
         const name = id.replace(/^node:/, "");
-        const shim = shims[name];
+        const shim = inHost(name) ? undefined : shims[name];
         if (shim) return { builtin: shim, namespace: { ...shim, default: shim } };
         // The app isolate's own built-ins, whose default export is what Node's require gives.
         const namespace = (await import(`node:${name}`)) as Record<string, unknown>;

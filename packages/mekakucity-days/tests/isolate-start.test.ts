@@ -27,5 +27,6 @@ test("an actor isolate has the web APIs and Node built-ins of an app isolate", a
   const actor = await runtime.spawn(Builtins, {});
   expect(await runtime.run(() => actor.probe())).toEqual({
     base64: "aGk=", sha256: "ca978112", heard: "ok", env: "object", text: "body", url: "https://example.com/p",
+    store: "kept", path: "/b", stream: "xy", unavailable: "node:fs.promises.readFile is not available in days isolates",
   });
 });

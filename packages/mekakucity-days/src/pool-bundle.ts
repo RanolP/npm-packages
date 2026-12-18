@@ -3,16 +3,14 @@ import { readFile } from "node:fs/promises";
 import { isBuiltin } from "node:module";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cachedBuild, writeWhole } from "./bundle.js";
+import { cachedBuild, daysBuiltin, writeWhole } from "./bundle.js";
 import type { ExternalModule } from "./pool-protocol.js";
 
 // src/ ships with the package, so this resolves from both src/*.ts and dist/*.js.
 const source = (path: string): string => fileURLToPath(new URL(`../src/${path}`, import.meta.url));
 
-// The Node built-ins a days app isolate has; the worker imports them from it.
-const hostModules = new Set(["async_hooks", "buffer", "crypto", "events", "process", "util"]);
-
-// The built-ins the worker takes from its shims (isolate/pool/node.ts).
+// The built-ins the worker takes from its shims (isolate/pool/node.ts), over the app isolate's: what vitest's
+// worker needs of them, files and console capture included. It imports the other built-ins from the app isolate.
 const shimmed = new Set([
   "assert", "console", "fs", "fs/promises", "module", "os", "path", "perf_hooks", "stream", "timers",
   "timers/promises", "tty", "url", "v8", "vm", "worker_threads",
@@ -36,8 +34,9 @@ const workerPlugin = (vitestDir: string): Plugin => ({
     build.onResolve({ filter: /^(node:)?[a-z0-9_/]+$/ }, ({ path }) => {
       const name = path.replace(/^node:/, "");
       if (!isBuiltin(name)) return undefined;
-      if (hostModules.has(name)) return { path: `node:${name}`, external: true };
       if (shimmed.has(name)) return { path: name, namespace: shimNamespace };
+      const builtin = daysBuiltin(name);
+      if (builtin) return { path: builtin, external: true };
       return { errors: [{ text: `${path} is not available in days isolates` }] };
     });
     build.onLoad({ filter: /.*/, namespace: shimNamespace }, ({ path }) => ({

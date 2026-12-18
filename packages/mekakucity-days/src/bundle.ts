@@ -1,5 +1,7 @@
 import { build, type Plugin } from "esbuild";
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -13,19 +15,55 @@ const isolateModules: Readonly<Record<string, string>> = {
   "node:util": source("isolate/node-util.ts"),
 };
 
-// The Node built-ins every days isolate has, which the bundle takes from the isolate's `__daysApp.modules`.
-const hostModules = new Set(["node:buffer", "node:crypto", "node:events", "node:process"]);
+/**
+ * The Node built-ins every days isolate has, by name without `node:`, with the names each exports. A name that
+ * starts with `node:`, such as `node:sqlite`, has no unprefixed form, as in Node. The host's module loader reads
+ * the same file.
+ */
+export const nodeBuiltins: Readonly<Record<string, readonly string[]>> = JSON.parse(
+  readFileSync(source("isolate/node-builtins.json"), "utf8"),
+);
 
-// Any other node built-in fails at bundle time, by name.
-const nodeBuiltins: Plugin = {
+/** `node:<name>` for a specifier that names a built-in of days isolates, with or without `node:`. */
+export const daysBuiltin = (specifier: string): string | undefined => {
+  if (nodeBuiltins[specifier] && specifier.startsWith("node:")) return specifier;
+  const name = specifier.replace(/^node:/, "");
+  return nodeBuiltins[name] ? `node:${name}` : undefined;
+};
+
+/**
+ * A Node built-in days isolates lack, as Workers' nodejs_compat gives one: importing it works, with Node's export
+ * names, and using an export throws by name. Packages often import such a module on a path they never take.
+ */
+const unavailableModule = async (builtin: string): Promise<string> => {
+  const names = Object.keys((await import(builtin)) as object).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name) && name !== "default");
+  return [
+    `const fail = (name) => () => { throw new Error(\`\${name} is not available in days isolates\`); };`,
+    `const stub = (name) => new Proxy(fail(name), { get: (_, key) => (typeof key === "symbol" ? undefined : fail(\`\${name}.\${key}\`)) });`,
+    `export default stub(${JSON.stringify(builtin)});`,
+    ...names.map((name) => `export const ${name} = stub(${JSON.stringify(`${builtin}.${name}`)});`),
+  ].join("\n");
+};
+
+// Built-ins come from the isolate's `__daysApp.modules`; other Node built-ins are stubs that throw when used.
+const builtinsPlugin: Plugin = {
   name: "days-node-builtins",
   setup(build) {
-    build.onResolve({ filter: /^node:/ }, ({ path }) => {
-      const shim = isolateModules[path];
+    build.onResolve({ filter: /^(node:)?[a-z_]+(\/[a-z_]+)?$/ }, ({ path }) => {
+      const builtin = daysBuiltin(path);
+      if (!builtin) {
+        if (isBuiltin(path)) return { path: path.startsWith("node:") ? path : `node:${path}`, namespace: "days-unavailable" };
+        if (path.startsWith("node:")) return { errors: [{ text: `${path} is not a Node built-in` }] };
+        return undefined;
+      }
+      const shim = isolateModules[builtin];
       if (shim) return { path: shim };
-      if (hostModules.has(path)) return { path, namespace: "days-host" };
-      return { errors: [{ text: `${path} is not available in days actor isolates` }] };
+      return { path: builtin, namespace: "days-host" };
     });
+    build.onLoad({ filter: /.*/, namespace: "days-unavailable" }, async ({ path }) => ({
+      contents: await unavailableModule(path),
+      loader: "js",
+    }));
     build.onLoad({ filter: /.*/, namespace: "days-host" }, ({ path }) => ({
       contents: `module.exports = globalThis.__daysApp.modules[${JSON.stringify(path)}];`,
       loader: "js",
@@ -65,15 +103,15 @@ const buildBundle = async (entries: readonly string[], context?: BundledContext)
     target: "es2022",
     write: false,
     metafile: true,
-    plugins: [nodeBuiltins],
+    plugins: [builtinsPlugin],
     logLevel: "silent",
   });
   return {
     text: result.outputFiles[0]!.text,
-    // The generated entry (`<days-actors>`) and the isolate's built-ins (`days-host:`) are not files; they follow
-    // from `entries` and `context`.
+    // The generated entry (`<days-actors>`), the isolate's built-ins (`days-host:`) and the stubs of the others
+    // (`days-unavailable:`) are not files; they follow from `entries` and `context`.
     inputs: Object.keys(result.metafile.inputs)
-      .filter((path) => !path.startsWith("<") && !path.startsWith("days-host:"))
+      .filter((path) => !path.startsWith("<") && !path.startsWith("days-host:") && !path.startsWith("days-unavailable:"))
       .map((path) => resolve(path)),
   };
 };
