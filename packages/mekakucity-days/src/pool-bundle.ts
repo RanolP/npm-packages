@@ -1,7 +1,7 @@
-import { build, type Plugin } from "esbuild";
+import { build, type Loader, type Plugin } from "esbuild";
 import { readFile } from "node:fs/promises";
 import { isBuiltin } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cachedBuild, writeWhole } from "./bundle.js";
 import type { ExternalModule } from "./pool-protocol.js";
@@ -111,21 +111,29 @@ const buildPoolWorkerApp = async (distPath: string): Promise<string> => {
 };
 
 /**
- * The module at `file` as CommonJS for the pool worker, with its own package's files bundled in. Every other
- * package it imports stays a `require` that `requires` maps to that package's resolved file.
+ * The module at `file` as CommonJS for the pool worker. Every module it imports, its own package's files
+ * included, stays a `require` that `requires` maps to that module's resolved file, so each file runs once and
+ * keeps one instance, as in Node. Dynamic imports become requires the worker loads ahead, and `import.meta` is
+ * the module's own.
  */
+const loaderOf = (file: string): Loader => {
+  const extension = extname(file);
+  if (extension === ".json") return "json";
+  if ([".ts", ".mts", ".cts"].includes(extension)) return "ts";
+  return "js";
+};
+
 export const bundleExternal = async (file: string): Promise<ExternalModule> => {
   const requires: Record<string, string> = {};
   const plugin: Plugin = {
     name: "days-pool-external",
     setup(build) {
       build.onResolve({ filter: /.*/ }, async ({ path, kind, resolveDir, importer, pluginData }) => {
-        if (kind === "entry-point" || pluginData === "days-pool-external") return undefined;
+        if (pluginData === "days-pool-external") return undefined;
         if (isBuiltin(path)) {
           requires[path] = path.startsWith("node:") ? path : `node:${path}`;
           return { path, external: true };
         }
-        if (path.startsWith(".") || path.startsWith("/")) return undefined;
         const resolved = await build.resolve(path, { kind, resolveDir, importer, pluginData: "days-pool-external" });
         if (resolved.errors.length > 0) return { errors: resolved.errors };
         requires[path] = resolved.path;
@@ -134,13 +142,17 @@ export const bundleExternal = async (file: string): Promise<ExternalModule> => {
     },
   };
   const result = await build({
-    entryPoints: [file],
+    // From stdin, so esbuild does not read the file as Node's ESM, whose default import of another converted
+    // module would get that module's whole exports object instead of its default export.
+    stdin: { contents: await readFile(file, "utf8"), sourcefile: file, resolveDir: dirname(file), loader: loaderOf(file) },
     bundle: true,
     format: "cjs",
     platform: "neutral",
     mainFields: ["module", "main"],
-    conditions: ["import", "module", "default"],
+    conditions: ["module"],
     target: "es2022",
+    supported: { "dynamic-import": false },
+    define: { "import.meta": "__days_import_meta" },
     write: false,
     plugins: [plugin],
     logLevel: "silent",

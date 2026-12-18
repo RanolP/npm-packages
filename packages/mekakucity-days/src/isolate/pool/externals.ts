@@ -1,17 +1,30 @@
-// Runs the modules vitest leaves outside its module graph, such as packages in node_modules. The pool bundles each
-// into CommonJS with its own package's files; the worker fetches it and everything it requires, then evaluates them
-// as Node would, so a package that two others require is one instance and require cycles see partial exports.
+// Runs the modules vitest leaves outside its module graph, such as packages in node_modules. The pool turns each
+// file into CommonJS; the worker fetches it and everything it requires, then evaluates them as Node would, so a
+// file that two others require is one instance and require cycles see partial exports.
 import { dirname } from "pathe";
 import type { ExternalModule } from "../../pool-protocol.js";
 import { ask } from "./channel.js";
 import { modules as shims } from "./node.js";
 
+const { pathToFileURL } = shims.url as { pathToFileURL(path: string): URL };
+
 /** A Node built-in as `require` gives it, and as `import` does. */
 type Builtin = { readonly builtin: unknown; readonly namespace: Record<string, unknown> };
 
-type Source = Builtin | ExternalModule;
+/** A module that could not be fetched, such as a built-in the isolate lacks. Requiring it throws `error`. */
+type Missing = { readonly error: unknown };
+
+type Source = Builtin | ExternalModule | Missing;
 
 const sources = new Map<string, Promise<Source>>();
+
+/**
+ * Makes `namespace` the module at `id` for every import and require, as the worker does for the `vitest` it
+ * runs: a package that imports vitest must get that instance, not a copy without its test runner.
+ */
+export const provide = (id: string, namespace: Record<string, unknown>): void => {
+  sources.set(id, Promise.resolve({ builtin: namespace, namespace }));
+};
 const instances = new Map<string, { exports: unknown }>();
 
 const isBuiltin = (id: string): boolean => id.startsWith("node:") || shims[id] !== undefined;
@@ -29,6 +42,8 @@ const fetchSource = (id: string): Promise<Source> => {
         return { builtin: namespace.default ?? namespace, namespace };
       })()
       : (ask({ t: "external", id }) as Promise<ExternalModule>);
+    // A module may require another only on a path it never takes, as Node allows.
+    source = source.catch((error: unknown): Missing => ({ error }));
     sources.set(id, source);
   }
   return source;
@@ -46,6 +61,7 @@ const fetchGraph = async (id: string, seen: Set<string>): Promise<void> => {
 const evaluateFetched = (id: string, source: Source): unknown => {
   const known = instances.get(id);
   if (known) return known.exports;
+  if ("error" in source) throw source.error;
   if ("builtin" in source) {
     instances.set(id, { exports: source.builtin });
     return source.builtin;
@@ -53,14 +69,15 @@ const evaluateFetched = (id: string, source: Source): unknown => {
   const module = { exports: {} as unknown };
   instances.set(id, module);
   const define = (0, eval)(
-    `(function (exports, require, module, __filename, __dirname) {${source.code}\n})\n//# sourceURL=${id}`,
+    `(function (exports, require, module, __filename, __dirname, __days_import_meta) {${source.code}\n})\n//# sourceURL=${id}`,
   ) as (...args: unknown[]) => void;
+  const meta = { url: pathToFileURL(id).href, filename: id, dirname: dirname(id) };
   const require = (specifier: string): unknown => {
     const dependency = source.requires[specifier];
     if (dependency === undefined) throw new Error(`${id} requires "${specifier}", which the days pool did not resolve`);
     return evaluateFetched(dependency, syncSource(dependency));
   };
-  define.call(module.exports, module.exports, require, module, id, dirname(id));
+  define.call(module.exports, module.exports, require, module, id, dirname(id), meta);
   return module.exports;
 };
 

@@ -3,9 +3,9 @@
 // vitest loads on that request, after the lines below give `process` what its worker reads while it loads.
 import { EventEmitter } from "node:events";
 import { decode, encode } from "../../codec.js";
-import type { PoolLine, ProjectFiles } from "../../pool-protocol.js";
+import type { PoolLine, Project } from "../../pool-protocol.js";
 import { answered, ask, connect } from "./channel.js";
-import { importExternal } from "./externals.js";
+import { importExternal, provide } from "./externals.js";
 import { listProject } from "./mock-fs.js";
 
 /** The file of the `vitest` package's main module, which the pool bundles with the worker. */
@@ -71,8 +71,10 @@ export default {
     );
     connect(send);
     // The answer comes in on the channel, so the worker starts once the response below is on its way.
-    void ask({ t: "files" }).then((project) => {
-      listProject(project as ProjectFiles);
+    void ask({ t: "project" }).then((answer) => {
+      const project = answer as Project;
+      node.cwd = () => project.cwd;
+      listProject(project);
       start();
       const waiting = early ?? [];
       early = undefined;
@@ -89,10 +91,10 @@ export default {
       collectTests: (state, traces) => runBaseTests("collect", state, traces),
       setup: setupEnvironment,
       onModuleRunner: (runner) => {
-        // Test files import `vitest` as an external module; it must be the instance this worker runs.
+        // Test files and packages import `vitest` as an external module; it must be the instance this worker runs.
+        provide(__DAYS_POOL_VITEST__, vitest as unknown as Record<string, unknown>);
         const evaluator = runner.evaluator as unknown as { runExternalModule(id: string): Promise<unknown> };
-        evaluator.runExternalModule = async (id) =>
-          id === __DAYS_POOL_VITEST__ || id === `file://${__DAYS_POOL_VITEST__}` ? vitest : importExternal(id);
+        evaluator.runExternalModule = importExternal;
       },
       });
     }
