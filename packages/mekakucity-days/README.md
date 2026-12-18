@@ -43,6 +43,25 @@ test("starts from the beforeAll state again", () => days().run(async () => {
 
 Test files run in Node, so vite must lower decorator syntax for them. Vite 6 and 7 do; on Vite 8, add a transform that lowers decorators (for example an esbuild plugin) to the vitest config.
 
+## Run test files in a days isolate
+
+`daysPool` is a vitest pool that runs each test file in an app isolate of `days --apps`, so the code under test sees what it sees in production: the isolate's web APIs and Node built-ins, and no others.
+
+```ts
+// vitest.config.ts
+import { defineConfig } from "vitest/config";
+import { daysPool } from "@mekakucity/days/vitest-pool";
+
+export default defineConfig({ test: { pool: daysPool() } });
+```
+
+- vitest's APIs work as in Node: `vi.mock` with or without a factory, `__mocks__` files, `vi.fn`, `vi.stubGlobal`, fake timers, snapshot files, inline snapshots and console capture.
+- Each test file gets its own host process and isolate, with the `process.env` vitest gives its workers and no memory or time limits.
+- Packages that vitest runs outside its module graph, such as most of node_modules, are bundled one package at a time and run in the isolate. Their `node:*` imports get the isolate's built-ins, so a package that needs another one fails when a test imports it.
+- The isolate has no file system. A test reads its fixtures with a `?raw` import or `node:fs/promises`, whose calls go through the pool; synchronous `node:fs` calls such as `readFileSync` throw. vitest's snapshots read and write files through the pool too, and its search for `__mocks__` files sees the project's files as they were when the test file started.
+- The pool bundles its worker from the project's own vitest, which must be 4.1.
+- `useDays` starts a host process, so test files that call it need a Node pool, such as vitest's default.
+
 ## Use the runtime directly
 
 ```ts
