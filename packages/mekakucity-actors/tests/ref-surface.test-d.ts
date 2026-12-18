@@ -20,6 +20,9 @@ test("actor refs expose asynchronous actions and read-only cloneable state", () 
   expectTypeOf(ref.count).toEqualTypeOf<number>();
   expectTypeOf(ref.increment(1)).toEqualTypeOf<Promise<number>>();
   ref.increment.runDetached(1);
+  expectTypeOf(ref.increment.runIdempotently({ key: "a", windowMs: 1000 }, 1)).toEqualTypeOf<Promise<number>>();
+  // @ts-expect-error runIdempotently takes the action's arguments after its options.
+  ref.increment.runIdempotently({ key: "a" }, "1");
   // @ts-expect-error only an actor's own self reference makes timers.
   ref.increment.schedule({ after: { ms: 1000 } }, 1);
   // @ts-expect-error synchronous non-action methods are not exposed on refs.

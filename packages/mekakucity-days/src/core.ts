@@ -1,4 +1,5 @@
 import {
+  ActorIdempotencyKeyError,
   ActorKilledError,
   ActorReentrancyError,
   ActorRuntimeError,
@@ -6,8 +7,9 @@ import {
   resolveDueAt,
   type ActorDescriptor,
   type ActorDetachedSchedule,
+  type ActorIdempotency,
 } from "@mekakucity/actors";
-import { cloneOrThrow, isTimer } from "@mekakucity/actors/runtime";
+import { cloneOrThrow, idempotencyFingerprint, isTimer } from "@mekakucity/actors/runtime";
 import type { HostRequestHandler } from "./link.js";
 import type { ActorView, CallReply, HostRequest, InvokeBody, StateData, TraceContext } from "./protocol.js";
 import type { DaysStore, Detached, StoredActor, StoredTimer } from "./store.js";
@@ -67,11 +69,19 @@ interface Journaled {
   begun: boolean;
 }
 
+/** A `runIdempotently()` call, with the fingerprint of its arguments. */
+interface Idempotent extends ActorIdempotency {
+  readonly action: string;
+  readonly args: string;
+}
+
 /** The action an actor is running. Its messages reach the root only if it commits. */
 interface Frame {
   readonly root: Root;
   readonly chain: Chain;
   readonly journal: Journaled | undefined;
+  /** A `runIdempotently()` run: its last commit keeps its answer under the key, if it returns. */
+  readonly idempotent: Idempotent | undefined;
   /** The queued message this action delivers; it leaves the store with the action's last commit. */
   readonly delivers: number | undefined;
   readonly outbox: { readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[]; readonly schedule: ActorDetachedSchedule }[];
@@ -156,9 +166,12 @@ export class DaysCore {
     return { id: target.id, version: stored.version, snapshot: stored.snapshot };
   }
 
-  /** Runs one action of `target` for code outside any actor, as part of `root`. */
-  call(root: Root, carried: unknown, target: ActorDescriptor, action: string, args: readonly unknown[]): Promise<CallReply> {
-    return this.#call(root, { actors: new Set(), carried, origin: undefined, trace: tracer()?.current() }, target, action, args);
+  /** Runs one action of `target` for code outside any actor, as part of `root`; with `idempotency`, under its key. */
+  call(
+    root: Root, carried: unknown, target: ActorDescriptor, action: string, args: readonly unknown[], idempotency?: ActorIdempotency,
+  ): Promise<CallReply> {
+    const chain = { actors: new Set<string>(), carried, origin: undefined, trace: tracer()?.current() };
+    return this.#call(root, chain, target, action, args, undefined, undefined, undefined, idempotency);
   }
 
   /** Switches to a copy of the committed state. One fork at a time; `drop()` returns to the state before it. */
@@ -236,11 +249,12 @@ export class DaysCore {
 
   /**
    * Runs one action in the target's mailbox. Joins the mailbox synchronously, so callers keep their order. With
-   * `key`, the action is journaled there: a run that finished it already answers from the journal.
+   * `key`, the action is journaled there: a run that finished it already answers from the journal. With
+   * `idempotency`, a run that returned under its key within its window answers instead of a new run.
    */
   #call(
     root: Root, chain: Chain, target: ActorDescriptor, action: string, args: readonly unknown[], delivers?: number,
-    timer?: string, key?: string,
+    timer?: string, key?: string, idempotency?: ActorIdempotency,
   ): Promise<CallReply> {
     const call = `${target.id}.${action}`;
     try {
@@ -257,19 +271,28 @@ export class DaysCore {
     const spans = tracer()?.enabled ? tracer() : undefined;
     const queued = spans?.now() ?? 0;
     return this.#enqueue(target.id, async () => {
+      // Checked in the mailbox: a call with the same key that ran just before this one kept its answer already.
+      const idempotent = idempotency && { ...idempotency, action, args: await idempotencyFingerprint(args) };
       const stored = this.#stored(target);
+      const kept = idempotent && this.#store.remembered(target.id, action, idempotent.key);
+      if (idempotent && kept && kept.expiresAt > Date.now()) {
+        if (kept.args !== idempotent.args) throw new ActorIdempotencyKeyError(target.id, action, idempotent.key);
+        return { value: kept.value, version: stored.version, snapshot: stored.snapshot };
+      }
       // The action's span, with the time it waited in the mailbox; calls it makes go under it.
       const span = spans?.start(`${target.type}.${action}`, SERVER, { cell: target.id, queue_wait_us: spans.now() - queued }, chain.trace) ?? null;
       const trace = span ? { traceId: span.traceId, spanId: span.spanId } : chain.trace;
       const journal = key === undefined ? undefined : { key, run: delivers !== undefined || timer !== undefined, call, calls: 0, begun: false };
-      const frame: Frame = { root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, journal, delivers, outbox: [] };
+      const frame: Frame = {
+        root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, journal, idempotent, delivers, outbox: [],
+      };
       this.#frames.set(target.id, frame);
       try {
         const { carried, origin } = chain;
         // The action's last commit stored or dropped the messages it sent.
         const value = await this.#invoke(target.id, stored, {
           type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),
-          ...(journal ? { journaled: true as const } : {}),
+          ...(journal || idempotent ? { journaled: true as const } : {}),
         });
         span?.end({});
         const after = this.#stored(target);
@@ -328,7 +351,7 @@ export class DaysCore {
         const stored = this.#store.actor(actor);
         if (!stored) throw new ActorKilledError(actor);
         const { changed, end, result } = request;
-        const { journal } = frame;
+        const { journal, idempotent } = frame;
         // A commit with no changes only carries messages, and keeps the version for read observers.
         const version = Object.keys(changed).length > 0 ? stored.version + 1 : stored.version;
         const committedAt = Date.now();
@@ -351,6 +374,14 @@ export class DaysCore {
           ...(journal && end && !journal.run
             ? { finish: { key: journal.key, ...(end === "return" ? { reply: { key: journal.key, call: journal.call, value: result } } : {}) } }
             : {}),
+          ...(idempotent && end === "return"
+            ? {
+              remember: {
+                actor, action: idempotent.action, key: idempotent.key, args: idempotent.args, value: result,
+                expiresAt: committedAt + idempotent.windowMs,
+              },
+            }
+            : {}),
         });
         for (const sequence of sequences) this.#held.add(sequence);
         frame.root.committed.push(...sequences);
@@ -365,7 +396,9 @@ export class DaysCore {
       case "read":
         return this.read(request.target);
       case "call":
-        return this.#call(frame.root, frame.chain, request.target, request.action, request.args, undefined, undefined, this.#nextKey(frame));
+        return this.#call(
+          frame.root, frame.chain, request.target, request.action, request.args, undefined, undefined, this.#nextKey(frame), request.idempotency,
+        );
       case "detach":
         frame.outbox.push({ target: request.target, action: request.action, args: request.args, schedule: request.schedule });
         return null;

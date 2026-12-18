@@ -26,6 +26,8 @@ class Playlist extends Actor<Playlist, {}> {
     this.asRef.advance.schedule({ after: 1 });
     // @ts-expect-error a timer is a value, not a builder.
     this.asRef.advance.schedule({ after: { ms: 1 } }).runDetached();
+    // @ts-expect-error an awaited call to the actor's own action would reenter it.
+    void this.asRef.advance.runIdempotently({ key: "a" });
   }
 }
 

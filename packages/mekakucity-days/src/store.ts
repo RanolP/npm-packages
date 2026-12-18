@@ -48,6 +48,19 @@ export interface JournalReply {
   readonly value: unknown;
 }
 
+/**
+ * What a `runIdempotently()` run of `action` on `actor` under `key` answered, kept with the run's last commit until
+ * `expiresAt`. `args` is the fingerprint of the arguments it ran with.
+ */
+export interface IdempotentRecord {
+  readonly actor: string;
+  readonly action: string;
+  readonly key: string;
+  readonly args: string;
+  readonly value: unknown;
+  readonly expiresAt: number;
+}
+
 /** What one {@link DaysStore.write} changes, all or nothing. */
 export interface StoreWrite {
   /** An actor's commit: the state fields that changed, and the version they make. */
@@ -62,6 +75,8 @@ export interface StoreWrite {
   readonly finish?: { readonly key: string; readonly reply?: JournalReply };
   /** Drops the journal of a run, every key under it included, once the run settled. */
   readonly forget?: string;
+  /** Keeps a `runIdempotently()` answer, and drops the ones whose window ended. */
+  readonly remember?: IdempotentRecord;
 }
 
 /**
@@ -82,6 +97,8 @@ export interface DaysStore {
   pending(): readonly Delivery[];
   /** The journaled answer of the call or spawn at `key`. */
   replied(key: string): JournalReply | undefined;
+  /** The `runIdempotently()` answer kept for `key` on `action` of `actor`, expired or not. */
+  remembered(actor: string, action: string, key: string): IdempotentRecord | undefined;
   /** The start states of actions that began under a journal key and never ended: a process stopped during them. */
   unfinished(): readonly JournalEntry[];
   /** The timers in the actors' state fields, by due time. A store keeps them in step with every commit. */
@@ -108,6 +125,8 @@ export const timerChanges = (actor: string, fields: StateData): { set: StoredTim
 
 const timerKey = (actor: string, field: string): string => `${actor}\0${field}`;
 
+const rememberedKey = (actor: string, action: string, key: string): string => `${actor}\0${action}\0${key}`;
+
 /** Whether journal key `key` is `run` or under it. */
 export const underRun = (key: string, run: string): boolean => key === run || key.startsWith(`${run}/`);
 
@@ -119,6 +138,7 @@ export class MemoryStore implements DaysStore {
   #timers: Map<string, StoredTimer>;
   #entries: Map<string, JournalEntry>;
   #replies: Map<string, JournalReply>;
+  #remembered: Map<string, IdempotentRecord>;
   #nextId: number;
   #nextSequence: number;
 
@@ -126,6 +146,7 @@ export class MemoryStore implements DaysStore {
     this.#timers = new Map();
     this.#entries = new Map();
     this.#replies = new Map();
+    this.#remembered = new Map();
     this.#actors = new Map();
     this.#named = new Map();
     this.#pending = [];
@@ -152,7 +173,7 @@ export class MemoryStore implements DaysStore {
     this.#indexTimers(id, actor.snapshot);
   }
 
-  write({ commit, send = [], settle, begin, finish, forget }: StoreWrite): readonly number[] {
+  write({ commit, send = [], settle, begin, finish, forget, remember }: StoreWrite): readonly number[] {
     if (commit) {
       const stored = this.#actors.get(commit.actor);
       if (!stored) throw new ActorRuntimeError(`Cannot commit unknown actor ${commit.actor}`);
@@ -166,6 +187,11 @@ export class MemoryStore implements DaysStore {
     }
     if (forget !== undefined) {
       for (const map of [this.#entries, this.#replies]) for (const key of [...map.keys()]) if (underRun(key, forget)) map.delete(key);
+    }
+    if (remember) {
+      const now = Date.now();
+      for (const [key, record] of this.#remembered) if (record.expiresAt <= now) this.#remembered.delete(key);
+      this.#remembered.set(rememberedKey(remember.actor, remember.action, remember.key), remember);
     }
     const queued = send.map((message) => ({ ...message, sequence: this.#nextSequence++ }));
     const kept = settle === undefined ? this.#pending : this.#pending.filter((message) => message.sequence !== settle);
@@ -185,6 +211,10 @@ export class MemoryStore implements DaysStore {
     return this.#replies.get(key);
   }
 
+  remembered(actor: string, action: string, key: string): IdempotentRecord | undefined {
+    return this.#remembered.get(rememberedKey(actor, action, key));
+  }
+
   unfinished(): readonly JournalEntry[] {
     return [...this.#entries.values()];
   }
@@ -198,6 +228,7 @@ export class MemoryStore implements DaysStore {
     copy.#timers = new Map(this.#timers);
     copy.#entries = new Map(this.#entries);
     copy.#replies = new Map(this.#replies);
+    copy.#remembered = new Map(this.#remembered);
     copy.#nextId = this.#nextId;
     copy.#nextSequence = this.#nextSequence;
     return copy;

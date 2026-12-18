@@ -1,4 +1,4 @@
-import { Actor } from "@mekakucity/actors";
+import { Actor, ActorIdempotencyKeyError } from "@mekakucity/actors";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { DaysRuntime } from "../src/index.js";
 import { SqliteStore } from "../src/sqlite.js";
-import { SelfSender } from "./conformance/actors.js";
+import { Ledger, SelfSender } from "./conformance/actors.js";
 import { Counter } from "./fixtures/counter.js";
 
 const entries = ["./fixtures/counter.ts", "./conformance/actors.ts"].map((path) => fileURLToPath(new URL(path, import.meta.url)));
@@ -37,6 +37,26 @@ test("a runtime on the same file continues where the previous one stopped", asyn
     expect(fresh.id).not.toBe(counter.id);
     expect(await fresh.add(2)).toBe(2);
     expect(await counter.add(0)).toBe(16);
+  });
+});
+
+test("an idempotency key kept before a restart answers after it, without running again", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "days-sqlite-")), "state.db");
+
+  {
+    await using runtime = await start(file);
+    await runtime.run(async () => {
+      const ledger = await Actor.ofNamed(Ledger, "l").orSpawn(() => ({}));
+      expect(await ledger.add.runIdempotently({ key: "a" }, 3)).toBe(3);
+    });
+  }
+
+  await using runtime = await start(file);
+  await runtime.run(async () => {
+    const ledger = await Actor.ofNamed(Ledger, "l").orThrow();
+    expect(await ledger.add.runIdempotently({ key: "a" }, 3)).toBe(3);
+    await expect(ledger.add.runIdempotently({ key: "a" }, 4)).rejects.toBeInstanceOf(ActorIdempotencyKeyError);
+    expect(await ledger.read()).toEqual({ total: 3, runs: 1 });
   });
 });
 

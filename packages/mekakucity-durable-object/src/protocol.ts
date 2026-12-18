@@ -1,4 +1,4 @@
-import type { ActorDescriptor } from "@mekakucity/actors";
+import type { ActorDescriptor, ActorIdempotency } from "@mekakucity/actors";
 import type { DueActorMessage, HolderOp, PendingActorMessage, TxHold } from "@mekakucity/actors/runtime";
 import type { ActorHost } from "./host.js";
 
@@ -65,6 +65,8 @@ export interface InvokeRequest {
   readonly action: string;
   readonly args: readonly unknown[];
   readonly context: CallContext;
+  /** A `runIdempotently()` call: a run that returned under this key within its window answers instead. */
+  readonly idempotency?: ActorIdempotency;
 }
 
 export type DeliveryAck = "queued" | "dead";

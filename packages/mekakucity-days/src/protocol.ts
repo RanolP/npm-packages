@@ -1,4 +1,4 @@
-import type { ActorDescriptor, ActorDetachedSchedule } from "@mekakucity/actors";
+import type { ActorDescriptor, ActorDetachedSchedule, ActorIdempotency } from "@mekakucity/actors";
 import type { Encoded } from "./codec.js";
 
 /**
@@ -56,8 +56,8 @@ export interface InvokeBody {
   /** The span of the action, which the isolate runs it inside. */
   readonly trace?: TraceContext;
   /**
-   * The action is journaled: it may run again after a restart. Its last commit is sent even with no changes, and
-   * carries its result when it returns, so the journal keeps the answer with the commit.
+   * The action's answer is kept with its last commit: it may run again after a restart, or it runs under a
+   * `runIdempotently()` key. Its last commit is sent even with no changes, and carries its result when it returns.
    */
   readonly journaled?: true;
 }
@@ -77,7 +77,13 @@ export type HostRequest =
   | { readonly op: "commit"; readonly changed: StateData; readonly end?: "return" | "throw"; readonly result?: unknown }
   | { readonly op: "spawn"; readonly type: string; readonly input: unknown; readonly key: string | null }
   | { readonly op: "resolve"; readonly type: string; readonly key: string }
-  | { readonly op: "call"; readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[] }
+  | {
+    readonly op: "call";
+    readonly target: ActorDescriptor;
+    readonly action: string;
+    readonly args: readonly unknown[];
+    readonly idempotency?: ActorIdempotency;
+  }
   | { readonly op: "read"; readonly target: ActorDescriptor }
   | {
     readonly op: "detach";

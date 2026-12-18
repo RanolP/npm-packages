@@ -197,6 +197,36 @@ export class ResultActor extends Actor<ResultActor, {}> {
   @action async read() { return this.value; }
 }
 
+@actor("conf/Ledger")
+export class Ledger extends Actor<Ledger, {}> {
+  @state accessor total = 0;
+  @state accessor runs = 0;
+  @state accessor limit = Infinity;
+  @action async add(amount: number): Promise<number> {
+    this.runs += 1;
+    this.total += amount;
+    if (this.total > this.limit) throw new Error("over the limit");
+    return this.total;
+  }
+  @action async subtract(amount: number): Promise<number> {
+    this.runs += 1;
+    this.total -= amount;
+    return this.total;
+  }
+  @action async setLimit(limit: number) { this.limit = limit; }
+  @action async read() { return { total: this.total, runs: this.runs }; }
+  @action async addThrough(self: ActorRef<Ledger>, amount: number): Promise<number> {
+    return self.add.runIdempotently({ key: "self" }, amount);
+  }
+}
+
+@actor("conf/Forwarder")
+export class Forwarder extends Actor<Forwarder, {}> {
+  @action async forward(ledger: ActorRef<Ledger>, key: string, amount: number): Promise<number> {
+    return ledger.add.runIdempotently({ key }, amount);
+  }
+}
+
 @actor("conf/SelfSender")
 export class SelfSender extends Actor<SelfSender, {}> {
   @state accessor count = 0;

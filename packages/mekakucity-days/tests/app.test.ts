@@ -360,6 +360,20 @@ test("an app's actors keep their state across a redeploy and a restart", async (
   expect(await value(days.request("a", "/add?by=1"))).toBe(6);
 }, 20000);
 
+test("an app's idempotent actor call answers a repeated key, across a restart too", async () => {
+  const app = await actorApp();
+  {
+    await using days = await apps();
+    await days.deploy("a", {}, app.dir, app.state);
+    expect(await value(days.request("a", "/ledger?key=a&by=2"))).toEqual({ total: 2, runs: 1 });
+    expect(await value(days.request("a", "/ledger?key=a&by=2"))).toEqual({ total: 2, runs: 1 });
+  }
+  await using days = await apps();
+  await days.deploy("a", {}, app.dir, app.state);
+  expect(await value(days.request("a", "/ledger?key=a&by=2"))).toEqual({ total: 2, runs: 1 });
+  expect(await value(days.request("a", "/ledger?key=b&by=2"))).toEqual({ total: 4, runs: 2 });
+}, 20000);
+
 test("an app delivers the messages and timers its actors left queued when days stopped", async () => {
   const app = await actorApp();
   {

@@ -5,6 +5,7 @@ import * as Actors from "@mekakucity/actors";
 import {
   Actor,
   ActorContextUnavailableError,
+  ActorReentrancyError,
   ActorResultSerializationError,
   ActorRuntime,
   ActorRuntimeError,
@@ -17,6 +18,7 @@ import {
   type ActorContextProvider,
   type ActorDescriptor,
   type ActorDetachedSchedule,
+  type ActorIdempotency,
   type ActorInput,
   type ActorRef,
 } from "@mekakucity/actors";
@@ -193,16 +195,23 @@ class IsolateActorRuntime extends ActorRuntime {
     return invocation.get();
   }
 
-  async invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[]): Promise<unknown> {
+  async invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[], idempotency?: ActorIdempotency): Promise<unknown> {
     if (this.#isSelf(ref)) {
+      // The key would have to go with this action's own last commit, which a nested call cannot know.
+      if (idempotency) throw new ActorReentrancyError(ref.id);
       return this.invokeLocalAction(this.#instance, actionName, args, () => this.#method(actionName).apply(this.#instance, this.#hydrate(args)));
     }
     await this.#commitSegment();
     const target = { type: ref.type, id: ref.id };
-    const reply = await request({ op: "call", target, action: actionName, args: this.#cloneArgs(args) }) as CallReply;
+    const call: HostRequest = { op: "call", target, action: actionName, args: this.#cloneArgs(args), ...(idempotency ? { idempotency } : {}) };
+    const reply = await request(call) as CallReply;
     this.#snapshots.set(this.#key(target), { version: reply.version, data: reply.snapshot });
     this.observeRead(target, reply.version);
     return this.#hydrate(reply.value);
+  }
+
+  override invokeRefActionIdempotently(ref: ActorDescriptor, actionName: string, args: unknown[], idempotency: ActorIdempotency): Promise<unknown> {
+    return this.invokeRefAction(ref, actionName, args, idempotency);
   }
 
   /**
