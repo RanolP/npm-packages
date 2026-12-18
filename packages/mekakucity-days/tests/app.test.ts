@@ -554,6 +554,16 @@ test("an app without limits gets Workers' 128 MiB heap, instead of taking days d
   expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1");
 }, 20000);
 
+test("only an app isolate without a heap limit gets node:sqlite, whose memory the limit would not count", async () => {
+  await using days = await apps();
+  await days.deploy("limited", {});
+  await days.deploy("unlimited", {}, fixture, undefined, { heapMb: null });
+  expect(JSON.parse((await days.request("limited", "/sqlite")).body)).toEqual({
+    error: expect.stringContaining("without a heap limit"),
+  });
+  expect(JSON.parse((await days.request("unlimited", "/sqlite")).body)).toEqual({ two: 2 });
+});
+
 test("an app that keeps going over its limits starts again after a delay, answering 503 meanwhile", async () => {
   await using days = await apps();
   await days.deploy("a", { NAME: "alpha" }, fixture, undefined, { blockMs: 100 });

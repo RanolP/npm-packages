@@ -257,6 +257,56 @@ fn op_app_actors_close(state: &mut OpState) -> Result<(), JsErrorBox> {
     Ok(())
 }
 
+/// The in-memory SQLite databases of `node:sqlite`. The host puts one in the state of an app isolate without a heap
+/// limit, since their memory is outside the V8 heap that the limit counts; build.rs never opens one.
+pub trait MemorySqlite {
+    /// Opens an empty database and answers its id.
+    fn open(&self, foreign_keys: bool, double_quoted_strings: bool) -> Result<u32, String>;
+    /// Runs `sql` with `params`, a JSON array whose first element is an object of named parameters or `null`.
+    /// `mode` is `exec`, `prepare`, `run` or `rows`; answers JSON.
+    fn query(&self, db: u32, sql: &str, params: &str, mode: &str) -> Result<String, String>;
+    fn serialize(&self, db: u32) -> Result<Vec<u8>, String>;
+    fn deserialize(&self, db: u32, data: &[u8]) -> Result<(), String>;
+    fn close(&self, db: u32);
+}
+
+pub type SharedMemorySqlite = Rc<dyn MemorySqlite>;
+
+fn memory_sqlite(state: &OpState) -> Result<SharedMemorySqlite, JsErrorBox> {
+    state.try_borrow::<SharedMemorySqlite>().cloned().ok_or_else(|| {
+        JsErrorBox::generic("node:sqlite is available only in app isolates without a heap limit, such as the days vitest pool's")
+    })
+}
+
+#[op2(fast)]
+#[smi]
+fn op_sqlite_open(state: &mut OpState, foreign_keys: bool, double_quoted_strings: bool) -> Result<u32, JsErrorBox> {
+    memory_sqlite(state)?.open(foreign_keys, double_quoted_strings).map_err(JsErrorBox::generic)
+}
+
+#[op2]
+#[string]
+fn op_sqlite_query(state: &mut OpState, #[smi] db: u32, #[string] sql: &str, #[string] params: &str, #[string] mode: &str) -> Result<String, JsErrorBox> {
+    memory_sqlite(state)?.query(db, sql, params, mode).map_err(JsErrorBox::generic)
+}
+
+#[op2]
+#[buffer]
+fn op_sqlite_serialize(state: &mut OpState, #[smi] db: u32) -> Result<Vec<u8>, JsErrorBox> {
+    memory_sqlite(state)?.serialize(db).map_err(JsErrorBox::generic)
+}
+
+#[op2(fast)]
+fn op_sqlite_deserialize(state: &mut OpState, #[smi] db: u32, #[buffer] data: &[u8]) -> Result<(), JsErrorBox> {
+    memory_sqlite(state)?.deserialize(db, data).map_err(JsErrorBox::generic)
+}
+
+#[op2(fast)]
+fn op_sqlite_close(state: &mut OpState, #[smi] db: u32) -> Result<(), JsErrorBox> {
+    memory_sqlite(state)?.close(db);
+    Ok(())
+}
+
 /// Where an isolate's spans and logs go: one JSON object per record, each tagged with the app and the node. The host
 /// puts one in the state of every isolate when days runs with `--telemetry`.
 #[derive(Clone)]
@@ -335,6 +385,11 @@ deno_core::extension!(
         op_app_actors_receive,
         op_app_actors_close,
         op_actor_request,
+        op_sqlite_open,
+        op_sqlite_query,
+        op_sqlite_serialize,
+        op_sqlite_deserialize,
+        op_sqlite_close,
         op_telemetry,
         op_telemetry_enabled,
     ],
