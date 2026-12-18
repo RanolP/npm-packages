@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Actor } from "../core/actor.js";
 import type { ActorInput, ActorRef } from "../ref/types.js";
+import type { ActorIdempotency } from "../ref/idempotency.js";
 import type { AnyTimer } from "../ref/timer.js";
 import { ActorRuntimeError, NoActiveActorRuntimeError } from "./errors.js";
 import type { ActorCommitInfo, ActorCommitListener, ActorContext } from "./actor-context.js";
@@ -119,6 +120,19 @@ export abstract class ActorRuntime {
   abstract selfDescriptorOf(instance: object): ActorDescriptor;
   abstract actorContextOf(instance: object): ActorContext;
   abstract invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[]): Promise<unknown>;
+  /**
+   * Sends an action through a reference under an idempotency key. A run that returns keeps its result with the
+   * target's last commit; a call with the same key within `windowMs` answers that result without running. A
+   * runtime that cannot keep the key with the commit keeps this default, which refuses the call.
+   */
+  invokeRefActionIdempotently(
+    _ref: ActorDescriptor,
+    actionName: string,
+    _args: unknown[],
+    _idempotency: ActorIdempotency,
+  ): Promise<unknown> {
+    return Promise.reject(new ActorRuntimeError(`${this.constructor.name} cannot run ${actionName} idempotently`));
+  }
   abstract invokeLocalAction(instance: object, actionName: string, args: unknown[], run: () => unknown): unknown;
   abstract runDetached(
     ref: ActorDescriptor,

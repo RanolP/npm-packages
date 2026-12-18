@@ -1,4 +1,5 @@
 import type { Actor } from "../core/actor.js";
+import type { ActorIdempotencyOptions } from "./idempotency.js";
 import type { Timer } from "./timer.js";
 
 declare const actorRefBrand: unique symbol;
@@ -57,6 +58,15 @@ type DetachedAction<Args extends unknown[]> = {
   runDetached(...args: Args): void;
 };
 
+type IdempotentAction<Args extends unknown[], Result> = {
+  /**
+   * Runs the action under `options.key`. Within `windowMs` of a run that returned, a call with the same key answers
+   * that run's result without running again; a run that threw kept nothing, so the next call runs. The key covers
+   * this action of this actor, and the same key with other arguments throws ActorIdempotencyKeyError.
+   */
+  runIdempotently(options: ActorIdempotencyOptions, ...args: Args): Promise<Awaited<Result>>;
+};
+
 type SelfAction<T, Key extends string, Args extends unknown[]> = DetachedAction<Args> & {
   /** A timer that runs this action. It does nothing until it is stored in an `@state` field. */
   schedule(options: ActorScheduleOptions, ...args: Args): Timer<T, Key>;
@@ -83,7 +93,7 @@ export type ActorRefAction<T, Key extends keyof T> = T[Key] extends (...args: in
   ? IsAny<Awaited<Result>> extends true
     ? never
     : IsActionResultCloneable<Awaited<Result>> extends true
-      ? T[Key] & DetachedAction<Args>
+      ? T[Key] & DetachedAction<Args> & IdempotentAction<Args, Result>
       : never
   : never;
 

@@ -21,6 +21,13 @@ export class ActorSelfRefUnavailableError extends ActorRuntimeError {
   }
 }
 
+/** A `runIdempotently()` key came again within its window, with other arguments than the run that kept it. */
+export class ActorIdempotencyKeyError extends ActorRuntimeError {
+  constructor(actorId: string, actionName: string, key: string) {
+    super(`Actor ${actorId} already ran ${actionName} with idempotency key ${JSON.stringify(key)} and other arguments`);
+  }
+}
+
 export class ActorScheduleError extends ActorRuntimeError {
   constructor(message: string) {
     super(`Invalid actor schedule: ${message}`);

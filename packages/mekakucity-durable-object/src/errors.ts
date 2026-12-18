@@ -1,5 +1,6 @@
 import {
   ActorContextUnavailableError,
+  ActorIdempotencyKeyError,
   ActorKilledError,
   ActorReentrancyError,
   ActorResultSerializationError,
@@ -14,6 +15,7 @@ import type { Outcome, WireError } from "./protocol.js";
 
 const knownErrors: Record<string, Function> = {
   ActorContextUnavailableError,
+  ActorIdempotencyKeyError,
   ActorKilledError,
   ActorReentrancyError,
   ActorResultSerializationError,

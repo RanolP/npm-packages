@@ -12,6 +12,7 @@ import {
   type ActorContextProvider,
   type ActorDescriptor,
   type ActorDetachedSchedule,
+  type ActorIdempotency,
   type ActorInput,
   type ActorRef,
 } from "@mekakucity/actors";
@@ -107,7 +108,7 @@ export class CoreRuntime extends ActorRuntime {
   }
 
   /** Outside `run()`, each call is its own root. */
-  invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[]): Promise<unknown> {
+  invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[], idempotency?: ActorIdempotency): Promise<unknown> {
     return this.run(async () => {
       const target = { type: ref.type, id: ref.id };
       const root = this.#roots.getStore();
@@ -116,11 +117,15 @@ export class CoreRuntime extends ActorRuntime {
         this.#provider.carry(),
         (cause) => new ActorRuntimeError("Actor context carried value must be structuredClone-serializable", { cause }),
       );
-      const reply = await this.core.call(root.core, carried, target, actionName, cloneArgs(args));
+      const reply = await this.core.call(root.core, carried, target, actionName, cloneArgs(args), idempotency);
       this.#snapshots.set(namedKey(target.type, target.id), { version: reply.version, data: reply.snapshot });
       this.observeRead(target, reply.version);
       return this.#hydrate(reply.value);
     });
+  }
+
+  override invokeRefActionIdempotently(ref: ActorDescriptor, actionName: string, args: unknown[], idempotency: ActorIdempotency): Promise<unknown> {
+    return this.invokeRefAction(ref, actionName, args, idempotency);
   }
 
   invokeLocalAction(_instance: object, actionName: string): unknown {

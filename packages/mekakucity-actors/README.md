@@ -205,6 +205,37 @@ class Playlist extends Actor<Playlist, {}> {
 - When a timer is due, the runtime runs its action as its own root. A run that returns clears the field, unless the action stored another timer there, which is how a timer repeats. A run that throws rolls back and leaves the timer in its field, due again after 2, 4, 8, 16, 32 and 64 seconds; after the sixth retry fails, the field is cleared. The action reads the failed attempts so far from the field's `attempt`. To stop retrying, catch the error.
 - Timers run at least once: a run interrupted by a crash runs again.
 
+## Run an action once per key
+
+A client that lost a reply cannot tell whether its call ran. `runIdempotently` lets it send the same call again under the same key, and the action runs only once.
+
+```ts
+@actor("chat-room")
+class ChatRoom extends Actor<ChatRoom, {}> {
+  @state accessor messages: string[] = [];
+
+  @action async post(text: string): Promise<number> {
+    this.messages = [...this.messages, text];
+    return this.messages.length;
+  }
+}
+
+await runtime.run(async () => {
+  const room = await Actor.ofNamed(ChatRoom, "lobby").orSpawn(() => ({}));
+  // A retry with the same key answers the first run's result and posts nothing.
+  const position = await room.post.runIdempotently({ key: `${userId}:${callId}` }, "hello");
+});
+```
+
+- The options come first, then the action's arguments. `windowMs` defaults to 10 minutes.
+- A key covers one action of one actor. The same key on another action or another actor is another call.
+- A run that returns keeps its result with its last commit, so the key and the state change land together. Within `windowMs` of that commit, a call with the key answers that result without running the action. The runtime keeps the result at least that long, like a cache it never evicts early, and a runtime with durable storage keeps it across restarts.
+- A run that throws rolls back and keeps nothing, so the next call with the key runs the action.
+- Calls with the same key wait in the actor's mailbox, so concurrent ones get one run's result.
+- The same key with other arguments rejects with `ActorIdempotencyKeyError`.
+- The key covers the actor's state, not external effects: an action that calls an API should pass the key on to that API too.
+- An actor cannot call its own action this way. The self-reference does not offer `runIdempotently`, and a call through another reference to the same actor rejects with `ActorReentrancyError`.
+
 ## External I/O
 
 Use detached actions as an outbox and model external work as a multi-transaction saga.
@@ -279,6 +310,8 @@ Import `ActorRuntime` from `@mekakucity/actors` or the runtime-author entry poin
 - `invokeLocalAction(instance, actionName, args, run)` invokes a decorated action on its owning actor.
 - `runDetached(ref, actionName, args, schedule)` registers detached delivery with the transaction.
 - `readSnapshotValue(ref, key)` reads cached state.
+
+`invokeRefActionIdempotently(ref, actionName, args, { key, windowMs })` backs `runIdempotently`. Its default rejects the call, so a runtime opts in by overriding it and storing the key's result with the target's last commit. `idempotencyFingerprint(args)` gives the text to compare a repeated key's arguments by.
 
 The `@mekakucity/actors/runtime` entry point also exports storage-independent building blocks for runtime implementations:
 

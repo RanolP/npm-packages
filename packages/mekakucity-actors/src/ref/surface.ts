@@ -1,6 +1,7 @@
 import { Actor } from "../core/actor.js";
 import { metadataFor } from "../action/decorators.js";
 import { ActorRuntime, type ActorDescriptor } from "../runtime/actor-runtime.js";
+import { resolveIdempotency, type ActorIdempotencyOptions } from "./idempotency.js";
 import { immediateActorSchedule } from "./schedule.js";
 import type { ActorRef } from "./types.js";
 
@@ -51,6 +52,12 @@ export const createActorRef = <T extends Actor<unknown, unknown>>(
     Object.defineProperty(invoke, "runDetached", {
       value: (...args: unknown[]) =>
         ActorRuntime.current(`Detach ${ref.type}.${key}`).runDetached(ref, key, args, immediateActorSchedule),
+      enumerable: false,
+    });
+    Object.defineProperty(invoke, "runIdempotently", {
+      value: (options: ActorIdempotencyOptions, ...args: unknown[]) =>
+        ActorRuntime.current(`Invoke ${ref.type}.${key} idempotently`)
+          .invokeRefActionIdempotently(ref, key, args, resolveIdempotency(options)),
       enumerable: false,
     });
     Object.defineProperty(ref, key, { value: invoke, enumerable: false, configurable: false });

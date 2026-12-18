@@ -1,7 +1,7 @@
 // An app of `days --apps` that calls the actors of its deploy. The test bundles it into the app's index.js.
 import { Actor } from "@mekakucity/actors";
 import { appActorRuntime } from "../../src/app.js";
-import { SelfSender } from "../conformance/actors.js";
+import { Ledger, SelfSender } from "../conformance/actors.js";
 import { Counter } from "./counter.js";
 
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
@@ -39,6 +39,11 @@ export default {
         case "fetch": {
           const counter = await Actor.ofNamed(Counter, "c").orSpawn(() => ({ start: 0 }));
           return new Response(await counter.fetch(url.searchParams.get("to")!));
+        }
+        case "ledger": {
+          const ledger = await Actor.ofNamed(Ledger, "l").orSpawn(() => ({}));
+          const total = await ledger.add.runIdempotently({ key: url.searchParams.get("key")! }, Number(url.searchParams.get("by")));
+          return json({ total, runs: (await ledger.read()).runs });
         }
         case "ring":
           await (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).ringLate();

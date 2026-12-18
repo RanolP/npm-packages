@@ -6,6 +6,7 @@ import {
   timerChanges,
   type DaysStore,
   type Delivery,
+  type IdempotentRecord,
   type JournalEntry,
   type JournalReply,
   type StoredActor,
@@ -34,6 +35,11 @@ const schema = `
   CREATE TABLE IF NOT EXISTS timers (actor TEXT NOT NULL, field TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (actor, field)) STRICT;
   CREATE TABLE IF NOT EXISTS journal_entries (key TEXT PRIMARY KEY, actor TEXT NOT NULL, snapshot TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS journal_replies (key TEXT PRIMARY KEY, call TEXT NOT NULL, value TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS idempotent (
+    actor TEXT NOT NULL, action TEXT NOT NULL, key TEXT NOT NULL, args TEXT NOT NULL, value TEXT NOT NULL,
+    expires_at INTEGER NOT NULL, PRIMARY KEY (actor, action, key)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS idempotent_by_expiry ON idempotent (expires_at);
 `;
 
 /** Deletes the rows of a run's journal, its own key and every key under it. */
@@ -107,7 +113,7 @@ export class SqlStore implements DaysStore {
     this.#actors.set(id, { ...actor, version: 0 });
   }
 
-  write({ commit, send = [], settle, begin, finish, forget }: StoreWrite): readonly number[] {
+  write({ commit, send = [], settle, begin, finish, forget, remember }: StoreWrite): readonly number[] {
     const stored = commit && this.actor(commit.actor);
     if (commit && !stored) throw new ActorRuntimeError(`Cannot commit unknown actor ${commit.actor}`);
     const sequences = this.#transaction(() => {
@@ -127,6 +133,11 @@ export class SqlStore implements DaysStore {
       if (forget !== undefined) {
         this.#db.prepare(forgetRun("journal_entries")).run(forget);
         this.#db.prepare(forgetRun("journal_replies")).run(forget);
+      }
+      if (remember) {
+        this.#db.prepare("DELETE FROM idempotent WHERE expires_at <= ?").run(Date.now());
+        this.#db.prepare("INSERT OR REPLACE INTO idempotent (actor, action, key, args, value, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+          .run(remember.actor, remember.action, remember.key, remember.args, pack(remember.value), remember.expiresAt);
       }
       const insert = this.#db.prepare(
         "INSERT INTO pending (due_at, target_type, target_id, action, args) VALUES (?, ?, ?, ?, ?) RETURNING sequence",
@@ -162,6 +173,12 @@ export class SqlStore implements DaysStore {
   replied(key: string): JournalReply | undefined {
     const row = this.#db.prepare("SELECT call, value FROM journal_replies WHERE key = ?").get(key) as { call: string; value: string } | undefined;
     return row && { key, call: row.call, value: unpack(row.value) };
+  }
+
+  remembered(actor: string, action: string, key: string): IdempotentRecord | undefined {
+    const row = this.#db.prepare("SELECT args, value, expires_at FROM idempotent WHERE actor = ? AND action = ? AND key = ?")
+      .get(actor, action, key) as { args: string; value: string; expires_at: number } | undefined;
+    return row && { actor, action, key, args: row.args, value: unpack(row.value), expiresAt: row.expires_at };
   }
 
   unfinished(): readonly JournalEntry[] {

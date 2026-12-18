@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  ActorIdempotencyKeyError,
   ActorKilledError,
   ActorReentrancyError,
   ActorRuntimeError,
@@ -19,6 +20,7 @@ import {
   diffHeldRefs,
   discardSpawnOps,
   frameHolder,
+  idempotencyFingerprint,
   messageReleaseOps,
   metadataFor,
   restoreState,
@@ -83,6 +85,24 @@ const SEEN_PREFIX = "seen:";
  * itself is collected, since nothing tells the sender.
  */
 const SENT_PREFIX = "sent:";
+/**
+ * `idempotent:<action>\0<key>`: the answer of a `runIdempotently()` run, written with its last commit. Each such
+ * commit drops the expired ones, so they are bounded by the calls within the longest window.
+ */
+const IDEMPOTENT_PREFIX = "idempotent:";
+
+/** A `runIdempotently()` run's storage key, the fingerprint of its arguments, and its window. */
+interface Remember {
+  readonly key: string;
+  readonly args: string;
+  readonly windowMs: number;
+}
+
+interface Remembered {
+  readonly args: string;
+  readonly value: unknown;
+  readonly expiresAt: number;
+}
 
 interface ActorMeta {
   readonly scope: string;
@@ -275,11 +295,24 @@ export class ActorHost extends DurableObject<Env> {
       const actor = this.#loadForWork();
       if (!actor) throw new ActorKilledError(this.#id);
       if (request.context.chain.includes(actor.id)) throw new ActorReentrancyError(actor.id);
+      const { idempotency } = request;
+      const remember = idempotency && {
+        key: `${IDEMPOTENT_PREFIX}${request.action}\0${idempotency.key}`,
+        args: await idempotencyFingerprint(request.args),
+        windowMs: idempotency.windowMs,
+      };
       const root = actor.core.newRoot(false, request.context.rootId, request.context.callId);
       const chain = new Set([...request.context.chain, actor.id]);
       let result: InvokeResult & { written: number };
       try {
         result = await this.#withMailbox(async () => {
+          // Checked in the mailbox: a call with the same key that ran just before this one kept its answer already.
+          const kept = remember && this.#kv.get<Remembered>(remember.key);
+          if (remember && kept && kept.expiresAt > Date.now()) {
+            if (kept.args !== remember.args) throw new ActorIdempotencyKeyError(actor.id, request.action, request.idempotency!.key);
+            await this.#emit(this.#holdForTx(actor, root, kept.value));
+            return { ...viewOf(actor), value: kept.value, owned: [...root.owned.values()], spawnedIds: [], written: this.#outbox.append([]) };
+          }
           const { value, spawnedIds } = await this.#runTop(
             actor,
             root,
@@ -289,6 +322,7 @@ export class ActorHost extends DurableObject<Env> {
             [...request.args],
             request.context.carried,
             request.context.origin,
+            { holdResult: true, ...(remember ? { remember } : {}) },
           );
           return { ...viewOf(actor), value, owned: [...root.owned.values()], spawnedIds, written: this.#outbox.append([]) };
         });
@@ -501,13 +535,13 @@ export class ActorHost extends DurableObject<Env> {
     args: unknown[],
     carried: unknown,
     origin?: ActorDescriptor,
-    options: { holdResult: boolean; settleInbox?: InboxEntry; timer?: string } = { holdResult: true },
+    options: { holdResult: boolean; settleInbox?: InboxEntry; timer?: string; remember?: Remember } = { holdResult: true },
   ): Promise<{ value: unknown; spawnedIds: string[] }> {
     const { core } = actor;
     const method = metadataFor(actor.instance).actions.get(actionName);
     if (!method) return Promise.reject(new ActorRuntimeError(`Unknown actor action ${actionName}`));
     const frame = this.#makeFrame(actor, root, undefined, chain, carried, origin);
-    const { settleInbox, timer } = options;
+    const { settleInbox, timer, remember } = options;
     const fired = timer === undefined ? undefined : readState(actor)[timer];
     return core.enter(() => core.execution.run({ root, frame, chain, carried }, async () => {
       let result: { value: unknown; spawnedIds: string[] };
@@ -526,7 +560,10 @@ export class ActorHost extends DurableObject<Env> {
           before: options.holdResult ? this.#holdForTx(actor, root, value) : [],
           after: settleSpawnOps(frame.spawnedIds, frame.id, parentFrameId),
           messages: frame.outbox.splice(0),
-          inTransaction: settleInbox && (() => this.#settleInbox(settleInbox, root)),
+          inTransaction: () => {
+            if (settleInbox) this.#settleInbox(settleInbox, root);
+            if (remember) this.#remember(remember, value);
+          },
         });
         frame.segment.frames.delete(frame);
         result = { value, spawnedIds: parentFrameId ? [...frame.spawnedIds] : [] };
@@ -1007,6 +1044,15 @@ export class ActorHost extends DurableObject<Env> {
       // Its root holds nothing the actor still needs.
       await this.#emit(txReleaseOps(root.owned.values()));
     }
+  }
+
+  /** Keeps a `runIdempotently()` answer and drops the ones whose window ended; call inside transactionSync. */
+  #remember({ key, args, windowMs }: Remember, value: unknown): void {
+    const now = Date.now();
+    for (const [stored, kept] of this.#kv.list<Remembered>({ prefix: IDEMPOTENT_PREFIX })) {
+      if (kept.expiresAt <= now) this.#kv.delete(stored);
+    }
+    this.#kv.put(key, { args, value, expiresAt: now + windowMs } satisfies Remembered);
   }
 
   /** Removes a dispatched message and releases its root's tx: holds and its message: holds; call inside transactionSync. */

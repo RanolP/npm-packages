@@ -2,6 +2,8 @@ export { actionNameOf, metadataFor } from "../action/decorators.js";
 export type { ActorMetadata } from "../action/decorators.js";
 export { actorClassOf, actorClassOrThrow, actorTypeIdOf, actorTypeIdOrThrow } from "../core/actor-type.js";
 export { actorRefSurfaceFor, createActorRef } from "../ref/surface.js";
+export { DEFAULT_IDEMPOTENCY_WINDOW_MS, idempotencyFingerprint, resolveIdempotency } from "../ref/idempotency.js";
+export type { ActorIdempotency, ActorIdempotencyOptions } from "../ref/idempotency.js";
 export { isTimer, retryTimer, TIMER_RETRY_DELAYS_MS, timersIn } from "../ref/timer.js";
 export type { AnyTimer } from "../ref/timer.js";
 export type { ActorRefSurface } from "../ref/surface.js";

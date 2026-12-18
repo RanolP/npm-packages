@@ -16,6 +16,7 @@ import {
   type ActorConstructor,
   type ActorDescriptor,
   type ActorDetachedSchedule,
+  type ActorIdempotency,
   type ActorInput,
   type ActorRef,
 } from "@mekakucity/actors";
@@ -336,10 +337,13 @@ export class RuntimeCore {
     ref: ActorDescriptor,
     actionName: string,
     args: unknown[],
+    idempotency?: ActorIdempotency,
   ): Promise<{ value: unknown; version: number }> {
     const context = this.current(`Call actor action ${actionName}`);
     const { frame } = context;
     if (frame && this.local?.id === ref.id) {
+      // The key would have to go with this action's own last commit, which a nested call cannot know.
+      if (idempotency) throw new ActorReentrancyError(ref.id);
       const instance = this.local.instance;
       const method = metadataFor(instance).actions.get(actionName);
       if (!method) throw new ActorRuntimeError(`Unknown actor action ${actionName}`);
@@ -365,6 +369,7 @@ export class RuntimeCore {
       action: actionName,
       args: structuredClone(args),
       context: this.callContext(context, crypto.randomUUID(), carried, origin),
+      ...(idempotency ? { idempotency } : {}),
     }));
     for (const { target, holder } of reply.owned) recordTxHold(context.root.owned, target, holder);
     if (frame) for (const id of reply.spawnedIds) frame.spawnedIds.add(id);
@@ -475,6 +480,17 @@ export class DurableObjectActorRuntime extends ActorRuntime {
 
   async invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[]): Promise<unknown> {
     const { value, version } = await this.#core.invokeRefAction(ref, actionName, args);
+    this.observeRead(ref, version);
+    return value;
+  }
+
+  override async invokeRefActionIdempotently(
+    ref: ActorDescriptor,
+    actionName: string,
+    args: unknown[],
+    idempotency: ActorIdempotency,
+  ): Promise<unknown> {
+    const { value, version } = await this.#core.invokeRefAction(ref, actionName, args, idempotency);
     this.observeRead(ref, version);
     return value;
   }
