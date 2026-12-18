@@ -10,7 +10,7 @@ import type { PoolOptions, PoolRunnerInitializer, PoolWorker, WorkerRequest } fr
 import { daysBinary } from "./binary.js";
 import { decode, encode } from "./codec.js";
 import { bundleExternal, poolWorkerApp } from "./pool-bundle.js";
-import type { AnswerLine, PoolAsk, PoolLine, ProjectFiles } from "./pool-protocol.js";
+import type { AnswerLine, PoolAsk, PoolLine, Project } from "./pool-protocol.js";
 
 export interface DaysPoolOptions {
   /** The days host binary; defaults to the one built for this package. */
@@ -51,7 +51,7 @@ const call = (options: RequestOptions, body: string) =>
   });
 
 /** The files and directories under `root`, outside node_modules and dot directories. */
-const listProject = async (root: string): Promise<ProjectFiles> => {
+const listProject = async (root: string): Promise<Project> => {
   const files: string[] = [];
   const directories: string[] = [];
   const walk = async (directory: string): Promise<void> => {
@@ -65,13 +65,13 @@ const listProject = async (root: string): Promise<ProjectFiles> => {
     }));
   };
   await walk(root);
-  return { files, directories };
+  return { cwd: process.cwd(), files, directories };
 };
 
 /** Answers what the worker asks the pool (see {@link PoolAsk}) for the project at `root`. */
 const answer = async (ask: PoolAsk, root: string): Promise<unknown> => {
   switch (ask.t) {
-    case "files":
+    case "project":
       return listProject(root);
     case "external":
       return bundleExternal(ask.id);

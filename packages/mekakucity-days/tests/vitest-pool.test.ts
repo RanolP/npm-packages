@@ -37,7 +37,7 @@ const runFixture = async (): Promise<Report> => {
   }
 };
 
-test("runs test files in days app isolates with vitest's mocks, timers, snapshots, files and external modules", async () => {
+test("runs test files and their actors in days app isolates with vitest's mocks, timers, snapshots, files and external modules", async () => {
   const report = await runFixture();
   const results = Object.fromEntries(
     report.testResults.flatMap((file) =>
@@ -45,9 +45,19 @@ test("runs test files in days app isolates with vitest's mocks, timers, snapshot
     ),
   );
   expect(results).toEqual({
+    "actors.test.ts > runs actors in the test file's isolate, each test on the beforeAll state": "passed",
+    "actors.test.ts > starts the next test from the beforeAll state again": "passed",
+    "actors.test.ts > vi.mock reaches a module that an actor imports": "passed",
+    "actors.test.ts > vi.stubGlobal reaches an actor's fetch": "passed",
+    "actors.test.ts > fake timers run an actor's timer": "passed",
+    "actors.test.ts > an actor's result crosses the codec as a copy": "passed",
     "automock.test.ts > vi.mock without a factory mocks every export": "passed",
     "automock.test.ts > vi.mock replaces a module outside vitest's module graph": "passed",
     "external.test.ts > runs CommonJS and ES modules that vitest leaves outside its module graph": "passed",
+    "external.test.ts > fails a require of a missing built-in only when the module runs it": "passed",
+    "external.test.ts > runs a file that two external modules import once": "passed",
+    "external.test.ts > gives an external module that imports vitest the instance running the test": "passed",
+    "external.test.ts > gives a default import in an ES module package that file's default export": "passed",
     "failing.test.ts > reports a failed assertion": "failed",
     "fetch.test.ts > vi.stubGlobal replaces the fetch of the code under test": "passed",
     "files.test.ts > imports a file with ?raw": "passed",

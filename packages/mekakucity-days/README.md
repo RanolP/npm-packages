@@ -56,11 +56,11 @@ export default defineConfig({ test: { pool: daysPool() } });
 ```
 
 - vitest's APIs work as in Node: `vi.mock` with or without a factory, `__mocks__` files, `vi.fn`, `vi.stubGlobal`, fake timers, snapshot files, inline snapshots and console capture.
-- Each test file gets its own host process and isolate, with the `process.env` vitest gives its workers and no memory or time limits.
-- Packages that vitest runs outside its module graph, such as most of node_modules, are bundled one package at a time and run in the isolate. Their `node:*` imports get the isolate's built-ins, so a package that needs another one fails when a test imports it.
+- Each test file gets its own host process and isolate, with the working directory and `process.env` vitest gives its workers, and no memory or time limits.
+- Packages that vitest runs outside its module graph, such as most of node_modules, run in the isolate one file at a time, as Node runs them. Their `node:*` imports get the isolate's built-ins; a `require` of any other built-in throws when it runs.
 - The isolate has no file system. A test reads its fixtures with a `?raw` import or `node:fs/promises`, whose calls go through the pool; synchronous `node:fs` calls such as `readFileSync` throw. vitest's snapshots read and write files through the pool too, and its search for `__mocks__` files sees the project's files as they were when the test file started.
 - The pool bundles its worker from the project's own vitest, which must be 4.1.
-- `useDays` starts a host process, so test files that call it need a Node pool, such as vitest's default.
+- `useDays` runs the actors in the test file's own isolate, with the `entry` modules loaded as the test file's imports are. `vi.mock`, `vi.stubGlobal` and fake timers reach the actors, and fake timers also drive their detached messages and timers. Each actor keeps its own runtime and every value between actors goes through the codec, as between isolates, but module-level variables are shared, and `binary` and `context.module` are not used.
 
 ## Use the runtime directly
 

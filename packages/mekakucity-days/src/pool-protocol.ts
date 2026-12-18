@@ -29,8 +29,8 @@ export type PoolLine = VitestLine | AskLine | AnswerLine;
  * - `external`: a module vitest runs outside its module graph, such as a package in node_modules, as a
  *   {@link ExternalModule}
  * - `readFile`: a file's text; `writeFile`, `mkdir` and `unlink` change files and answer `null`
- * - `files`: the files and directories under the project root as {@link ProjectFiles}, for vitest's search for
- *   `__mocks__`, which checks files synchronously
+ * - `project`: the pool's working directory, which the worker takes as its own, and the files and directories
+ *   under the project root, for vitest's search for `__mocks__`, which checks files synchronously
  */
 export type PoolAsk =
   | { readonly t: "external"; readonly id: string }
@@ -38,18 +38,19 @@ export type PoolAsk =
   | { readonly t: "writeFile"; readonly path: string; readonly text: string }
   | { readonly t: "mkdir"; readonly path: string }
   | { readonly t: "unlink"; readonly path: string }
-  | { readonly t: "files" };
+  | { readonly t: "project" };
 
-/** Absolute paths under a project root, outside node_modules and dot directories. */
-export interface ProjectFiles {
+/** The pool's working directory, and absolute paths under a project root outside node_modules and dot directories. */
+export interface Project {
+  readonly cwd: string;
   readonly files: readonly string[];
   readonly directories: readonly string[];
 }
 
 /**
- * A CommonJS function body that defines the module at `id`, with its own package's files bundled in.
- * `requires` maps each specifier its `require` calls to the id the worker loads for it first: another
- * {@link ExternalModule}, or a Node built-in.
+ * A CommonJS function body that defines the module at `id`, which reads its `import.meta` as
+ * `__days_import_meta`. `requires` maps each specifier its `require` calls to the id the worker loads for it
+ * first: another {@link ExternalModule}, or a Node built-in.
  */
 export interface ExternalModule {
   readonly code: string;

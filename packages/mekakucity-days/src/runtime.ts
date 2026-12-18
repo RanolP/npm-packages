@@ -1,9 +1,9 @@
 import type { ActorContextProvider } from "@mekakucity/actors";
-import { daysBinary } from "./binary.js";
-import { cachedBundle, type BundledContext } from "./bundle.js";
-import { DaysCore } from "./core.js";
+import type { BundledContext } from "./bundle.js";
+import { DaysCore, type ActorIsolates } from "./core.js";
 import { CoreRuntime } from "./core-runtime.js";
-import { DaysHost } from "./host.js";
+import { actorsHere } from "./here.js";
+import type { HostRequestHandler } from "./link.js";
 import { MemoryStore, type DaysStore } from "./store.js";
 
 export interface DaysRuntimeOptions {
@@ -28,20 +28,40 @@ export interface DaysContextOptions extends BundledContext {
   readonly provider: ActorContextProvider;
 }
 
+/** Whether this code runs in a days isolate, such as a test file that the days vitest pool runs. */
+export const inDaysIsolate = (): boolean => typeof (globalThis as { __daysApp?: unknown }).__daysApp === "object";
+
 /**
  * Runs @mekakucity/actors with every actor in its own isolate of a days host process. A {@link DaysCore} in
  * this process owns the actor contract; test code calls actors from inside `run()`.
  */
 export class DaysRuntime extends CoreRuntime implements AsyncDisposable {
-  private constructor(binary: string, bundle: string, provider: ActorContextProvider | undefined, store: DaysStore) {
-    super(new DaysCore((onRequest) => new DaysHost(binary, bundle, onRequest), store), provider);
+  private constructor(
+    connect: (onRequest: HostRequestHandler) => ActorIsolates, provider: ActorContextProvider | undefined, store: DaysStore,
+  ) {
+    super(new DaysCore(connect, store), provider);
   }
 
   static async start(options: DaysRuntimeOptions): Promise<DaysRuntime> {
     const { context } = options;
+    // Loaded here, so a days isolate, which has no child processes or esbuild, can load this module.
+    const [{ daysBinary }, { cachedBundle }, { DaysHost }] = await Promise.all([
+      import("./binary.js"), import("./bundle.js"), import("./host.js"),
+    ]);
     const binary = options.binary ?? daysBinary();
     const bundle = await cachedBundle(options.entries, binary, context && { module: context.module, export: context.export });
-    return new DaysRuntime(binary, bundle, context?.provider, options.store ?? new MemoryStore());
+    return new DaysRuntime((onRequest) => new DaysHost(binary, bundle, onRequest), context?.provider, options.store ?? new MemoryStore());
+  }
+
+  /**
+   * Runs the actors in the days isolate this code runs in, where the caller loaded their classes, as `useDays`
+   * does in a test file of the days vitest pool. Each actor keeps its own runtime, and every value between it
+   * and the {@link DaysCore} goes through the codec, as between processes; module-level variables are shared.
+   * @internal
+   */
+  static here(provider: ActorContextProvider | undefined): DaysRuntime {
+    if (!inDaysIsolate()) throw new Error("DaysRuntime.here() runs actors in a days isolate; in Node, use DaysRuntime.start()");
+    return new DaysRuntime(actorsHere(provider), provider, new MemoryStore());
   }
 
   /**

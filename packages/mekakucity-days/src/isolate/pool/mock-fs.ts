@@ -1,13 +1,13 @@
 // The node:fs of @vitest/mocker's search for `__mocks__` files, which checks paths synchronously: it answers from
 // the project's files as the pool listed them when the worker started.
 import { basename, dirname } from "pathe";
-import type { ProjectFiles } from "../../pool-protocol.js";
+import type { Project } from "../../pool-protocol.js";
 
 const files = new Set<string>();
 const directories = new Map<string, string[]>();
 
 /** Takes the pool's list of the project's files. */
-export const listProject = (project: ProjectFiles): void => {
+export const listProject = (project: Project): void => {
   for (const directory of project.directories) directories.set(directory, []);
   for (const file of project.files) files.add(file);
   for (const path of [...project.files, ...project.directories]) directories.get(dirname(path))?.push(basename(path));
