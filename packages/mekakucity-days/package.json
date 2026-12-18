@@ -39,7 +39,8 @@
   },
   "scripts": {
     "build": "tsdown",
-    "test": "cargo build && vitest run"
+    "test": "cargo build && vitest run",
+    "vendor:node": "node host/app/node/vendor.build.mjs"
   },
   "author": "RanolP <me@ranolp.dev>",
   "license": "MIT",
@@ -63,7 +64,9 @@
   "devDependencies": {
     "@mekakucity/actors": "workspace:*",
     "@types/node": "^24.0.1",
+    "path-browserify": "1.0.1",
     "pathe": "^2.0.3",
+    "readable-stream": "4.8.0",
     "tsdown": "^0.12.7",
     "typescript": "catalog:",
     "vitest": "^4.1.0"

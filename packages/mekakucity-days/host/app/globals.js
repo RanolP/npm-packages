@@ -212,13 +212,20 @@
     const binary = atob(normal.padEnd(Math.ceil(normal.length / 4) * 4, "="));
     return Uint8Array.from(binary, (char) => char.charCodeAt(0));
   };
+  const utf16 = new Set(["ucs2", "ucs-2", "utf16le", "utf-16le"]);
+  const encodings = new Set(["utf8", "utf-8", "hex", "base64", "base64url", "ascii", "latin1", "binary", ...utf16]);
   class Buffer extends Uint8Array {
     static from(value, encodingOrOffset, length) {
       if (typeof value === "string") {
         const name = (encodingOrOffset ?? "utf8").toLowerCase();
         if (name === "hex") return new Buffer(Uint8Array.from(value.match(/../g) ?? [], (pair) => parseInt(pair, 16)));
         if (name === "base64" || name === "base64url") return new Buffer(fromBase64(value));
-        if (name === "latin1" || name === "binary") return new Buffer(Uint8Array.from(value, (char) => char.charCodeAt(0) & 0xff));
+        if (name === "latin1" || name === "binary" || name === "ascii") return new Buffer(Uint8Array.from(value, (char) => char.charCodeAt(0) & 0xff));
+        if (utf16.has(name)) {
+          const out = new Buffer(value.length * 2);
+          for (let i = 0; i < value.length; i++) out.writeUInt16LE(value.charCodeAt(i), i * 2);
+          return out;
+        }
         return new Buffer(utf8.encode(value));
       }
       if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) {
@@ -231,6 +238,12 @@
     }
     static allocUnsafe(size) {
       return new Buffer(size);
+    }
+    static allocUnsafeSlow(size) {
+      return new Buffer(size);
+    }
+    static isEncoding(name) {
+      return typeof name === "string" && encodings.has(name.toLowerCase());
     }
     static isBuffer(value) {
       return value instanceof Buffer;
@@ -260,9 +273,21 @@
         case "latin1":
         case "binary":
           return Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
+        case "ascii":
+          return Array.from(bytes, (byte) => String.fromCharCode(byte & 0x7f)).join("");
+        case "ucs2":
+        case "ucs-2":
+        case "utf16le":
+        case "utf-16le":
+          return Array.from({ length: bytes.length >> 1 }, (_, i) => String.fromCharCode(bytes[2 * i] | (bytes[2 * i + 1] << 8))).join("");
         default:
           return utf8Decoder.decode(bytes);
       }
+    }
+    copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
+      const bytes = this.subarray(sourceStart, Math.min(sourceEnd, sourceStart + target.length - targetStart));
+      target.set(bytes, targetStart);
+      return bytes.length;
     }
     equals(other) {
       return this.length === other.length && this.every((byte, i) => byte === other[i]);
@@ -344,84 +369,58 @@
     triggerAsyncId: () => 0,
   };
 
-  // node:events
-  class EventEmitter {
-    #listeners = new Map();
-    on(name, listener) {
-      const list = this.#listeners.get(name) ?? [];
-      this.#listeners.set(name, [...list, listener]);
-      return this;
-    }
-    once(name, listener) {
-      const once = (...args) => {
-        this.off(name, once);
-        return listener.apply(this, args);
-      };
-      once.listener = listener;
-      return this.on(name, once);
-    }
-    off(name, listener) {
-      const list = (this.#listeners.get(name) ?? []).filter((item) => item !== listener && item.listener !== listener);
-      if (list.length) this.#listeners.set(name, list);
-      else this.#listeners.delete(name);
-      return this;
-    }
-    emit(name, ...args) {
-      const list = this.#listeners.get(name);
-      if (!list) {
-        if (name === "error") throw args[0];
-        return false;
-      }
-      for (const listener of list) listener.apply(this, args);
-      return true;
-    }
-    removeAllListeners(name) {
-      if (name === undefined) this.#listeners.clear();
-      else this.#listeners.delete(name);
-      return this;
-    }
-    listeners(name) {
-      return (this.#listeners.get(name) ?? []).map((item) => item.listener ?? item);
-    }
-    listenerCount(name) {
-      return this.#listeners.get(name)?.length ?? 0;
-    }
-    eventNames() {
-      return [...this.#listeners.keys()];
-    }
-    setMaxListeners() {
-      return this;
-    }
-  }
-  EventEmitter.prototype.addListener = EventEmitter.prototype.on;
-  EventEmitter.prototype.removeListener = EventEmitter.prototype.off;
-  EventEmitter.EventEmitter = EventEmitter;
-  EventEmitter.default = EventEmitter;
+  // node:events, node:string_decoder, node:stream and node:stream/promises: Node's own, from the npm ports that
+  // node/vendor.js bundles, on this isolate's Buffer and process.
+  const vendored = load("ext:days_app/node/vendor.js")((name) => {
+    if (name === "buffer") return { Buffer };
+    if (name === "process") return process;
+    return { AbortController, AbortSignal };
+  });
+  const EventEmitter = vendored.events;
+  vendored.path.toNamespacedPath = (path) => path;
 
   // node:util
-  const isDeepStrictEqual = (a, b) => {
-    if (Object.is(a, b)) return true;
+  // Strict as util.isDeepStrictEqual; loose as assert.deepEqual, which compares primitives with == and ignores
+  // prototypes.
+  const deepEqual = (a, b, strict) => {
+    if (strict ? Object.is(a, b) : a == b || (a !== a && b !== b)) return true;
     if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date) return a.getTime() === b.getTime();
+    if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+    if (a instanceof Date) return b instanceof Date && a.getTime() === b.getTime();
     if (a instanceof RegExp) return String(a) === String(b);
     if (a instanceof Map || a instanceof Set) {
       if (a.size !== b.size) return false;
       for (const [key, value] of a.entries()) {
-        if (!b.has(key) || (a instanceof Map && !isDeepStrictEqual(value, b.get(key)))) return false;
+        if (!b.has(key) || (a instanceof Map && !deepEqual(value, b.get(key), strict))) return false;
       }
       return true;
     }
     const keys = Reflect.ownKeys(a);
     if (keys.length !== Reflect.ownKeys(b).length) return false;
-    return keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && isDeepStrictEqual(a[key], b[key]));
+    return keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && deepEqual(a[key], b[key], strict));
   };
+  const isDeepStrictEqual = (a, b) => deepEqual(a, b, true);
   const util = {
     inspect: consoleModule.inspect,
     format: (...args) => consoleModule.inspectArgs(args),
     isDeepStrictEqual,
     promisify: (callback) => (...args) =>
       new Promise((resolve, reject) => callback(...args, (error, value) => (error ? reject(error) : resolve(value)))),
+    inherits: (constructor, superConstructor) => {
+      Object.defineProperty(constructor, "super_", { value: superConstructor, writable: true, configurable: true });
+      Object.setPrototypeOf(constructor.prototype, superConstructor.prototype);
+    },
+    deprecate: (fn, message) => {
+      let warned = false;
+      return function (...args) {
+        if (!warned) {
+          warned = true;
+          process.emitWarning(message);
+        }
+        return new.target ? Reflect.construct(fn, args, new.target) : fn.apply(this, args);
+      };
+    },
+    debuglog: () => Object.assign(() => {}, { enabled: false }),
     TextEncoder: encoding.TextEncoder,
     TextDecoder: encoding.TextDecoder,
     types: {
@@ -598,6 +597,214 @@
   }
   const nodeSqlite = { DatabaseSync, StatementSync };
 
+  // node:url
+  const fileURLToPath = (url) => {
+    const parsed = typeof url === "string" ? new URL(url) : url;
+    if (parsed.protocol !== "file:") throw Object.assign(new TypeError("The URL must be of scheme file"), { code: "ERR_INVALID_URL_SCHEME" });
+    if (/%2f/i.test(parsed.pathname)) throw Object.assign(new TypeError("File URL path must not include encoded / characters"), { code: "ERR_INVALID_FILE_URL_PATH" });
+    return decodeURIComponent(parsed.pathname);
+  };
+  const pathToFileURL = (file) => {
+    const url = new URL("file:///");
+    url.pathname = vendored.path.resolve(file).replace(/%/g, "%25").replace(/\\/g, "%5C").replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/\t/g, "%09");
+    return url;
+  };
+  const nodeUrl = {
+    URL,
+    URLSearchParams,
+    fileURLToPath,
+    pathToFileURL,
+    domainToASCII: (domain) => {
+      try {
+        return new URL(`http://${domain}`).hostname;
+      } catch {
+        return "";
+      }
+    },
+    format: (url) => (url instanceof URL ? url.href : String(url)),
+  };
+
+  // node:os, as an isolate sees the machine: no CPUs, memory or network of its own to report.
+  const os = {
+    EOL: "\n",
+    devNull: "/dev/null",
+    constants: { signals: {}, errno: {}, priority: {} },
+    arch: () => "",
+    availableParallelism: () => 1,
+    cpus: () => [],
+    endianness: () => "LE",
+    freemem: () => 0,
+    homedir: () => "/",
+    hostname: () => "localhost",
+    loadavg: () => [0, 0, 0],
+    machine: () => "",
+    networkInterfaces: () => ({}),
+    platform: () => process.platform,
+    release: () => "",
+    tmpdir: () => "/tmp",
+    totalmem: () => 0,
+    type: () => "Linux",
+    uptime: () => 0,
+    userInfo: () => ({ uid: -1, gid: -1, username: "", homedir: "/", shell: null }),
+    version: () => "",
+  };
+
+  // node:assert
+  class AssertionError extends Error {
+    constructor({ message, actual, expected, operator }) {
+      super(message ?? `${util.inspect(actual)} ${operator} ${util.inspect(expected)}`);
+      this.name = "AssertionError";
+      this.code = "ERR_ASSERTION";
+      this.actual = actual;
+      this.expected = expected;
+      this.operator = operator;
+      this.generatedMessage = message === undefined;
+    }
+  }
+  const check = (passed, actual, expected, message, operator) => {
+    if (passed) return;
+    if (message instanceof Error) throw message;
+    throw new AssertionError({ message, actual, expected, operator });
+  };
+  // As assert.throws: `expected` is an error class, a validation function, a RegExp for the message, or an object
+  // whose properties the error must have.
+  const matchesError = (error, expected) => {
+    if (expected === undefined) return true;
+    if (expected instanceof RegExp) return expected.test(String(error?.message ?? error));
+    if (typeof expected === "function") {
+      if (expected.prototype !== undefined && error instanceof expected) return true;
+      if (Error.isPrototypeOf(expected) || expected === Error) return false;
+      return expected.call({}, error) === true;
+    }
+    return Object.keys(expected).every((key) =>
+      expected[key] instanceof RegExp ? expected[key].test(error?.[key]) : deepEqual(error?.[key], expected[key], true),
+    );
+  };
+  const thrown = (fn) => {
+    try {
+      fn();
+    } catch (error) {
+      return { error };
+    }
+    return undefined;
+  };
+  const rejected = async (promise) => {
+    try {
+      await (typeof promise === "function" ? promise() : promise);
+    } catch (error) {
+      return { error };
+    }
+    return undefined;
+  };
+  const failThrow = (caught, expected, message, operator) => {
+    if (!caught) check(false, undefined, expected, typeof expected === "string" ? expected : message ?? "Missing expected exception.", operator);
+    if (typeof expected !== "string" && !matchesError(caught.error, expected)) throw caught.error;
+  };
+  const assert = (value, message) => check(value, value, true, message, "==");
+  Object.assign(assert, {
+    AssertionError,
+    ok: (value, message) => check(value, value, true, message, "=="),
+    equal: (actual, expected, message) => check(actual == expected || (actual !== actual && expected !== expected), actual, expected, message, "=="),
+    notEqual: (actual, expected, message) => check(!(actual == expected || (actual !== actual && expected !== expected)), actual, expected, message, "!="),
+    strictEqual: (actual, expected, message) => check(Object.is(actual, expected), actual, expected, message, "strictEqual"),
+    notStrictEqual: (actual, expected, message) => check(!Object.is(actual, expected), actual, expected, message, "notStrictEqual"),
+    deepEqual: (actual, expected, message) => check(deepEqual(actual, expected, false), actual, expected, message, "deepEqual"),
+    notDeepEqual: (actual, expected, message) => check(!deepEqual(actual, expected, false), actual, expected, message, "notDeepEqual"),
+    deepStrictEqual: (actual, expected, message) => check(deepEqual(actual, expected, true), actual, expected, message, "deepStrictEqual"),
+    notDeepStrictEqual: (actual, expected, message) => check(!deepEqual(actual, expected, true), actual, expected, message, "notDeepStrictEqual"),
+    match: (text, pattern, message) => check(pattern.test(text), text, pattern, message, "match"),
+    doesNotMatch: (text, pattern, message) => check(!pattern.test(text), text, pattern, message, "doesNotMatch"),
+    fail: (message = "Failed") => check(false, undefined, undefined, message, "fail"),
+    ifError: (value) => {
+      if (value !== null && value !== undefined) throw value;
+    },
+    throws: (fn, expected, message) => failThrow(thrown(fn), expected, message, "throws"),
+    doesNotThrow: (fn, message) => {
+      const caught = thrown(fn);
+      if (caught) check(false, caught.error, undefined, typeof message === "string" ? message : `Got unwanted exception: ${caught.error?.message ?? caught.error}`, "doesNotThrow");
+    },
+    rejects: async (promise, expected, message) => failThrow(await rejected(promise), expected, message, "rejects"),
+    doesNotReject: async (promise, message) => {
+      const caught = await rejected(promise);
+      if (caught) check(false, caught.error, undefined, typeof message === "string" ? message : `Got unwanted rejection: ${caught.error?.message ?? caught.error}`, "doesNotReject");
+    },
+  });
+  // node:assert's strict mode: equal and deepEqual compare strictly.
+  assert.strict = Object.assign((value, message) => assert.ok(value, message), assert, {
+    equal: assert.strictEqual,
+    notEqual: assert.notStrictEqual,
+    deepEqual: assert.deepStrictEqual,
+    notDeepEqual: assert.notDeepStrictEqual,
+  });
+  assert.strict.strict = assert.strict;
+
+  // node:querystring
+  // Node leaves the same characters unescaped as encodeURIComponent.
+  const qsEscape = (text) => encodeURIComponent(text);
+  const qsUnescape = (text) => {
+    try {
+      return decodeURIComponent(text);
+    } catch {
+      return text;
+    }
+  };
+  const qsValue = (value) =>
+    typeof value === "string" ? value : (typeof value === "number" && Number.isFinite(value)) || typeof value === "bigint" || typeof value === "boolean" ? String(value) : "";
+  const querystring = {
+    escape: qsEscape,
+    unescape: qsUnescape,
+    stringify: (object, sep = "&", eq = "=") =>
+      object && typeof object === "object"
+        ? Object.keys(object)
+          .flatMap((key) => (Array.isArray(object[key]) ? object[key] : [object[key]]).map((value) => `${qsEscape(key)}${eq}${qsEscape(qsValue(value))}`))
+          .join(sep)
+        : "",
+    parse: (text, sep = "&", eq = "=") => {
+      const out = { __proto__: null };
+      if (typeof text !== "string" || text.length === 0) return out;
+      for (const part of text.split(sep)) {
+        if (part.length === 0) continue;
+        const at = part.indexOf(eq);
+        const key = qsUnescape((at < 0 ? part : part.slice(0, at)).replace(/\+/g, " "));
+        const value = at < 0 ? "" : qsUnescape(part.slice(at + eq.length).replace(/\+/g, " "));
+        if (!(key in out)) out[key] = value;
+        else if (Array.isArray(out[key])) out[key].push(value);
+        else out[key] = [out[key], value];
+      }
+      return out;
+    },
+  };
+  querystring.encode = querystring.stringify;
+  querystring.decode = querystring.parse;
+
+  // node:timers and node:timers/promises. setImmediate runs on the next turn of the event loop, as a zero timeout.
+  const setImmediate = (callback, ...args) => setTimeout(callback, 0, ...args);
+  const aborted = (signal) => Object.assign(new DOMException("The operation was aborted", "AbortError"), { code: "ABORT_ERR", cause: signal.reason });
+  const wait = (ms, value, options = {}) =>
+    new Promise((resolve, reject) => {
+      const { signal } = options;
+      if (signal?.aborted) return reject(aborted(signal));
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(aborted(signal));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(value);
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  const timersPromises = {
+    setTimeout: (ms, value, options) => wait(ms, value, options),
+    setImmediate: (value, options) => wait(0, value, options),
+    async *setInterval(ms, value, options) {
+      for (;;) yield await wait(ms, value, options);
+    },
+  };
+  const nodeTimers = {
+    setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate: clearTimeout, promises: timersPromises,
+  };
+
   // cloudflare:workers. Apps read bindings from `env` here, not from the fetch handler's argument.
   const env = {};
   class WorkerEntrypoint {
@@ -608,14 +815,26 @@
   }
 
   // The module loader's `days:` modules re-export these.
+  // Every name in src/isolate/node-builtins.json, which the module loader and the bundlers read.
   const modules = {
+    "node:assert": assert,
     "node:async_hooks": asyncHooks,
     "node:buffer": { Buffer },
     "node:crypto": nodeCrypto,
     "node:events": EventEmitter,
+    "node:os": os,
+    "node:path": vendored.path,
+    "node:path/posix": vendored.path,
     "node:process": process,
-    "node:util": util,
+    "node:querystring": querystring,
     "node:sqlite": nodeSqlite,
+    "node:stream": vendored.stream,
+    "node:stream/promises": vendored["stream/promises"],
+    "node:string_decoder": vendored.string_decoder,
+    "node:timers": nodeTimers,
+    "node:timers/promises": timersPromises,
+    "node:url": nodeUrl,
+    "node:util": util,
     "cloudflare:workers": { env, WorkerEntrypoint },
   };
 

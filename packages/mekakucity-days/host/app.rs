@@ -67,7 +67,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::UnixListener;
@@ -76,37 +76,28 @@ use tokio::sync::{mpsc, oneshot};
 /// deno's web APIs and the shims of `host/app/globals.js`, which every isolate, app and actor alike, starts from.
 pub(crate) static SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.snapshot"));
 
-/// The built-in modules apps import, by every name they import them under, and the shim each maps to.
-const BUILTINS: &[(&str, &str)] = &[
-    ("node:async_hooks", "node:async_hooks"),
-    ("async_hooks", "node:async_hooks"),
-    ("node:buffer", "node:buffer"),
-    ("buffer", "node:buffer"),
-    ("node:crypto", "node:crypto"),
-    ("crypto", "node:crypto"),
-    ("node:events", "node:events"),
-    ("events", "node:events"),
-    ("node:process", "node:process"),
-    ("process", "node:process"),
-    ("node:util", "node:util"),
-    ("util", "node:util"),
-    ("node:sqlite", "node:sqlite"),
-    ("cloudflare:workers", "cloudflare:workers"),
-];
+/// The Node built-ins of every isolate, by name without `node:`, and the names each exports beyond `default`. A name
+/// that starts with `node:`, such as `node:sqlite`, has no unprefixed form, as in Node. The bundlers read the file too.
+static NODE_BUILTINS: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../src/isolate/node-builtins.json")).expect("src/isolate/node-builtins.json")
+});
+
+/// The shim `specifier` imports from `__daysApp.modules`, if it names a built-in: `node:<name>` or `cloudflare:workers`.
+fn builtin(specifier: &str) -> Option<String> {
+    if specifier == "cloudflare:workers" || NODE_BUILTINS.contains_key(specifier) {
+        return Some(specifier.to_owned());
+    }
+    let name = specifier.strip_prefix("node:").unwrap_or(specifier);
+    NODE_BUILTINS.contains_key(name).then(|| format!("node:{name}"))
+}
 
 /// Export names of each shim, beyond `default`.
-fn exports_of(builtin: &str) -> &'static [&'static str] {
-    match builtin {
-        "node:async_hooks" => &["AsyncLocalStorage", "createHook", "executionAsyncId", "triggerAsyncId"],
-        "node:buffer" => &["Buffer"],
-        "node:crypto" => &["createHash", "randomUUID", "randomBytes", "getRandomValues", "webcrypto", "subtle"],
-        "node:events" => &["EventEmitter"],
-        "node:process" => &["env", "argv", "nextTick", "cwd", "platform", "versions"],
-        "node:util" => &["inspect", "format", "isDeepStrictEqual", "promisify", "types", "TextEncoder", "TextDecoder"],
-        "node:sqlite" => &["DatabaseSync", "StatementSync"],
-        "cloudflare:workers" => &["env", "WorkerEntrypoint"],
-        _ => &[],
+fn exports_of(builtin: &str) -> Vec<String> {
+    if builtin == "cloudflare:workers" {
+        return vec!["env".to_owned(), "WorkerEntrypoint".to_owned()];
     }
+    let name = builtin.strip_prefix("node:").unwrap_or(builtin);
+    NODE_BUILTINS.get(name).or_else(|| NODE_BUILTINS.get(builtin)).cloned().unwrap_or_default()
 }
 
 /// Loads the bundle's files from disk and the built-ins from `__daysApp.modules`.
@@ -114,7 +105,7 @@ struct Loader;
 
 impl ModuleLoader for Loader {
     fn resolve(&self, specifier: &str, referrer: &str, _kind: ResolutionKind) -> ModuleResolveResponse {
-        if let Some((_, builtin)) = BUILTINS.iter().find(|(name, _)| *name == specifier) {
+        if let Some(builtin) = builtin(specifier) {
             return ModuleSpecifier::parse(&format!("days:{builtin}")).map_err(JsErrorBox::from_err);
         }
         resolve_import(specifier, referrer).map_err(JsErrorBox::from_err)

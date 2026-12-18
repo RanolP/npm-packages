@@ -1,0 +1,20 @@
+{
+  "assert": ["AssertionError", "deepEqual", "deepStrictEqual", "doesNotMatch", "doesNotReject", "doesNotThrow", "equal", "fail", "ifError", "match", "notDeepEqual", "notDeepStrictEqual", "notEqual", "notStrictEqual", "ok", "rejects", "strict", "strictEqual", "throws"],
+  "async_hooks": ["AsyncLocalStorage", "createHook", "executionAsyncId", "triggerAsyncId"],
+  "buffer": ["Buffer"],
+  "crypto": ["createHash", "getRandomValues", "randomBytes", "randomUUID", "subtle", "webcrypto"],
+  "events": ["EventEmitter", "defaultMaxListeners", "once"],
+  "os": ["EOL", "arch", "availableParallelism", "constants", "cpus", "devNull", "endianness", "freemem", "homedir", "hostname", "loadavg", "machine", "networkInterfaces", "platform", "release", "tmpdir", "totalmem", "type", "uptime", "userInfo", "version"],
+  "path": ["basename", "delimiter", "dirname", "extname", "format", "isAbsolute", "join", "normalize", "parse", "posix", "relative", "resolve", "sep", "toNamespacedPath"],
+  "path/posix": ["basename", "delimiter", "dirname", "extname", "format", "isAbsolute", "join", "normalize", "parse", "posix", "relative", "resolve", "sep", "toNamespacedPath"],
+  "process": ["argv", "argv0", "cwd", "emitWarning", "env", "nextTick", "platform", "versions"],
+  "querystring": ["decode", "encode", "escape", "parse", "stringify", "unescape"],
+  "stream": ["Duplex", "PassThrough", "Readable", "Stream", "Transform", "Writable", "addAbortSignal", "compose", "destroy", "finished", "isDisturbed", "isErrored", "isReadable", "pipeline", "promises"],
+  "stream/promises": ["finished", "pipeline"],
+  "string_decoder": ["StringDecoder"],
+  "timers": ["clearImmediate", "clearInterval", "clearTimeout", "promises", "setImmediate", "setInterval", "setTimeout"],
+  "timers/promises": ["setImmediate", "setInterval", "setTimeout"],
+  "url": ["URL", "URLSearchParams", "domainToASCII", "fileURLToPath", "format", "pathToFileURL"],
+  "util": ["TextDecoder", "TextEncoder", "debuglog", "deprecate", "format", "inherits", "inspect", "isDeepStrictEqual", "promisify", "types"],
+  "node:sqlite": ["DatabaseSync", "StatementSync"]
+}
