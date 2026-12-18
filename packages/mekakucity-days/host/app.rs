@@ -90,6 +90,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("process", "node:process"),
     ("node:util", "node:util"),
     ("util", "node:util"),
+    ("node:sqlite", "node:sqlite"),
     ("cloudflare:workers", "cloudflare:workers"),
 ];
 
@@ -102,6 +103,7 @@ fn exports_of(builtin: &str) -> &'static [&'static str] {
         "node:events" => &["EventEmitter"],
         "node:process" => &["env", "argv", "nextTick", "cwd", "platform", "versions"],
         "node:util" => &["inspect", "format", "isDeepStrictEqual", "promisify", "types", "TextEncoder", "TextDecoder"],
+        "node:sqlite" => &["DatabaseSync", "StatementSync"],
         "cloudflare:workers" => &["env", "WorkerEntrypoint"],
         _ => &[],
     }
@@ -381,6 +383,146 @@ impl extensions::ActorHost for AppActors {
     }
 }
 
+/// The in-memory databases that `node:sqlite` opened in an app isolate, by id.
+#[derive(Default)]
+struct MemoryDatabases {
+    databases: RefCell<HashMap<u32, rusqlite::Connection>>,
+    next: std::cell::Cell<u32>,
+}
+
+/// The largest integer a JavaScript number holds exactly.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+fn sql_error(error: rusqlite::Error) -> String {
+    error.to_string()
+}
+
+/// A parameter as Node's `node:sqlite` binds it: a number as a real, `{"i": "..."}` (a BigInt) as an integer,
+/// `{"f": "..."}` as a number JSON cannot hold, and an array of bytes as a blob.
+fn sql_param(value: Value) -> Result<rusqlite::types::Value, String> {
+    use rusqlite::types::Value as SqlValue;
+    let unbindable = || "Provided value cannot be bound to SQLite parameter".to_owned();
+    match value {
+        Value::Null => Ok(SqlValue::Null),
+        Value::Number(number) => Ok(SqlValue::Real(number.as_f64().unwrap_or(f64::NAN))),
+        Value::String(text) => Ok(SqlValue::Text(text)),
+        Value::Array(bytes) => bytes
+            .into_iter()
+            .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()).ok_or_else(unbindable))
+            .collect::<Result<Vec<u8>, String>>()
+            .map(SqlValue::Blob),
+        Value::Object(tagged) => match (tagged.get("i"), tagged.get("f")) {
+            (Some(Value::String(integer)), _) => {
+                integer.parse().map(SqlValue::Integer).map_err(|_| "BigInt value is too large to bind".to_owned())
+            }
+            (_, Some(Value::String(real))) => real.parse().map(SqlValue::Real).map_err(|_| unbindable()),
+            _ => Err(unbindable()),
+        },
+        Value::Bool(_) => Err(unbindable()),
+    }
+}
+
+/// A column value as `node:sqlite` reads it, in the encoding of `sql_param`.
+fn js_value(value: rusqlite::types::ValueRef<'_>) -> Result<Value, String> {
+    use rusqlite::types::ValueRef;
+    Ok(match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(integer) if integer.unsigned_abs() <= MAX_SAFE_INTEGER => json!(integer),
+        ValueRef::Integer(integer) => return Err(format!("Value is too large to be represented as a JavaScript number: {integer}")),
+        ValueRef::Real(real) if real.is_finite() => json!(real),
+        ValueRef::Real(real) => json!({ "f": if real.is_nan() { "NaN" } else if real > 0.0 { "Infinity" } else { "-Infinity" } }),
+        ValueRef::Text(text) => Value::String(String::from_utf8_lossy(text).into_owned()),
+        ValueRef::Blob(blob) => json!(blob),
+    })
+}
+
+impl extensions::MemorySqlite for MemoryDatabases {
+    fn open(&self, foreign_keys: bool, double_quoted_strings: bool) -> Result<u32, String> {
+        use rusqlite::config::DbConfig;
+        let db = rusqlite::Connection::open_in_memory().map_err(sql_error)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, foreign_keys).map_err(sql_error)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, double_quoted_strings).map_err(sql_error)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL, double_quoted_strings).map_err(sql_error)?;
+        let id = self.next.get();
+        self.next.set(id + 1);
+        self.databases.borrow_mut().insert(id, db);
+        Ok(id)
+    }
+
+    fn query(&self, db: u32, sql: &str, params: &str, mode: &str) -> Result<String, String> {
+        let databases = self.databases.borrow();
+        let db = databases.get(&db).ok_or("database is not open")?;
+        if mode == "exec" {
+            db.execute_batch(sql).map_err(sql_error)?;
+            return Ok("null".to_owned());
+        }
+        let mut statement = db.prepare_cached(sql).map_err(sql_error)?;
+        if mode == "prepare" {
+            return Ok("null".to_owned());
+        }
+        statement.clear_bindings();
+        let mut params = serde_json::from_str::<Vec<Value>>(params).map_err(|error| error.to_string())?.into_iter();
+        // As Node: a named parameter may leave out its prefix, and the rest bind to the unnamed `?`s in order.
+        if let Some(Value::Object(named)) = params.next() {
+            for (name, value) in named {
+                let index = std::iter::once(name.clone())
+                    .chain([":", "$", "@"].map(|prefix| format!("{prefix}{name}")))
+                    .find_map(|candidate| statement.parameter_index(&candidate).ok().flatten())
+                    .ok_or_else(|| format!("Unknown named parameter '{name}'"))?;
+                statement.raw_bind_parameter(index, sql_param(value)?).map_err(sql_error)?;
+            }
+        }
+        let mut index = 1;
+        for value in params {
+            while statement.parameter_name(index).is_some() {
+                index += 1;
+            }
+            if index > statement.parameter_count() {
+                return Err("column index out of range".to_owned());
+            }
+            statement.raw_bind_parameter(index, sql_param(value)?).map_err(sql_error)?;
+            index += 1;
+        }
+        let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
+        let mut rows = statement.raw_query();
+        let mut found = Vec::new();
+        // `run` steps the statement to its end, as Node does; `get` stops at the first row.
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            if mode == "run" {
+                continue;
+            }
+            let values = (0..columns.len()).map(|index| row.get_ref(index).map_err(sql_error).and_then(js_value));
+            found.push(Value::Array(values.collect::<Result<_, _>>()?));
+            if mode == "get" {
+                break;
+            }
+        }
+        drop(rows);
+        Ok(match mode {
+            "run" => json!({ "changes": db.changes(), "lastInsertRowid": db.last_insert_rowid() }),
+            _ => json!({ "columns": columns, "rows": found }),
+        }
+        .to_string())
+    }
+
+    fn serialize(&self, db: u32) -> Result<Vec<u8>, String> {
+        let mut databases = self.databases.borrow_mut();
+        let db = databases.get_mut(&db).ok_or("database is not open")?;
+        Ok(db.serialize(rusqlite::MAIN_DB).map_err(sql_error)?.to_vec())
+    }
+
+    fn deserialize(&self, db: u32, data: &[u8]) -> Result<(), String> {
+        let mut databases = self.databases.borrow_mut();
+        let db = databases.get_mut(&db).ok_or("database is not open")?;
+        db.flush_prepared_statement_cache();
+        db.deserialize_read_exact(rusqlite::MAIN_DB, data, data.len(), false).map_err(sql_error)
+    }
+
+    fn close(&self, db: u32) {
+        self.databases.borrow_mut().remove(&db);
+    }
+}
+
 /// Starts an isolate for the app in `dir` with `vars` as its `env`, and its actors when it has a `state` file.
 async fn load(
     dir: &Path,
@@ -422,6 +564,11 @@ async fn evaluate(
     runtime.op_state().borrow_mut().put(fetcher(boot.identity.clone())?);
     if let Some(telemetry) = &boot.telemetry {
         runtime.op_state().borrow_mut().put(telemetry.clone());
+    }
+    // SQLite's memory is outside the V8 heap, so an isolate held to a heap limit gets no databases to escape it with.
+    if limits.heap_mb.is_none() {
+        let databases: extensions::SharedMemorySqlite = Rc::new(MemoryDatabases::default());
+        runtime.op_state().borrow_mut().put(databases);
     }
     if let Some(state) = state {
         let bundle = dir.join("actors.js");

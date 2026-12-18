@@ -71,6 +71,9 @@ test("runs test files and their actors in days app isolates with vitest's mocks,
     "mock.test.ts > vi.importActual reaches the module behind the mock": "passed",
     "snapshot.test.ts > matches a snapshot file": "passed",
     "snapshot.test.ts > matches an inline snapshot": "passed",
+    "sqlite.test.ts > node:sqlite runs statements with Node's parameters and results": "passed",
+    "sqlite.test.ts > node:sqlite keeps Node's defaults: foreign keys on, no double-quoted strings, no unsafe integers": "passed",
+    "sqlite.test.ts > node:sqlite copies a database with serialize and deserialize": "passed",
     "timers.test.ts > fake timers drive setTimeout and Date in the code under test": "passed",
   });
   const failure = report.testResults.find((file) => file.name.endsWith("failing.test.ts"))!.assertionResults[0]!;

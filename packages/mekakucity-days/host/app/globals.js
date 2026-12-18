@@ -463,6 +463,141 @@
     },
   };
 
+  // node:sqlite, for in-memory databases, in the app isolates the host gives them: those without a heap limit.
+  // Values cross to the host as JSON: a BigInt as `{i}`, a number JSON cannot hold as `{f}`, bytes as an array.
+  const sqliteCall = (call) => {
+    try {
+      return call();
+    } catch (error) {
+      throw Object.assign(new Error(error.message), { code: "ERR_SQLITE_ERROR" });
+    }
+  };
+  const sqliteParam = (value) => {
+    if (value === null || typeof value === "string") return value;
+    if (value === undefined) return null;
+    if (typeof value === "boolean") return { i: value ? "1" : "0" };
+    if (typeof value === "number") return Number.isFinite(value) ? value : { f: String(value) };
+    if (typeof value === "bigint") return { i: String(value) };
+    if (ArrayBuffer.isView(value)) return [...new Uint8Array(value.buffer, value.byteOffset, value.byteLength)];
+    throw Object.assign(new TypeError("Provided value cannot be bound to SQLite parameter."), { code: "ERR_INVALID_ARG_TYPE" });
+  };
+  const sqliteParams = (args) => {
+    // As Node: an object first binds named parameters, and the rest bind in order.
+    const named = typeof args[0] === "object" && args[0] !== null && !ArrayBuffer.isView(args[0]) ? args.shift() : null;
+    const encoded = named && Object.fromEntries(Object.entries(named).map(([name, value]) => [name, sqliteParam(value)]));
+    return JSON.stringify([encoded, ...args.map(sqliteParam)]);
+  };
+  const sqliteValue = (value) => {
+    if (Array.isArray(value)) return new Uint8Array(value);
+    if (typeof value === "object" && value !== null) return Number(value.f);
+    return value;
+  };
+  const noBigInts = (enabled) => {
+    if (enabled) throw new Error("node:sqlite in days reads integers as numbers only");
+  };
+  let sqliteDatabase;
+  const sqliteStatement = Symbol("sqliteStatement");
+  class StatementSync {
+    #database;
+    #sql;
+    #returnArrays;
+    constructor(token, database, sql, returnArrays) {
+      if (token !== sqliteStatement) throw new TypeError("Illegal constructor");
+      this.#database = database;
+      this.#sql = sql;
+      this.#returnArrays = returnArrays;
+    }
+    #query(mode, args) {
+      const db = sqliteDatabase(this.#database);
+      return JSON.parse(sqliteCall(() => core.ops.op_sqlite_query(db, this.#sql, sqliteParams(args), mode)));
+    }
+    #rows({ columns, rows }) {
+      return rows.map((row) => {
+        const values = row.map(sqliteValue);
+        if (this.#returnArrays) return values;
+        const object = { __proto__: null };
+        columns.forEach((column, index) => {
+          object[column] = values[index];
+        });
+        return object;
+      });
+    }
+    all(...args) {
+      return this.#rows(this.#query("all", args));
+    }
+    get(...args) {
+      return this.#rows(this.#query("get", args))[0];
+    }
+    run(...args) {
+      return this.#query("run", args);
+    }
+    iterate(...args) {
+      return this.all(...args)[Symbol.iterator]();
+    }
+    setReturnArrays(enabled) {
+      this.#returnArrays = Boolean(enabled);
+    }
+    setReadBigInts(enabled) {
+      noBigInts(enabled);
+    }
+    get sourceSQL() {
+      return this.#sql;
+    }
+  }
+  class DatabaseSync {
+    #id = null;
+    #options;
+    static {
+      sqliteDatabase = (database) => {
+        if (database.#id === null) throw Object.assign(new Error("database is not open"), { code: "ERR_INVALID_STATE" });
+        return database.#id;
+      };
+    }
+    constructor(path, options = {}) {
+      if (String(path) !== ":memory:") throw new Error(`node:sqlite in days opens only in-memory databases, not ${String(path)}`);
+      noBigInts(options.readBigInts);
+      this.#options = options;
+      if (options.open ?? true) this.open();
+    }
+    get isOpen() {
+      return this.#id !== null;
+    }
+    open() {
+      if (this.#id !== null) throw Object.assign(new Error("database is already open"), { code: "ERR_INVALID_STATE" });
+      const options = this.#options;
+      this.#id = sqliteCall(() =>
+        core.ops.op_sqlite_open(options.enableForeignKeyConstraints ?? true, options.enableDoubleQuotedStringLiterals ?? false),
+      );
+    }
+    close() {
+      core.ops.op_sqlite_close(sqliteDatabase(this));
+      this.#id = null;
+    }
+    exec(sql) {
+      const db = sqliteDatabase(this);
+      sqliteCall(() => core.ops.op_sqlite_query(db, String(sql), "[]", "exec"));
+    }
+    prepare(sql) {
+      const db = sqliteDatabase(this);
+      sqliteCall(() => core.ops.op_sqlite_query(db, String(sql), "[]", "prepare"));
+      return new StatementSync(sqliteStatement, this, String(sql), this.#options.returnArrays ?? false);
+    }
+    serialize(dbName = "main") {
+      if (dbName !== "main") throw new Error("node:sqlite in days serializes only the main database");
+      const db = sqliteDatabase(this);
+      return new Uint8Array(sqliteCall(() => core.ops.op_sqlite_serialize(db)));
+    }
+    deserialize(data, options = {}) {
+      if ((options.dbName ?? "main") !== "main") throw new Error("node:sqlite in days deserializes only into the main database");
+      const db = sqliteDatabase(this);
+      sqliteCall(() => core.ops.op_sqlite_deserialize(db, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)));
+    }
+    [Symbol.dispose]() {
+      if (this.#id !== null) this.close();
+    }
+  }
+  const nodeSqlite = { DatabaseSync, StatementSync };
+
   // cloudflare:workers. Apps read bindings from `env` here, not from the fetch handler's argument.
   const env = {};
   class WorkerEntrypoint {
@@ -480,6 +615,7 @@
     "node:events": EventEmitter,
     "node:process": process,
     "node:util": util,
+    "node:sqlite": nodeSqlite,
     "cloudflare:workers": { env, WorkerEntrypoint },
   };
 

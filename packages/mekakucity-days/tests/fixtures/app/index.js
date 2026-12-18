@@ -35,6 +35,14 @@ export default {
         const upstream = await fetch(url.searchParams.get("to"), { signal: request.signal });
         return new Response(upstream.body, { status: upstream.status, headers: upstream.headers });
       }
+      if (path === "/sqlite") {
+        const { DatabaseSync } = await import("node:sqlite");
+        try {
+          return Response.json(new DatabaseSync(":memory:").prepare("SELECT 1 + 1 AS two").get());
+        } catch (error) {
+          return Response.json({ error: error.message });
+        }
+      }
       if (path === "/throw") throw new Error("handler failed");
       if (path === "/hog") {
         const kept = [];
