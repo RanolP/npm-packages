@@ -1,5 +1,11 @@
 # @mekakucity/days
 
+## 1.9.1
+
+### Patch Changes
+
+- 42d1e55: An app of `days --apps` that imports a Node built-in without `node:`, such as `path` or `events`, deploys again. The module loader looked those names up as they were written, found no module and failed the deploy; it now loads them as their `node:` forms, as actor isolates already did.
+
 ## 1.9.0
 
 ### Minor Changes
