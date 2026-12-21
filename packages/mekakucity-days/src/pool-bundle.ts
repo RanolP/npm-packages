@@ -113,7 +113,7 @@ const buildPoolWorkerApp = async (distPath: string): Promise<string> => {
  * The module at `file` as CommonJS for the pool worker. Every module it imports, its own package's files
  * included, stays a `require` that `requires` maps to that module's resolved file, so each file runs once and
  * keeps one instance, as in Node. Dynamic imports become requires the worker loads ahead, and `import.meta` is
- * the module's own.
+ * the module's own. `conditions` are the ones `node --conditions` adds, which package exports resolve with.
  */
 const loaderOf = (file: string): Loader => {
   const extension = extname(file);
@@ -122,7 +122,7 @@ const loaderOf = (file: string): Loader => {
   return "js";
 };
 
-export const bundleExternal = async (file: string): Promise<ExternalModule> => {
+export const bundleExternal = async (file: string, conditions: readonly string[] = []): Promise<ExternalModule> => {
   const requires: Record<string, string> = {};
   const plugin: Plugin = {
     name: "days-pool-external",
@@ -148,7 +148,7 @@ export const bundleExternal = async (file: string): Promise<ExternalModule> => {
     format: "cjs",
     platform: "neutral",
     mainFields: ["module", "main"],
-    conditions: ["module"],
+    conditions: ["module", ...conditions],
     target: "es2022",
     supported: { "dynamic-import": false },
     define: { "import.meta": "__days_import_meta" },
