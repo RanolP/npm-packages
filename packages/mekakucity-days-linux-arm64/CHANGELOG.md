@@ -1,5 +1,7 @@
 # @mekakucity/days-linux-arm64
 
+## 1.9.2
+
 ## 1.9.1
 
 ## 1.9.0
