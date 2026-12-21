@@ -1,6 +1,6 @@
 {
   "name": "@mekakucity/days-darwin-arm64",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "description": "days host binary for darwin-arm64",
   "license": "MIT",
   "repository": {
