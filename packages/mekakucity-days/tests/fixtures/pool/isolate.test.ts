@@ -12,3 +12,7 @@ test("has only the Node built-ins of a days isolate", async () => {
 test("has the process.env vitest gives its workers", () => {
   expect(process.env.VITEST).toBe("true");
 });
+
+test("imports the package root, whose bundler loads only when it runs", async () => {
+  await expect(import("../../../src/index.js")).resolves.toHaveProperty("DaysRuntime");
+});

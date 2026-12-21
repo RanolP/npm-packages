@@ -68,13 +68,28 @@ const listProject = async (root: string): Promise<Project> => {
   return { cwd: process.cwd(), files, directories };
 };
 
-/** Answers what the worker asks the pool (see {@link PoolAsk}) for the project at `root`. */
-const answer = async (ask: PoolAsk, root: string): Promise<unknown> => {
+/** The conditions that `--conditions` / `-C` in `execArgv` add, as Node reads them. */
+const nodeConditions = (execArgv: readonly string[]): string[] => {
+  const conditions: string[] = [];
+  for (let index = 0; index < execArgv.length; index++) {
+    const argument = execArgv[index]!;
+    const inline = /^(?:--conditions|-C)=(.*)$/.exec(argument);
+    if (inline) conditions.push(inline[1]!);
+    else if ((argument === "--conditions" || argument === "-C") && index + 1 < execArgv.length) conditions.push(execArgv[++index]!);
+  }
+  return conditions;
+};
+
+/**
+ * Answers what the worker asks the pool (see {@link PoolAsk}) for the project at `root`, whose test files run
+ * with `conditions`.
+ */
+const answer = async (ask: PoolAsk, root: string, conditions: readonly string[]): Promise<unknown> => {
   switch (ask.t) {
     case "project":
       return listProject(root);
     case "external":
-      return bundleExternal(ask.id);
+      return bundleExternal(ask.id, conditions);
     case "readFile":
       return readFile(ask.path, "utf8");
     case "writeFile":
@@ -224,7 +239,8 @@ class DaysPoolWorker implements PoolWorker {
   async #answer(q: number, ask: PoolAsk): Promise<void> {
     let line: AnswerLine;
     try {
-      line = { a: q, ok: true, value: encode(await answer(ask, this.#pool.project.config.root)) };
+      const value = await answer(ask, this.#pool.project.config.root, nodeConditions(this.#pool.execArgv));
+      line = { a: q, ok: true, value: encode(value) };
     } catch (error) {
       const { message, code } = error as { message?: string; code?: string };
       line = { a: q, ok: false, error: { message: message ?? String(error), ...(code ? { code } : {}) } };
