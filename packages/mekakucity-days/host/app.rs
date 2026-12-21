@@ -84,7 +84,8 @@ static NODE_BUILTINS: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| 
 
 /// The shim `specifier` imports from `__daysApp.modules`, if it names a built-in: `node:<name>` or `cloudflare:workers`.
 fn builtin(specifier: &str) -> Option<String> {
-    if specifier == "cloudflare:workers" || NODE_BUILTINS.contains_key(specifier) {
+    // `__daysApp.modules` names Node's built-ins with `node:`, so `path` loads as `node:path`.
+    if specifier == "cloudflare:workers" || (specifier.starts_with("node:") && NODE_BUILTINS.contains_key(specifier)) {
         return Some(specifier.to_owned());
     }
     let name = specifier.strip_prefix("node:").unwrap_or(specifier);

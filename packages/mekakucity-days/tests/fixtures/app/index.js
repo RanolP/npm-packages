@@ -1,7 +1,8 @@
 // A Worker-style app bundle in the shape vite emits: ESM with top-level await, a dynamic
 // chunk import, Node built-ins and bindings read from `cloudflare:workers`.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+// Unprefixed, as packages such as OpenTelemetry import them.
+import { createHash } from "crypto";
 import { env } from "cloudflare:workers";
 
 const { greet } = await import("./chunks/greet.js");
