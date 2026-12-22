@@ -10,11 +10,6 @@ import { fileURLToPath } from "node:url";
 // src/ ships with the package, so this resolves from both src/*.ts and dist/*.js.
 const source = (path: string): string => fileURLToPath(new URL(`../src/${path}`, import.meta.url));
 
-const isolateModules: Readonly<Record<string, string>> = {
-  "node:async_hooks": source("isolate/node-async-hooks.ts"),
-  "node:util": source("isolate/node-util.ts"),
-};
-
 /**
  * The Node built-ins every days isolate has, by name without `node:`, with the names each exports. A name that
  * starts with `node:`, such as `node:sqlite`, has no unprefixed form, as in Node. The host's module loader reads
@@ -56,8 +51,6 @@ const builtinsPlugin: Plugin = {
         if (path.startsWith("node:")) return { errors: [{ text: `${path} is not a Node built-in` }] };
         return undefined;
       }
-      const shim = isolateModules[builtin];
-      if (shim) return { path: shim };
       return { path: builtin, namespace: "days-host" };
     });
     build.onLoad({ filter: /.*/, namespace: "days-unavailable" }, async ({ path }) => ({
