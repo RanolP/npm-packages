@@ -7,6 +7,9 @@ import process from "node:process";
 import { AsyncLocalStorage } from "async_hooks";
 import { posix } from "path";
 import { Readable } from "stream";
+// Default imports and util's other exports, as bundlers such as Vite emit them.
+import asyncHooks from "node:async_hooks";
+import util, { inspect } from "node:util";
 // Not in days isolates: importing works, using it throws.
 import { promises as fs } from "fs";
 
@@ -32,6 +35,7 @@ export class Builtins extends Actor<Builtins, {}> {
       }),
       path: posix.join("/a", "../b"),
       stream: (await Readable.from(["x", "y"]).toArray()).join(""),
+      util: `${inspect({ a: 1 })} ${util.format("%s!", "x")} ${typeof asyncHooks.AsyncLocalStorage}`,
       unavailable: await (async () => fs.readFile("x"))().then(() => "read", (error: Error) => error.message),
     };
   }
