@@ -11,8 +11,13 @@ export class DaysHost {
   readonly #process: ChildProcessByStdio<Writable, Readable, null>;
   readonly #link: HostLink;
 
-  constructor(binary: string, bundle: string, onRequest: HostRequestHandler) {
-    this.#process = spawn(binary, ["--bundle", bundle], { stdio: ["pipe", "pipe", "inherit"] });
+  /** `env` becomes the actors' `process.env`, through the host's environment rather than its arguments, which
+   *  every user of the machine can list. */
+  constructor(binary: string, bundle: string, onRequest: HostRequestHandler, env?: Readonly<Record<string, string>>) {
+    this.#process = spawn(binary, ["--bundle", bundle], {
+      stdio: ["pipe", "pipe", "inherit"],
+      ...(env ? { env: { ...process.env, DAYS_ACTOR_ENV: JSON.stringify(env) } } : {}),
+    });
     this.#link = new HostLink((line) => this.#process.stdin.write(`${line}\n`), onRequest);
     createInterface({ input: this.#process.stdout }).on("line", (text) => this.#link.receive(JSON.parse(text) as DoneLine | RequestLine));
     this.#process.on("error", (error) => this.#link.fail(error));

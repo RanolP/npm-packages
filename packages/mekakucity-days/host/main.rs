@@ -113,9 +113,21 @@ pub struct Boot {
 }
 
 impl Boot {
-    /// For the actor isolates of tests: no `env`, no `ASSETS`, no outbound headers.
-    fn none() -> Self {
-        Boot { vars: "{}".to_owned(), assets: None, identity: Identity::new(&[]).expect("no outbound rules"), telemetry: None }
+    /// For the actor isolates of `days --bundle`: the `env` that `DAYS_ACTOR_ENV` holds as a JSON object of
+    /// strings (none when it is unset), no `ASSETS` and no outbound headers.
+    fn bundle() -> Result<Self, Box<dyn Error>> {
+        let vars = match std::env::var("DAYS_ACTOR_ENV") {
+            Ok(text) => {
+                let vars: serde_json::Map<String, Value> = serde_json::from_str(&text)
+                    .map_err(|error| format!("DAYS_ACTOR_ENV must be a JSON object: {error}"))?;
+                if let Some((key, _)) = vars.iter().find(|(_, value)| !value.is_string()) {
+                    return Err(format!("DAYS_ACTOR_ENV.{key} must be a string").into());
+                }
+                Value::Object(vars).to_string()
+            }
+            Err(_) => "{}".to_owned(),
+        };
+        Ok(Boot { vars, assets: None, identity: Identity::new(&[]).expect("no outbound rules"), telemetry: None })
     }
 
     pub fn script(&self, has_actors: bool) -> String {
@@ -555,7 +567,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let mut actors = Actors::start(&bundle, true, output, Boot::none(), Limits::NONE, Isolates::KEPT)?;
+    let mut actors = Actors::start(&bundle, true, output, Boot::bundle()?, Limits::NONE, Isolates::KEPT)?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         actors.line(line)?;

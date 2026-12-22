@@ -13,6 +13,8 @@ export interface DaysRuntimeOptions {
   readonly binary?: string;
   /** Gives actors `this.ctx`. */
   readonly context?: DaysContextOptions;
+  /** The actors' `process.env` and `cloudflare:workers` `env`, as a deploy's `env` gives an app's actors. None by default. */
+  readonly env?: Readonly<Record<string, string>>;
   /**
    * Where committed actors and queued detached messages live; defaults to a {@link MemoryStore}. The runtime
    * closes it when disposed. Pass a `SqliteStore` to keep them across restarts.
@@ -50,7 +52,7 @@ export class DaysRuntime extends CoreRuntime implements AsyncDisposable {
     ]);
     const binary = options.binary ?? daysBinary();
     const bundle = await cachedBundle(options.entries, binary, context && { module: context.module, export: context.export });
-    return new DaysRuntime((onRequest) => new DaysHost(binary, bundle, onRequest), context?.provider, options.store ?? new MemoryStore());
+    return new DaysRuntime((onRequest) => new DaysHost(binary, bundle, onRequest, options.env), context?.provider, options.store ?? new MemoryStore());
   }
 
   /**

@@ -4,8 +4,8 @@ import { DaysRuntime } from "../src/runtime.js";
 import { Builtins } from "./fixtures/builtins.js";
 import { Start } from "./fixtures/isolate-start.js";
 
-const start = (fixture: string) =>
-  DaysRuntime.start({ entries: [fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url))] });
+const start = (fixture: string, env?: Record<string, string>) =>
+  DaysRuntime.start({ entries: [fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url))], env });
 
 test("every isolate has its own randomness and working timers", async () => {
   await using runtime = await start("isolate-start.ts");
@@ -30,4 +30,15 @@ test("an actor isolate has the web APIs and Node built-ins of an app isolate", a
     store: "kept", path: "/b", stream: "xy", util: "{ a: 1 } x! function",
     unavailable: "node:fs.promises.readFile is not available in days isolates",
   });
+});
+
+test("the runtime's env is the actors' process.env, and without one they see none", async () => {
+  {
+    await using runtime = await start("builtins.ts", { DAYS_TEST_SETTING: "from the runtime" });
+    const actor = await runtime.spawn(Builtins, {});
+    expect(await runtime.run(() => actor.env("DAYS_TEST_SETTING"))).toBe("from the runtime");
+  }
+  await using runtime = await start("builtins.ts");
+  const actor = await runtime.spawn(Builtins, {});
+  expect(await runtime.run(() => actor.env("DAYS_TEST_SETTING"))).toBeNull();
 });
