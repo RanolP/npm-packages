@@ -99,7 +99,7 @@ export const observationSuite = (
       const actor = { type: ref.type, id: ref.id };
       expect(reads).toEqual([
         { actor, version: 0, key: "count" },
-        { actor, version: 0 },
+        { actor, version: 0, changes: { since: 0, fields: [] } },
         { actor, version: 0 },
       ]);
     });
@@ -151,7 +151,31 @@ export const observationSuite = (
         expect(reads).toEqual([{
           actor: { type: caller.type, id: caller.id },
           version: 0,
+          changes: { since: 0, fields: [] },
         }]);
+      });
+    });
+
+    // A reader that holds the actor at `since` learns which fields moved without seeing the commits, which run in
+    // the called actor's own host on runtimes that host each actor apart.
+    it("reports with a call's reply the fields its commits changed since the call started", async (runtime) => {
+      const reads: ActorReadInfo[] = [];
+      await runtime.run(async () => {
+        const caller = await Actor.spawn(ObservationCounter, {});
+        const target = await Actor.spawn(ObservationCounter, {});
+        await Actor.observeReads(
+          async () => {
+            await caller.increment();
+            await caller.writeCallRevert(target);
+          },
+          (read) => reads.push(read),
+        );
+        const actor = { type: caller.type, id: caller.id };
+        expect(reads).toEqual([
+          { actor, version: 1, changes: { since: 0, fields: ["count"] } },
+          // Two commits, a segment commit at the call and the last one, both of the flag.
+          { actor, version: 3, changes: { since: 1, fields: ["flag"] } },
+        ]);
       });
     });
 

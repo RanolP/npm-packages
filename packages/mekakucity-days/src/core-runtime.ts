@@ -119,7 +119,7 @@ export class CoreRuntime extends ActorRuntime {
       );
       const reply = await this.core.call(root.core, carried, target, actionName, cloneArgs(args), idempotency);
       this.#snapshots.set(namedKey(target.type, target.id), { version: reply.version, data: reply.snapshot });
-      this.observeRead(target, reply.version);
+      this.observeRead(target, reply.version, undefined, reply.changes);
       return this.#hydrate(reply.value);
     });
   }

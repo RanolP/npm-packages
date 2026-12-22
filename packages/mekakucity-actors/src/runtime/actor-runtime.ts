@@ -13,11 +13,26 @@ export interface ActorDescriptor {
   readonly id: string;
 }
 
+/** What the commits of one action call did to the actor it called. */
+export interface ActorCallChanges {
+  /** The actor's version when the call started to run. Its commits took the actor from here to the reply's version. */
+  readonly since: number;
+  /** Every `@state` field those commits changed. */
+  readonly fields: readonly string[];
+}
+
 export interface ActorReadInfo {
   readonly actor: ActorDescriptor;
   readonly version: number | undefined;
   /** The `@state` field that was read; absent for a whole-actor read, which depends on every field. */
   readonly key?: string;
+  /**
+   * On the reply of an action call, what the call's own commits changed, so a reader holding the actor at
+   * `since` can tell which of its fields moved. Commits before `since`, such as those of actions that ran ahead of
+   * the call in the actor's mailbox, are not in it. Absent when the runtime cannot tell, as for a call answered
+   * from an idempotency key or a journal without running.
+   */
+  readonly changes?: ActorCallChanges;
 }
 
 export type ActorReadObserver = (info: ActorReadInfo) => void;
@@ -79,9 +94,14 @@ export abstract class ActorRuntime {
     return activeReadObservers.exit(work);
   }
 
-  protected observeRead(actor: ActorDescriptor, version: number | undefined, key?: string): void {
+  protected observeRead(actor: ActorDescriptor, version: number | undefined, key?: string, changes?: ActorCallChanges): void {
     const descriptor = { type: actor.type, id: actor.id };
-    const info: ActorReadInfo = key === undefined ? { actor: descriptor, version } : { actor: descriptor, version, key };
+    const info: ActorReadInfo = {
+      actor: descriptor,
+      version,
+      ...(key === undefined ? {} : { key }),
+      ...(changes === undefined ? {} : { changes: { since: changes.since, fields: [...changes.fields] } }),
+    };
     for (const observer of activeReadObservers.getStore() ?? []) observer(info);
   }
 

@@ -85,6 +85,8 @@ interface Frame {
   /** The queued message this action delivers; it leaves the store with the action's last commit. */
   readonly delivers: number | undefined;
   readonly outbox: { readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[]; readonly schedule: ActorDetachedSchedule }[];
+  /** The fields the action's commits changed, for the caller's read observers. */
+  readonly changed: Set<string>;
 }
 
 const namedKey = (type: string, key: string): string => `${type}\0${key}`;
@@ -285,6 +287,7 @@ export class DaysCore {
       const journal = key === undefined ? undefined : { key, run: delivers !== undefined || timer !== undefined, call, calls: 0, begun: false };
       const frame: Frame = {
         root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, journal, idempotent, delivers, outbox: [],
+        changed: new Set(),
       };
       this.#frames.set(target.id, frame);
       try {
@@ -296,7 +299,9 @@ export class DaysCore {
         });
         span?.end({});
         const after = this.#stored(target);
-        return { value, version: after.version, snapshot: after.snapshot };
+        return {
+          value, version: after.version, snapshot: after.snapshot, changes: { since: stored.version, fields: [...frame.changed] },
+        };
       } catch (error) {
         span?.end({ ok: false, error: String((error as Error | null)?.message ?? error) });
         throw error;
@@ -354,6 +359,7 @@ export class DaysCore {
         const { journal, idempotent } = frame;
         // A commit with no changes only carries messages, and keeps the version for read observers.
         const version = Object.keys(changed).length > 0 ? stored.version + 1 : stored.version;
+        for (const key of Object.keys(changed)) frame.changed.add(key);
         const committedAt = Date.now();
         const sent = frame.outbox.splice(0);
         const send = end === "return"

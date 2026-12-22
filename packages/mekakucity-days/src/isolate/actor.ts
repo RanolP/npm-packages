@@ -190,7 +190,7 @@ export class IsolateActorRuntime extends ActorRuntime {
     const call: HostRequest = { op: "call", target, action: actionName, args: this.#cloneArgs(args), ...(idempotency ? { idempotency } : {}) };
     const reply = await this.#request(call) as CallReply;
     this.#snapshots.set(this.#key(target), { version: reply.version, data: reply.snapshot });
-    this.observeRead(target, reply.version);
+    this.observeRead(target, reply.version, undefined, reply.changes);
     return this.#hydrate(reply.value);
   }
 

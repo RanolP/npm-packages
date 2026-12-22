@@ -10,6 +10,7 @@ import {
   ActorSnapshotUnavailableError,
   NoActiveTransactionError,
   type Actor,
+  type ActorCallChanges,
   type ActorContext,
   type ActorContextProvider,
   type ActorCommitInfo,
@@ -338,7 +339,7 @@ export class RuntimeCore {
     actionName: string,
     args: unknown[],
     idempotency?: ActorIdempotency,
-  ): Promise<{ value: unknown; version: number }> {
+  ): Promise<{ value: unknown; version: number; changes?: ActorCallChanges }> {
     const context = this.current(`Call actor action ${actionName}`);
     const { frame } = context;
     if (frame && this.local?.id === ref.id) {
@@ -374,7 +375,11 @@ export class RuntimeCore {
     for (const { target, holder } of reply.owned) recordTxHold(context.root.owned, target, holder);
     if (frame) for (const id of reply.spawnedIds) frame.spawnedIds.add(id);
     this.cacheView(reply);
-    return { value: this.hydrate(reply.value), version: reply.version };
+    return {
+      value: this.hydrate(reply.value),
+      version: reply.version,
+      ...(reply.changes ? { changes: reply.changes } : {}),
+    };
   }
 
   invokeLocalAction(instance: object, actionName: string, _args: unknown[], run: () => unknown): unknown {
@@ -479,8 +484,8 @@ export class DurableObjectActorRuntime extends ActorRuntime {
   }
 
   async invokeRefAction(ref: ActorDescriptor, actionName: string, args: unknown[]): Promise<unknown> {
-    const { value, version } = await this.#core.invokeRefAction(ref, actionName, args);
-    this.observeRead(ref, version);
+    const { value, version, changes } = await this.#core.invokeRefAction(ref, actionName, args);
+    this.observeRead(ref, version, undefined, changes);
     return value;
   }
 
@@ -490,8 +495,8 @@ export class DurableObjectActorRuntime extends ActorRuntime {
     args: unknown[],
     idempotency: ActorIdempotency,
   ): Promise<unknown> {
-    const { value, version } = await this.#core.invokeRefAction(ref, actionName, args, idempotency);
-    this.observeRead(ref, version);
+    const { value, version, changes } = await this.#core.invokeRefAction(ref, actionName, args, idempotency);
+    this.observeRead(ref, version, undefined, changes);
     return value;
   }
 

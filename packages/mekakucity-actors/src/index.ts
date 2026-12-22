@@ -23,6 +23,7 @@ export type { Timer, TimerOf } from "./ref/timer.js";
 export { ActorSnapshotUnavailableError, ActorStateSerializationError } from "./state/errors.js";
 export { ActorRuntime, resolveActorMessage, resolveDueAt } from "./runtime/actor-runtime.js";
 export type {
+  ActorCallChanges,
   ActorConstructor,
   ActorDescriptor,
   ActorDetachedSchedule,

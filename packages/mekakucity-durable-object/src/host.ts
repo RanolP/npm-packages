@@ -5,6 +5,7 @@ import {
   ActorReentrancyError,
   ActorRuntimeError,
   ActorStateSerializationError,
+  type ActorCallChanges,
   type ActorContextProvider,
   type ActorCommitListener,
   type ActorDescriptor,
@@ -313,7 +314,7 @@ export class ActorHost extends DurableObject<Env> {
             await this.#emit(this.#holdForTx(actor, root, kept.value));
             return { ...viewOf(actor), value: kept.value, owned: [...root.owned.values()], spawnedIds: [], written: this.#outbox.append([]) };
           }
-          const { value, spawnedIds } = await this.#runTop(
+          const { value, spawnedIds, changes } = await this.#runTop(
             actor,
             root,
             chain,
@@ -324,7 +325,7 @@ export class ActorHost extends DurableObject<Env> {
             request.context.origin,
             { holdResult: true, ...(remember ? { remember } : {}) },
           );
-          return { ...viewOf(actor), value, owned: [...root.owned.values()], spawnedIds, written: this.#outbox.append([]) };
+          return { ...viewOf(actor), value, owned: [...root.owned.values()], spawnedIds, changes, written: this.#outbox.append([]) };
         });
       } catch (error) {
         await this.#emit(txReleaseOps(root.owned.values()));
@@ -536,7 +537,7 @@ export class ActorHost extends DurableObject<Env> {
     carried: unknown,
     origin?: ActorDescriptor,
     options: { holdResult: boolean; settleInbox?: InboxEntry; timer?: string; remember?: Remember } = { holdResult: true },
-  ): Promise<{ value: unknown; spawnedIds: string[] }> {
+  ): Promise<{ value: unknown; spawnedIds: string[]; changes: ActorCallChanges }> {
     const { core } = actor;
     const method = metadataFor(actor.instance).actions.get(actionName);
     if (!method) return Promise.reject(new ActorRuntimeError(`Unknown actor action ${actionName}`));
@@ -544,7 +545,7 @@ export class ActorHost extends DurableObject<Env> {
     const { settleInbox, timer, remember } = options;
     const fired = timer === undefined ? undefined : readState(actor)[timer];
     return core.enter(() => core.execution.run({ root, frame, chain, carried }, async () => {
-      let result: { value: unknown; spawnedIds: string[] };
+      let result: { value: unknown; spawnedIds: string[]; changes: ActorCallChanges };
       try {
         const callArgs = core.hydrate(structuredClone(args));
         const value = core.cloneResult(actor.id, actionName, await method.apply(actor.instance, callArgs));
@@ -566,7 +567,11 @@ export class ActorHost extends DurableObject<Env> {
           },
         });
         frame.segment.frames.delete(frame);
-        result = { value, spawnedIds: parentFrameId ? [...frame.spawnedIds] : [] };
+        result = {
+          value,
+          spawnedIds: parentFrameId ? [...frame.spawnedIds] : [],
+          changes: { since: frame.startVersion, fields: [...frame.changed] },
+        };
       } catch (error) {
         frame.segment.frames.delete(frame);
         await this.#rollback(actor, frame, [...discardSpawnOps(frame.spawnedIds, frame.id), ...frame.outbox.flatMap((message) => messageReleaseOps(message))]);
