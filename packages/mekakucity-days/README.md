@@ -74,6 +74,12 @@ await runtime.run(async () => { /* spawn and call actors */ });
 
 `runtime.fork()` switches to a copy of the committed state and `runtime.drop()` returns to the state before it.
 
+`env` gives the actors a `process.env` and a `cloudflare:workers` `env`, as a deploy's `env` gives an app's actors, such as a dev server handing its own settings to them. It reaches the host through its environment, not its command line, which other users of the machine can list:
+
+```ts
+await using runtime = await DaysRuntime.start({ entries: ["./src/actors.ts"], env: { API_URL: "http://localhost:3000" } });
+```
+
 ## Choose where state lives
 
 `DaysRuntime.start` takes a `store`. `MemoryStore`, the default, keeps everything in the process. `SqliteStore` keeps committed actors, named bindings and queued detached messages in a SQLite file:

@@ -15,6 +15,11 @@ import { promises as fs } from "fs";
 
 @actor("days/test/Builtins")
 export class Builtins extends Actor<Builtins, {}> {
+  /** `process.env[key]`, which the runtime's `env` sets. */
+  @action async env(key: string): Promise<string | null> {
+    return process.env[key] ?? null;
+  }
+
   /** Uses web APIs and the Node built-ins an app isolate has. */
   @action async probe(): Promise<Record<string, string>> {
     const emitter = new EventEmitter();
