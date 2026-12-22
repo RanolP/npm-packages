@@ -1,4 +1,4 @@
-import type { ActorDescriptor, ActorDetachedSchedule, ActorIdempotency } from "@mekakucity/actors";
+import type { ActorCallChanges, ActorDescriptor, ActorDetachedSchedule, ActorIdempotency } from "@mekakucity/actors";
 import type { Encoded } from "./codec.js";
 
 /**
@@ -105,4 +105,6 @@ export interface CallReply {
   readonly value: unknown;
   readonly version: number;
   readonly snapshot: StateData;
+  /** What the action's commits changed; absent for an answer kept from an earlier run. */
+  readonly changes?: ActorCallChanges;
 }

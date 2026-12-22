@@ -101,6 +101,8 @@ const result = await Actor.observeReads(
 );
 ```
 
+An action call's read also carries `changes: { since, fields }`: the callee's version when the call started to run, and every `@state` field the call's commits changed on the way to the reply's version. A reader that holds the actor at `since` can tell which of its fields moved, even on a runtime whose commits happen in the called actor's own host, where `onCommit` never sees them. Commits before `since`, such as those of actions that ran ahead of the call in the actor's mailbox, are not in it. A call answered from an idempotency key or a journal without running reports no `changes`.
+
 `ActorRuntime.onCommit(listener)` subscribes to commits made by actors hosted in that runtime's isolate and returns an unsubscribe function. The listener receives an `ActorCommitInfo` for each persisted action segment, final action commit, and compensating rollback commit:
 
 ```ts

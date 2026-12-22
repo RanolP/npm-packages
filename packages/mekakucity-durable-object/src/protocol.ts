@@ -1,4 +1,4 @@
-import type { ActorDescriptor, ActorIdempotency } from "@mekakucity/actors";
+import type { ActorCallChanges, ActorDescriptor, ActorIdempotency } from "@mekakucity/actors";
 import type { DueActorMessage, HolderOp, PendingActorMessage, TxHold } from "@mekakucity/actors/runtime";
 import type { ActorHost } from "./host.js";
 
@@ -51,6 +51,8 @@ export interface InvokeResult extends ActorView {
   readonly owned: readonly TxHold[];
   /** Actors spawned by this call that are now held by `parentFrameId`. */
   readonly spawnedIds: readonly string[];
+  /** What the action's commits changed; absent for an answer kept under an idempotency key. */
+  readonly changes?: ActorCallChanges;
 }
 
 export interface CreateRequest {

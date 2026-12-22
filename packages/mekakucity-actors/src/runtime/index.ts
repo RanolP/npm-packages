@@ -23,6 +23,7 @@ export {
 export type { ActorSnapshot, ActorStateRecord, StateData } from "../state/snapshot.js";
 export { ActorRuntime, resolveActorMessage, resolveDueAt } from "./actor-runtime.js";
 export type {
+  ActorCallChanges,
   ActorConstructor,
   ActorDescriptor,
   ActorDetachedSchedule,
