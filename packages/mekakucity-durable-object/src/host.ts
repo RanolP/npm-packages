@@ -32,6 +32,7 @@ import {
   txReleaseOps,
   resolveActorMessage,
   readState,
+  isNonRetryableError,
   isTimer,
   retryTimer,
   timersIn,
@@ -576,9 +577,13 @@ export class ActorHost extends DurableObject<Env> {
         frame.segment.frames.delete(frame);
         await this.#rollback(actor, frame, [...discardSpawnOps(frame.spawnedIds, frame.id), ...frame.outbox.flatMap((message) => messageReleaseOps(message))]);
         if (timer !== undefined && isTimer(fired)) {
-          // A failed run stays in its field, due again after a backoff, until its retries are used up.
-          const next = retryTimer(fired, Date.now());
-          if (!next) console.error(`ActorHost ${actor.id}: timer ${timer} failed after its last retry`, error);
+          // A failed run stays in its field, due again after a backoff, until its retries are used up or its error is
+          // non-retryable.
+          const next = retryTimer(fired, Date.now(), error);
+          if (!next) {
+            const why = isNonRetryableError(error) ? "with a non-retryable error" : "after its last retry";
+            console.error(`ActorHost ${actor.id}: timer ${timer} failed ${why}`, error);
+          }
           restoreState(actor, { [timer]: next }, (value) => value);
           await this.#commit(actor, frame, { force: false, preserve: false });
         }

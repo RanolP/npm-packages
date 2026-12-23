@@ -33,6 +33,7 @@ import {
   deepFreeze,
   hydrateActorRefs,
   isActorDescriptor,
+  isNonRetryableError,
   isTimer,
   metadataFor,
   readState,
@@ -127,9 +128,13 @@ export class IsolateActorRuntime extends ActorRuntime {
       this.#open.delete(invocation);
       restoreState(this.#record(), entry, (value) => value);
       if (timer !== undefined) {
-        // A failed run stays in its field, due again after a backoff, until its retries are used up.
-        const next = retryTimer(fired as AnyTimer, Date.now());
-        if (!next) console.error(`days: timer ${timer} of actor ${this.#self.id} failed after its last retry`, error);
+        // A failed run stays in its field, due again after a backoff, until its retries are used up or its error is
+        // non-retryable.
+        const next = retryTimer(fired as AnyTimer, Date.now(), error);
+        if (!next) {
+          const why = isNonRetryableError(error) ? "with a non-retryable error" : "after its last retry";
+          console.error(`days: timer ${timer} of actor ${this.#self.id} failed ${why}`, error);
+        }
         restoreState(this.#record(), { [timer]: next }, (value) => value);
       }
       // Persists the restored state only if the action committed before a call out.

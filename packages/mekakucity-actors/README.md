@@ -204,7 +204,7 @@ class Playlist extends Actor<Playlist, {}> {
 - `schedule` takes exactly one of `{ after: { ms } }` or `{ at: Date }`, then the action's arguments. `after` counts from when the timer is made.
 - The field is the timer's name. Assigning another timer replaces it, and assigning `null` cancels it. Like any state, a timer is stored with the action's commit and dropped if the action rolls back.
 - An action that makes a timer and does not store it in a top-level `@state` field fails with `ActorRuntimeError`.
-- When a timer is due, the runtime runs its action as its own root. A run that returns clears the field, unless the action stored another timer there, which is how a timer repeats. A run that throws rolls back and leaves the timer in its field, due again after 2, 4, 8, 16, 32 and 64 seconds; after the sixth retry fails, the field is cleared. The action reads the failed attempts so far from the field's `attempt`. To stop retrying, catch the error.
+- When a timer is due, the runtime runs its action as its own root. A run that returns clears the field, unless the action stored another timer there, which is how a timer repeats. A run that throws rolls back and leaves the timer in its field, due again after 2, 4, 8, 16, 32 and 64 seconds; after the sixth retry fails, the field is cleared. The action reads the failed attempts so far from the field's `attempt`. To stop retrying, catch the error, or throw an error named `NonRetryableError`, which clears the field at once.
 - Timers run at least once: a run interrupted by a crash runs again.
 
 ## Run an action once per key

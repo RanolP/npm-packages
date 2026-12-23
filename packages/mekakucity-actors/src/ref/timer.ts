@@ -47,8 +47,16 @@ export const createTimer = (action: string, options: ActorScheduleOptions, param
   return deepFreeze({ $timer: action, params: cloned, at, attempt: 0 });
 };
 
-/** The timer to store after `timer`'s action failed at `now`, or `null` once its retries are used up. */
-export const retryTimer = (timer: AnyTimer, now: number): AnyTimer | null => {
+/** Whether `error` tells the runtime that running its action again cannot help: its `name` is `NonRetryableError`. */
+export const isNonRetryableError = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && (error as { name?: unknown }).name === "NonRetryableError";
+
+/**
+ * The timer to store after `timer`'s action failed with `error` at `now`, or `null` once its retries are used up or
+ * `error` is non-retryable.
+ */
+export const retryTimer = (timer: AnyTimer, now: number, error: unknown): AnyTimer | null => {
+  if (isNonRetryableError(error)) return null;
   const delay = TIMER_RETRY_DELAYS_MS[timer.attempt];
   return delay === undefined ? null : deepFreeze({ ...timer, at: now + delay, attempt: timer.attempt + 1 });
 };
