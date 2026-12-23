@@ -848,8 +848,8 @@
     closeActors: () => core.ops.op_app_actors_close(),
   };
 
-  const boot = (vars, assets, hasActors) => {
-    if (hasActors) globalThis.__daysApp.actors = actors;
+  const boot = (vars, assets, deployActors) => {
+    if (deployActors) globalThis.__daysApp.actors = { ...actors, fetchRetry: deployActors.fetchRetry ?? undefined };
     performance.setTimeOrigin();
     tracing = core.ops.op_telemetry_enabled();
     Object.assign(env, vars);

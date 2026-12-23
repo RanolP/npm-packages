@@ -26,6 +26,9 @@
 //!     An actor isolate that goes over is dropped and its running action fails; the actor starts again from its
 //!     last commit in a fresh isolate.
 //!
+//!   - `"actors": {"fetchRetry": {"retries": N, "network": BOOL, "statuses": [N...]}}` sets how the fetch calls
+//!     of the actors' delivery and timer runs retry, as `@mekakucity/days`' `FetchRetry` describes.
+//!
 //!   - `"outbound": [{"origin": "https://host:port", "headers": {...}}]` gives the app an identity: days adds those
 //!     headers to the app's requests to exactly that origin, over any the app set, and the app never sees them.
 //!     A redirect to another origin drops them. `PUT /apps/<name>/outbound` with the array replaces them in the
@@ -298,7 +301,7 @@ impl extensions::ActorHost for AppActors {
             db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())).map_err(error)?;
             db.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;").map_err(error)?;
             let (output, lines) = mpsc::unbounded_channel();
-            let actors = crate::Actors::start(&self.bundle.to_string_lossy(), false, output, self.boot.clone(), self.limits, self.isolates).map_err(|error| error.to_string())?;
+            let actors = crate::Actors::start(&self.bundle.to_string_lossy(), false, output, self.boot.clone(), self.limits, self.isolates.clone()).map_err(|error| error.to_string())?;
             *self.lines.lock().await = Some(lines);
             *self.file.borrow_mut() = Some(StateFile { db, _lock: lock });
             *self.actors.borrow_mut() = Some(actors);
@@ -553,6 +556,7 @@ async fn evaluate(
     telemetry: Option<extensions::Telemetry>,
 ) -> Result<(), Box<dyn Error>> {
     let boot = crate::Boot { vars: vars.to_owned(), assets: Some(dir.join("assets")), identity, telemetry };
+    let boot_script = boot.script(state.map(|_| &isolates));
     runtime.op_state().borrow_mut().put(fetcher(boot.identity.clone())?);
     if let Some(telemetry) = &boot.telemetry {
         runtime.op_state().borrow_mut().put(telemetry.clone());
@@ -580,7 +584,7 @@ async fn evaluate(
         runtime.op_state().borrow_mut().put(actors);
     }
 
-    guard.run(|| runtime.execute_script("<days:app-boot>", boot.script(state.is_some())))?;
+    guard.run(|| runtime.execute_script("<days:app-boot>", boot_script))?;
 
     let main = ModuleSpecifier::from_file_path(dir.join("index.js")).map_err(|()| "the app directory is not absolute")?;
     let id = guard.timed(runtime.load_main_es_module(&main)).await?;
@@ -805,7 +809,7 @@ fn spawn(
 ) -> std::io::Result<mpsc::UnboundedSender<Job>> {
     let (jobs, receiver) = mpsc::unbounded_channel();
     let (dir, vars, state, limits, isolates) =
-        (spec.dir.clone(), Value::Object(spec.env.clone()).to_string(), spec.state.clone(), spec.limits, spec.actors);
+        (spec.dir.clone(), Value::Object(spec.env.clone()).to_string(), spec.state.clone(), spec.limits, spec.actors.clone());
     let name = app.to_owned();
     std::thread::Builder::new().name(format!("days-app-{app}")).spawn(move || {
         // Held until the thread ends, so a drain can wait for every app thread.

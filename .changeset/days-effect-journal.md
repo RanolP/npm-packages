@@ -7,3 +7,5 @@ A detached delivery or timer run journals its actions' outside effects: every `f
 Such a fetch also retries in place, with the same key, before the action sees a failure that may pass: a request that got no response, by default, and the response statuses `DaysRuntime.start({ fetchRetry: { statuses } })` names, after the wait `retry-after` asks for. `fetchRetry.retries` caps the retries, 3 by default.
 
 So that a rerun sees what the first run saw, each action of such a run starts in a fresh actor isolate, every isolate evaluates the actor modules with the same clock and random values, fixed when the bundle is built, and a weak reference made during the run holds its target until the run ends, while finalizers wait until no run is open.
+
+An app of `days --apps` sets the same policy with its deploy's `actors.fetchRetry`.
