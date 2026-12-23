@@ -42,7 +42,8 @@ import {
   type AnyTimer,
 } from "@mekakucity/actors/runtime";
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ActorView, CallReply, HostRequest, StateData } from "../protocol.js";
+import type { ActorView, CallReply, HostRequest, InvokeBody, StateData } from "../protocol.js";
+import { EffectJournal, outsideEffects } from "./effects.js";
 
 /** What an actor's runtime needs from where it runs. */
 export interface ActorHost {
@@ -78,11 +79,17 @@ export class IsolateActorRuntime extends ActorRuntime {
   #made = new Set<AnyTimer>();
   /** The running action is journaled: its last commit always goes out, with its result. */
   #journaled = false;
+  /** The outside effects of the running action, when it is part of a run that may go again. */
+  #effects: EffectJournal | undefined;
 
   constructor(type: string, id: string, input: unknown, snapshot: StateData | null, version: number, host: ActorHost) {
     super();
     this.#provider = host.provider;
-    this.#request = host.request;
+    // Values the action read go to the journal before anything they may have shaped leaves the isolate.
+    this.#request = (body) => {
+      this.#effects?.flush();
+      return host.request(body);
+    };
     this.#self = { type, id };
     this.#version = version;
     const Type = actorClassOrThrow(type);
@@ -101,10 +108,26 @@ export class IsolateActorRuntime extends ActorRuntime {
    * hooks run once it settled: afterCommit after the final commit, onRollback after the restore.
    */
   async invoke(
-    actionName: string, args: readonly unknown[], carried: unknown, origin: ActorDescriptor | undefined, timer?: string,
-    journaled = false,
+    { action: actionName, args = [], carried, origin, timer, journaled, effects }: InvokeBody & { readonly action: string },
   ): Promise<unknown> {
-    this.#journaled = journaled;
+    this.#journaled = journaled === true;
+    const journal = effects && new EffectJournal(effects, (record) => {
+      this.#request({ op: "effect", record }).catch((error) => console.error("days: could not journal an effect", error));
+    });
+    this.#effects = journal;
+    const work = () => this.#invoke(actionName, args, carried, origin, timer);
+    try {
+      // An action with no journal runs outside its caller's, which in-process actors would otherwise inherit.
+      return await (journal ? journal.run(work) : outsideEffects(work));
+    } finally {
+      journal?.close();
+      this.#effects = undefined;
+    }
+  }
+
+  async #invoke(
+    actionName: string, args: readonly unknown[], carried: unknown, origin: ActorDescriptor | undefined, timer: string | undefined,
+  ): Promise<unknown> {
     const entry = this.#values();
     const fired = timer === undefined ? undefined : entry[timer];
     if (timer !== undefined && !isTimer(fired)) throw new ActorRuntimeError(`Actor ${this.#self.id} has no timer in ${timer}`);

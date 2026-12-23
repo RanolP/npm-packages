@@ -3,6 +3,7 @@ import { ActorRuntimeError, type ActorContextProvider } from "@mekakucity/actors
 import { decode, encode, errorClassesOf } from "./codec.js";
 import type { ActorIsolates } from "./core.js";
 import { IsolateActorRuntime } from "./isolate/actor.js";
+import { installEffects, outsideEffects } from "./isolate/effects.js";
 import { encodeError, type HostRequestHandler } from "./link.js";
 import type { HostRequest, InvokeBody } from "./protocol.js";
 
@@ -19,14 +20,16 @@ const acrossError = (error: unknown): unknown => decode(encodeError(error), erro
  * isolate. Every value between an actor and the DaysCore goes through the codec, as it would between processes.
  */
 export const actorsHere = (provider: ActorContextProvider | undefined) => (onRequest: HostRequestHandler): ActorIsolates => {
+  installEffects();
   const actors = new Map<string, IsolateActorRuntime>();
   const host = (actor: string) => ({
     provider,
     request: (body: HostRequest): Promise<unknown> => {
       let reply: unknown;
       try {
-        // Synchronous, so a detach is recorded before the action's next commit.
-        reply = onRequest(actor, across(body));
+        // Synchronous, so a detach is recorded before the action's next commit. The core's own clock reads and
+        // fetches are not the action's effects.
+        reply = outsideEffects(() => onRequest(actor, across(body)));
       } catch (error) {
         return Promise.reject(acrossError(error));
       }
@@ -44,8 +47,8 @@ export const actorsHere = (provider: ActorContextProvider | undefined) => (onReq
         const runtime = actors.get(actor);
         if (!runtime) throw new ActorRuntimeError(`Actor ${actor} is not loaded`);
         if (body.action === undefined) return across(runtime.state());
-        const { action, args = [], carried, origin, timer, journaled } = body;
-        return across(await runtime.invoke(action, args, carried, origin, timer, journaled === true));
+        const { action } = body;
+        return across(await runtime.invoke({ ...body, action }));
       } catch (error) {
         throw acrossError(error);
       }

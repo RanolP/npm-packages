@@ -11,7 +11,7 @@ import {
 } from "@mekakucity/actors";
 import { cloneOrThrow, idempotencyFingerprint, isTimer } from "@mekakucity/actors/runtime";
 import type { HostRequestHandler } from "./link.js";
-import type { ActorView, CallReply, HostRequest, InvokeBody, StateData, TraceContext } from "./protocol.js";
+import type { ActorView, CallReply, EffectRecord, HostRequest, InvokeBody, StateData, TraceContext } from "./protocol.js";
 import type { DaysStore, Detached, StoredActor, StoredTimer } from "./store.js";
 
 /** The isolates the actors run in. */
@@ -37,6 +37,8 @@ interface Chain {
   readonly carried: unknown;
   readonly origin: ActorDescriptor | undefined;
   readonly trace?: TraceContext | undefined;
+  /** The delivery or timer run the chain is part of, whose journal keys start with it. */
+  readonly run?: string | undefined;
 }
 
 /** The spans of an app isolate of `days --apps` (`__daysApp.trace`); elsewhere there are none. */
@@ -65,6 +67,8 @@ interface Journaled {
   readonly call: string;
   /** Calls and spawns the action made so far, which number their keys. */
   calls: number;
+  /** Outside effects the action recorded so far, earlier runs of it included, which number their `e` keys. */
+  effects: number;
   /** Its first commit kept the state it started from. */
   begun: boolean;
 }
@@ -284,7 +288,11 @@ export class DaysCore {
       // The action's span, with the time it waited in the mailbox; calls it makes go under it.
       const span = spans?.start(`${target.type}.${action}`, SERVER, { cell: target.id, queue_wait_us: spans.now() - queued }, chain.trace) ?? null;
       const trace = span ? { traceId: span.traceId, spanId: span.spanId } : chain.trace;
-      const journal = key === undefined ? undefined : { key, run: delivers !== undefined || timer !== undefined, call, calls: 0, begun: false };
+      const recorded = key === undefined ? [] : this.#recorded(key);
+      const journal = key === undefined
+        ? undefined
+        : { key, run: delivers !== undefined || timer !== undefined, call, calls: 0, effects: recorded.length, begun: false };
+      const { run } = chain;
       const frame: Frame = {
         root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, journal, idempotent, delivers, outbox: [],
         changed: new Set(),
@@ -296,6 +304,7 @@ export class DaysCore {
         const value = await this.#invoke(target.id, stored, {
           type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),
           ...(journal || idempotent ? { journaled: true as const } : {}),
+          ...(journal && run !== undefined ? { effects: { run, path: journal.key.slice(run.length), recorded } } : {}),
         });
         span?.end({});
         const after = this.#stored(target);
@@ -309,6 +318,13 @@ export class DaysCore {
         this.#frames.delete(target.id);
       }
     });
+  }
+
+  /** The outside effects an earlier run of the action at journal key `key` recorded, in the order it recorded them. */
+  #recorded(key: string): EffectRecord[] {
+    const recorded: EffectRecord[] = [];
+    for (let reply; (reply = this.#store.replied(`${key}/e${recorded.length}`)) !== undefined;) recorded.push(reply.value as EffectRecord);
+    return recorded;
   }
 
   async #invoke(id: string, stored: StoredActor, body: InvokeBody): Promise<unknown> {
@@ -405,6 +421,13 @@ export class DaysCore {
         return this.#call(
           frame.root, frame.chain, request.target, request.action, request.args, undefined, undefined, this.#nextKey(frame), request.idempotency,
         );
+      case "effect": {
+        const { journal } = frame;
+        if (!journal) throw new ActorRuntimeError(`Actor ${actor} journaled an effect outside a run`);
+        const key = `${journal.key}/e${journal.effects++}`;
+        this.#store.write({ finish: { key, reply: { key, call: `effect:${request.record.kind}`, value: request.record } } });
+        return null;
+      }
       case "detach":
         frame.outbox.push({ target: request.target, action: request.action, args: request.args, schedule: request.schedule });
         return null;
@@ -452,11 +475,11 @@ export class DaysCore {
     for (const message of due) {
       this.#inFlight.add(message.sequence);
       const root = this.root();
-      // A detached action carries no context, and starts a chain that originates at its actor.
-      const chain: Chain = { actors: new Set(), carried: undefined, origin: message.target };
       // A failed delivery is dropped; messages its action committed before failing still go out. The action's
       // last commit already settled the message if it wrote anything; this settles it otherwise.
       const key = `m${message.sequence}`;
+      // A detached action carries no context, and starts a chain that originates at its actor.
+      const chain: Chain = { actors: new Set(), carried: undefined, origin: message.target, run: key };
       const settle = () => {
         if (this.#closing) return;
         this.#inFlight.delete(message.sequence);
@@ -486,14 +509,22 @@ export class DaysCore {
     this.#firing.add(key);
     const target = { type: stored.type, id: actor };
     const root = this.root();
+    // A retry goes on with the run its first attempt started, so the outside calls it makes again carry the same
+    // idempotency keys; the marker keeps when that attempt was due. A store from before markers has none for a
+    // retry, which then starts a run of its own.
+    const marker = `T${JSON.stringify([actor, field])}`;
+    if (timer.attempt === 0) this.#store.write({ finish: { key: marker, reply: { key: marker, call: "timer", value: timer.at } } });
+    const first = timer.attempt === 0 ? timer.at : (this.#store.replied(marker)?.value as number | undefined) ?? timer.at;
+    const run = `t${JSON.stringify([actor, field, first])}`;
     // Like a detached action, a timer's run carries no context and starts a chain that originates at its actor.
-    const chain: Chain = { actors: new Set(), carried: undefined, origin: target };
-    // A retry is due at another time, so it is another run.
-    const run = `t${JSON.stringify([actor, field, timer.at])}`;
+    const chain: Chain = { actors: new Set(), carried: undefined, origin: target, run };
     const settle = (error?: unknown) => {
       if (this.#closing) return;
       this.#firing.delete(key);
+      // Each attempt starts from a fresh journal; the marker stays while the field holds a retry.
       this.#store.write({ forget: run });
+      const next = this.#store.actor(actor)?.snapshot[field];
+      if (!isTimer(next) || next.attempt === 0) this.#store.write({ forget: marker });
       if (this.#store.actor(actor)?.snapshot[field] === timer) {
         // The run failed before the isolate could write its field, so running it again would fail the same way.
         this.#stuck.add(key);

@@ -60,7 +60,34 @@ export interface InvokeBody {
    * `runIdempotently()` key. Its last commit is sent even with no changes, and carries its result when it returns.
    */
   readonly journaled?: true;
+  /**
+   * The action is part of a delivery or timer run that may go again: its outside effects are journaled. `run` names
+   * the run, `path` the action's place in it, and `recorded` holds what an earlier run of this action recorded.
+   */
+  readonly effects?: { readonly run: string; readonly path: string; readonly recorded: readonly EffectRecord[] };
 }
+
+/** A clock or random value an action read: `now` and `perf` in milliseconds, `bytes` in base64. */
+export type NondetValue =
+  | readonly ["now" | "perf" | "random", number]
+  | readonly ["bytes" | "uuid", string];
+
+/** A response as the journal keeps it, its body in base64. */
+export interface RecordedResponse {
+  readonly url: string;
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: readonly (readonly [string, string])[];
+  readonly body: string;
+}
+
+/**
+ * One outside effect of a journaled action, in the order they completed: the clock and random values read since
+ * the previous record, or a fetch, by its position among the action's fetch calls and a hash of its request.
+ */
+export type EffectRecord =
+  | { readonly kind: "values"; readonly values: readonly NondetValue[] }
+  | { readonly kind: "fetch"; readonly call: number; readonly fingerprint: string; readonly response: RecordedResponse };
 
 /** A span, as a trace context: what work under it records as its parent. */
 export interface TraceContext {
@@ -85,6 +112,8 @@ export type HostRequest =
     readonly idempotency?: ActorIdempotency;
   }
   | { readonly op: "read"; readonly target: ActorDescriptor }
+  /** Journals an outside effect of the running action; only an action with `effects` sends it. */
+  | { readonly op: "effect"; readonly record: EffectRecord }
   | {
     readonly op: "detach";
     readonly target: ActorDescriptor;
