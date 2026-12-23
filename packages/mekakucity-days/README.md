@@ -94,10 +94,21 @@ await using runtime = await DaysRuntime.start({ entries: ["./src/actors.ts"], st
 - A runtime started on the same file continues where the previous one stopped: actors come back at their last commit, and messages it left queued are delivered.
 - An action's detached messages are written with its last commit, and go out once the root that called it ends. A stop before then delivers them after the restart.
 - A delivered message leaves the file with its action's last commit. Only a message whose action had not finished when the process stopped, or when the runtime closed during it, runs again. A timer's run does the same.
-- A run that goes again does not repeat what the stopped one finished. The actors its unfinished actions committed to go back to the state those actions started from, and each call or spawn that finished answers with what it answered before instead of running again. A run that makes different calls than the stopped one, for example because it reads the clock or random numbers, runs them from the first call that differs.
+- A run that goes again does not repeat what the stopped one finished. The actors its unfinished actions committed to go back to the state those actions started from, and each call or spawn that finished answers with what it answered before instead of running again. Its outside effects replay too, as the next section says. A run that makes different calls than the stopped one runs them from the first call that differs.
 - One store at a time may open a file; a second `SqliteStore.open` throws. The lock lives in `<file>.lock`, so tools such as Litestream can still read the database, and it is released when the process dies. The runtime closes its store when disposed.
 - `SqliteStore` cannot fork, so `useDays` keeps using memory.
 - Timers inside actor isolates and `afterCommit` hooks do not survive a restart.
+
+## Runs that go again replay their outside effects
+
+A detached delivery, a timer's run, and the calls they make journal what their actions did outside: every `fetch`, with its whole response; the clock and random values they read (`Date`, `performance.now`, `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`); and when their `setTimeout` timers fired. A run that goes again after a restart replays these in the order they completed, so it reads the same values, gets the same responses without sending the requests again, and sees its timers fire in the same turn without waiting. From the first thing it asks for that the stopped run did not, it runs for real.
+
+- Each request of such a run carries an `idempotency-key` header unless the app set one: a hash of the run and the request's place in it. A timer's retry keeps its first attempt's run, so its requests carry the same keys, and a server that keeps them acts once.
+- A request that got no response is retried in place, up to 3 times from 250 ms, with the same key. `fetchRetry: { statuses: [429, 503] }` on `DaysRuntime.start`, or a deploy's `actors.fetchRetry`, retries those statuses too, after the wait `retry-after` asks for, up to 30 s; `retries: 0` turns retries off.
+- An action that throws an error named `NonRetryableError` from a timer's run clears the timer instead of having it retried.
+- Each action of such a run starts in a fresh actor isolate. Every isolate evaluates the actor modules with the same clock and random values, fixed when the bundle is built. A `WeakRef` made during a run holds its target until the run ends, and `FinalizationRegistry` callbacks wait until no run is open.
+- A response body over 64 KiB is kept in its own journal row, read when a rerun reaches it. A journaled `fetch` reads its whole response before the action sees it, so its body does not stream.
+- `setInterval`, `crypto.subtle` keys and anything else a run reads outside these are not journaled. `replayCheck: true` on `DaysRuntime.start`, which `useDays` turns on, runs each top-level action of these runs again in a fresh isolate on what it recorded, with nothing going out, and throws from `drop()` and disposal how a rerun differed, so a test fails on what a restart would replay differently.
 
 ## Give actors `this.ctx`
 
