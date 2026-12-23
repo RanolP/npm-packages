@@ -9,3 +9,5 @@ Such a fetch also retries in place, with the same key, before the action sees a 
 So that a rerun sees what the first run saw, each action of such a run starts in a fresh actor isolate, every isolate evaluates the actor modules with the same clock and random values, fixed when the bundle is built, and a weak reference made during the run holds its target until the run ends, while finalizers wait until no run is open.
 
 An app of `days --apps` sets the same policy with its deploy's `actors.fetchRetry`.
+
+A rerun also fires the action's `setTimeout` timers that fired before, in the order they and the requests completed, without waiting for them again, so code that raced a request against a timer sees the same winner. A response body over 64 KiB is kept in its own journal row, read only when a rerun reaches it.

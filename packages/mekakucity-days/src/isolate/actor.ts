@@ -111,8 +111,12 @@ export class IsolateActorRuntime extends ActorRuntime {
     { action: actionName, args = [], carried, origin, timer, journaled, effects }: InvokeBody & { readonly action: string },
   ): Promise<unknown> {
     this.#journaled = journaled === true;
-    const journal = effects && new EffectJournal(effects, (record) => {
-      this.#request({ op: "effect", record }).catch((error) => console.error("days: could not journal an effect", error));
+    const journal = effects && new EffectJournal(effects, {
+      record: (record, apart) => {
+        this.#request({ op: "effect", record, ...(apart === undefined ? {} : { apart }) })
+          .catch((error) => console.error("days: could not journal an effect", error));
+      },
+      body: async (effect) => await this.#request({ op: "body", effect }) as string,
     });
     this.#effects = journal;
     const work = () => this.#invoke(actionName, args, carried, origin, timer);

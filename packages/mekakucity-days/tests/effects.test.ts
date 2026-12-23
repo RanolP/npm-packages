@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeEach, expect, test } from "vitest";
+import { DatabaseSync } from "node:sqlite";
 import { DaysRuntime, type DaysRuntimeOptions } from "../src/index.js";
 import { SqliteStore } from "../src/sqlite.js";
 import { Caller } from "./fixtures/effects.js";
@@ -23,13 +24,15 @@ const failures: ("reset" | "busy")[] = [];
 const server = createServer((request, response) => {
   let body = "";
   request.on("data", (chunk: Buffer) => (body += chunk.toString()));
-  request.on("end", () => {
+  request.on("end", async () => {
     received.push({ headers: request.headers, body, at: Date.now() });
+    if (request.url === "/slow") await settle(400);
     const failure = failures.shift();
     if (failure === "reset") return void request.socket.destroy();
     if (failure === "busy") response.writeHead(503, { "retry-after": "1" });
     else response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({ request: received.length }));
+    // `/big` pads its answer past what a journal record keeps inline.
+    response.end(JSON.stringify({ request: received.length, ...(request.url === "/big" ? { pad: "x".repeat(100_000) } : {}) }));
   });
 });
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -161,4 +164,55 @@ test("weak references and finalization registries made in a run behave as the bu
     await Actor.refreshValues(caller);
     expect(caller.weakly).toBe(true);
   });
+});
+
+test("a rerun replays a response body too long for its record from the journal row kept beside it", async () => {
+  const file = freshFile();
+  const until = Date.now() + 1_500;
+  {
+    await using runtime = await start(file);
+    await runtime.run(async () => (await Actor.ofNamed(Caller, "big").orSpawn(() => ({}))).postThenWait.runDetached(`${url}big`, until));
+    await settle(300);
+  }
+  const database = new DatabaseSync(file, { readOnly: true });
+  const rows = database.prepare("SELECT call, length(value) AS size FROM journal_replies ORDER BY key").all();
+  database.close();
+  expect(rows).toEqual(expect.arrayContaining([
+    { call: "body", size: expect.any(Number) },
+    { call: "effect:fetch", size: expect.any(Number) },
+  ]));
+  const size = (call: string) => (rows.find((row) => row.call === call) as { size: number }).size;
+  expect(size("body")).toBeGreaterThan(100_000);
+  expect(size("effect:fetch")).toBeLessThan(2_000);
+
+  await settle(until - Date.now() + 50);
+  await using runtime = await start(file);
+  await settle(300);
+  expect(received).toHaveLength(1);
+  const seen = await runtime.run(async () => (await Actor.ofNamed(Caller, "big").orThrow()).read());
+  expect(seen).toEqual([{ ...JSON.parse(received[0]!.body), answer: { request: 1, pad: "x".repeat(100_000) } }]);
+});
+
+test("a rerun fires its timers and resolves its requests in the order the first run saw them complete", async () => {
+  const file = freshFile();
+  const until = Date.now() + 1_500;
+  const winners = async (runtime: DaysRuntime) => runtime.run(async () => {
+    const caller = await Actor.ofNamed(Caller, "race").orThrow();
+    await Actor.refreshValues(caller);
+    return caller.winners;
+  });
+  {
+    await using runtime = await start(file);
+    await runtime.run(async () => (await Actor.ofNamed(Caller, "race").orSpawn(() => ({}))).raceThenWait.runDetached(`${url}slow`, until));
+    // The timer wins and the request finishes; the runtime stops while the delivery waits.
+    await settle(700);
+    expect(await winners(runtime)).toEqual([]);
+  }
+
+  await settle(until - Date.now() + 50);
+  await using runtime = await start(file);
+  await settle(300);
+  expect(received).toHaveLength(1);
+  // Replayed at once, the request would beat the 100 ms timer; the rerun keeps the first run's order.
+  expect(await winners(runtime)).toEqual(["timer"]);
 });

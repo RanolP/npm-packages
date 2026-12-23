@@ -91,22 +91,25 @@ export type NondetValue =
   | readonly ["now" | "perf" | "random", number]
   | readonly ["bytes" | "uuid", string];
 
-/** A response as the journal keeps it, its body in base64. */
+/** A response as the journal keeps it, its body in base64; a body over 64 KiB is kept apart, so `body` is absent. */
 export interface RecordedResponse {
   readonly url: string;
   readonly status: number;
   readonly statusText: string;
   readonly headers: readonly (readonly [string, string])[];
-  readonly body: string;
+  readonly body?: string;
 }
 
 /**
  * One outside effect of a journaled action, in the order they completed: the clock and random values read since
- * the previous record, or a fetch, by its position among the action's fetch calls and a hash of its request.
+ * the previous record, a fetch, by its position among the action's fetch calls and a hash of its request, or a
+ * timer firing.
  */
 export type EffectRecord =
   | { readonly kind: "values"; readonly values: readonly NondetValue[] }
-  | { readonly kind: "fetch"; readonly call: number; readonly fingerprint: string; readonly response: RecordedResponse };
+  | { readonly kind: "fetch"; readonly call: number; readonly fingerprint: string; readonly response: RecordedResponse }
+  /** A `setTimeout` of the action firing, by its position among the action's `setTimeout` calls, and its delay. */
+  | { readonly kind: "timer"; readonly call: number; readonly ms: number };
 
 /** A span, as a trace context: what work under it records as its parent. */
 export interface TraceContext {
@@ -131,8 +134,13 @@ export type HostRequest =
     readonly idempotency?: ActorIdempotency;
   }
   | { readonly op: "read"; readonly target: ActorDescriptor }
-  /** Journals an outside effect of the running action; only an action with `effects` sends it. */
-  | { readonly op: "effect"; readonly record: EffectRecord }
+  /**
+   * Journals an outside effect of the running action; only an action with `effects` sends it. `apart` holds a
+   * response body too long for the record, which the journal keeps beside it.
+   */
+  | { readonly op: "effect"; readonly record: EffectRecord; readonly apart?: string }
+  /** The body kept apart from the `effect`-th record in the running action's `effects.recorded`. */
+  | { readonly op: "body"; readonly effect: number }
   | {
     readonly op: "detach";
     readonly target: ActorDescriptor;

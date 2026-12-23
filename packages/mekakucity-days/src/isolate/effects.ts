@@ -12,6 +12,9 @@ const current = new AsyncLocalStorage<EffectJournal | undefined>();
 /** Runs `work` outside any action's journal, as code the action calls into but that is not the action's own. */
 export const outsideEffects = <Result>(work: () => Result): Result => current.run(undefined, work);
 
+/** Bodies longer than this, in base64, are kept apart from their record and read only when a replay reaches them. */
+const APART_LENGTH = Math.ceil((64 * 1024) / 3) * 4;
+
 /** Statuses whose response has no body. */
 const nullBody = new Set([204, 205, 304]);
 
@@ -38,6 +41,7 @@ interface Values {
 interface Live extends Values {
   readonly fetch: typeof fetch;
   readonly setTimeout: typeof setTimeout;
+  readonly clearTimeout: typeof clearTimeout;
   readonly digest: (data: ArrayBuffer | Uint8Array) => Promise<ArrayBuffer>;
 }
 
@@ -122,6 +126,7 @@ export const installEffects = (evaluation?: Evaluation): void => {
     bytes: (bytes) => realCrypto().bytes(bytes),
     uuid: () => realCrypto().uuid(),
     setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
     digest: (data) => realCrypto().crypto.subtle.digest("SHA-256", data),
   };
   live = source;
@@ -131,6 +136,12 @@ export const installEffects = (evaluation?: Evaluation): void => {
     return found?.open ? found : undefined;
   };
   globalThis.fetch = (input, init) => journal()?.fetch(new Request(input, init)) ?? source.fetch(input, init);
+  globalThis.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    journal()?.setTimeout(() => callback(...args), Number(ms) || 0) ?? source.setTimeout(callback, ms, ...args)) as typeof setTimeout;
+  globalThis.clearTimeout = (id) => {
+    if (id !== undefined) current.getStore()?.clearTimeout(id);
+    source.clearTimeout(id);
+  };
   const now = () => journal()?.value("now", values!.now) ?? values!.now();
   // Proxies keep `instanceof` true for objects made before the wrap, and the static methods.
   globalThis.Date = new Proxy(RealDate, {
@@ -196,6 +207,14 @@ const retryAfter = (response: Response, now: number): number | undefined => {
   return Number.isNaN(at) ? undefined : Math.max(0, at - now);
 };
 
+/** How a journal reaches the core. */
+export interface EffectHost {
+  /** Journals `record`, with the body of its response in `apart` when that is too long to keep in it. */
+  record(record: EffectRecord, apart?: string): void;
+  /** The body kept apart from the `position`-th record of the scope. */
+  body(position: number): Promise<string>;
+}
+
 /**
  * The effects of one journaled action. It replays what an earlier run recorded while the action asks for the same
  * things in the same order; from the first difference, everything runs for real and is recorded.
@@ -203,7 +222,15 @@ const retryAfter = (response: Response, now: number): number | undefined => {
 export class EffectJournal {
   #open = true;
   /** Recorded fetches by call position, and the order they completed in. */
-  readonly #fetches = new Map<number, { readonly record: Extract<EffectRecord, { kind: "fetch" }>; readonly rank: number }>();
+  readonly #fetches = new Map<
+    number,
+    { readonly record: Extract<EffectRecord, { kind: "fetch" }>; readonly rank: number; readonly position: number }
+  >();
+  /** Recorded timer firings by call position, and their place in the completion order. */
+  readonly #timers = new Map<number, { readonly ms: number; readonly rank: number }>();
+  #timerCalls = 0;
+  /** Replayed timers cleared before their turn came. */
+  readonly #cleared = new Set<unknown>();
   /** Recorded clock and random values not read yet. */
   #values: NondetValue[] = [];
   #diverged = false;
@@ -215,18 +242,20 @@ export class EffectJournal {
   #nextRank = 0;
   #pumping = false;
   readonly #scope: EffectScope;
-  readonly #record: (record: EffectRecord) => void;
+  readonly #host: EffectHost;
   /** What the action made weak references to, held until it ends. */
   readonly #pinned = new Set<unknown>();
 
-  constructor(scope: EffectScope, record: (record: EffectRecord) => void) {
+  constructor(scope: EffectScope, host: EffectHost) {
     this.#scope = scope;
-    this.#record = record;
+    this.#host = host;
     openJournals++;
     let rank = 0;
-    for (const recorded of scope.recorded) {
+    for (const [position, recorded] of scope.recorded.entries()) {
       if (recorded.kind === "values") this.#values.push(...recorded.values);
-      else if (!this.#fetches.has(recorded.call)) this.#fetches.set(recorded.call, { record: recorded, rank: rank++ });
+      else if (recorded.kind === "timer") {
+        if (!this.#timers.has(recorded.call)) this.#timers.set(recorded.call, { ms: recorded.ms, rank: rank++ });
+      } else if (!this.#fetches.has(recorded.call)) this.#fetches.set(recorded.call, { record: recorded, rank: rank++, position });
     }
   }
 
@@ -244,7 +273,7 @@ export class EffectJournal {
     if (!this.#open || this.#unrecorded.length === 0) return;
     const values = this.#unrecorded;
     this.#unrecorded = [];
-    this.#record({ kind: "values", values });
+    this.#host.record({ kind: "values", values });
   }
 
   /**
@@ -284,13 +313,44 @@ export class EffectJournal {
     return value;
   }
 
+  /**
+   * A timer of the action. One the earlier run saw fire, with the same delay, fires again in its place in the
+   * completion order, without waiting; any other waits for real and is journaled when it fires.
+   */
+  setTimeout(fire: () => void, ms: number): ReturnType<typeof setTimeout> {
+    const call = this.#timerCalls++;
+    const recorded = this.#diverged ? undefined : this.#timers.get(call);
+    if (recorded && recorded.ms === ms) {
+      const id: ReturnType<typeof setTimeout> = live!.setTimeout(() => {
+        void this.#turn(recorded.rank).then(() => {
+          if (!this.#cleared.delete(id)) fire();
+        });
+      }, 0);
+      return id;
+    }
+    if (recorded) this.#diverge();
+    return live!.setTimeout(() => {
+      if (this.#open) {
+        this.flush();
+        this.#host.record({ kind: "timer", call, ms });
+      }
+      fire();
+    }, ms);
+  }
+
+  clearTimeout(id: unknown): void {
+    this.#cleared.add(id);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const call = this.#calls++;
     const fingerprint = await this.#fingerprint(request.clone());
     const recorded = this.#diverged ? undefined : this.#fetches.get(call);
     if (recorded && recorded.record.fingerprint === fingerprint) {
+      const { response } = recorded.record;
+      const body = unbase64(response.body ?? await this.#host.body(recorded.position));
       await this.#turn(recorded.rank);
-      return responseOf(recorded.record.response);
+      return responseOf(response, body);
     }
     if (recorded) this.#diverge();
     this.flush();
@@ -298,11 +358,14 @@ export class EffectJournal {
     if (!request.headers.has("idempotency-key")) request.headers.set("idempotency-key", await this.#idempotencyKey(call));
     const response = await this.#send(request);
     const body = new Uint8Array(await response.arrayBuffer());
+    const encoded = base64(body);
+    const apart = encoded.length > APART_LENGTH;
     const kept: RecordedResponse = {
-      url: response.url, status: response.status, statusText: response.statusText, headers: [...response.headers], body: base64(body),
+      url: response.url, status: response.status, statusText: response.statusText, headers: [...response.headers],
+      ...(apart ? {} : { body: encoded }),
     };
-    if (this.#open) this.#record({ kind: "fetch", call, fingerprint, response: kept });
-    return responseOf(kept);
+    if (this.#open) this.#host.record({ kind: "fetch", call, fingerprint, response: kept }, apart ? encoded : undefined);
+    return responseOf(kept, body);
   }
 
   /** Sends `request`, retrying the failures the policy names, and answers with the response the action sees. */
@@ -378,10 +441,10 @@ export class EffectJournal {
   }
 }
 
-const responseOf = (recorded: RecordedResponse): Response => {
+const responseOf = (recorded: RecordedResponse, body: Uint8Array): Response => {
   const headers = new Headers();
   for (const [name, value] of recorded.headers) headers.append(name, value);
-  const response = new Response(nullBody.has(recorded.status) ? null : unbase64(recorded.body), {
+  const response = new Response(nullBody.has(recorded.status) ? null : body, {
     status: recorded.status, statusText: recorded.statusText, headers,
   });
   Object.defineProperty(response, "url", { value: recorded.url });

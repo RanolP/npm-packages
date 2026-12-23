@@ -434,8 +434,16 @@ export class DaysCore {
         const { journal } = frame;
         if (!journal) throw new ActorRuntimeError(`Actor ${actor} journaled an effect outside a run`);
         const key = `${journal.key}/e${journal.effects++}`;
+        // The body goes first: a record never names one the journal does not hold.
+        if (request.apart !== undefined) this.#store.write({ finish: { key: `${key}/body`, reply: { key: `${key}/body`, call: "body", value: request.apart } } });
         this.#store.write({ finish: { key, reply: { key, call: `effect:${request.record.kind}`, value: request.record } } });
         return null;
+      }
+      case "body": {
+        const key = frame.journal && `${frame.journal.key}/e${request.effect}/body`;
+        const body = key === undefined ? undefined : this.#store.replied(key);
+        if (!body) throw new ActorRuntimeError(`Actor ${actor} has no journaled body at effect ${request.effect}`);
+        return body.value;
       }
       case "detach":
         frame.outbox.push({ target: request.target, action: request.action, args: request.args, schedule: request.schedule });

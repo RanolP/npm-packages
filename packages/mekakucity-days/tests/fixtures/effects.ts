@@ -63,6 +63,20 @@ export class Caller extends Actor<Caller, {}> {
     this.weakly = await this.holdWeakly();
   }
 
+  @state accessor winners: string[] = [];
+
+  /**
+   * Races a request to `url` against a 100 ms timer, keeps which came first once the request finished too, then
+   * waits until `until`.
+   */
+  @action async raceThenWait(url: string, until: number) {
+    const request = fetch(url).then(() => "fetch");
+    const winner = await Promise.race([request, new Promise<string>((resolve) => setTimeout(() => resolve("timer"), 100))]);
+    await request;
+    this.winners = [...this.winners, winner];
+    if (Date.now() < until) await new Promise((resolve) => setTimeout(resolve, until - Date.now()));
+  }
+
   @action async read(): Promise<Seen[]> {
     return this.seen;
   }
