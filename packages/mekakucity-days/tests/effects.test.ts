@@ -6,23 +6,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeEach, expect, test } from "vitest";
-import { DaysRuntime } from "../src/index.js";
+import { DaysRuntime, type DaysRuntimeOptions } from "../src/index.js";
 import { SqliteStore } from "../src/sqlite.js";
 import { Caller } from "./fixtures/effects.js";
 
 const entries = [fileURLToPath(new URL("./fixtures/effects.ts", import.meta.url))];
 const settle = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-const start = (file: string) => DaysRuntime.start({ entries, store: SqliteStore.open(file) });
+const start = (file: string, options: Pick<DaysRuntimeOptions, "fetchRetry"> = {}) =>
+  DaysRuntime.start({ entries, store: SqliteStore.open(file), ...options });
 const freshFile = () => join(mkdtempSync(join(tmpdir(), "days-effects-")), "state.db");
 
-/** Requests the server got, each answered with its own number. */
-const received: { headers: IncomingHttpHeaders; body: string }[] = [];
+/** Requests the server got, each answered with its own number unless `failures` says how it fails. */
+const received: { headers: IncomingHttpHeaders; body: string; at: number }[] = [];
+/** How the next requests fail, one each: a connection reset, or a 503 that asks to retry after a second. */
+const failures: ("reset" | "busy")[] = [];
 const server = createServer((request, response) => {
   let body = "";
   request.on("data", (chunk: Buffer) => (body += chunk.toString()));
   request.on("end", () => {
-    received.push({ headers: request.headers, body });
-    response.setHeader("content-type", "application/json");
+    received.push({ headers: request.headers, body, at: Date.now() });
+    const failure = failures.shift();
+    if (failure === "reset") return void request.socket.destroy();
+    if (failure === "busy") response.writeHead(503, { "retry-after": "1" });
+    else response.setHeader("content-type", "application/json");
     response.end(JSON.stringify({ request: received.length }));
   });
 });
@@ -31,7 +37,17 @@ const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
 afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
 beforeEach(() => {
   received.length = 0;
+  failures.length = 0;
 });
+
+const keys = () => received.map(({ headers }) => headers["idempotency-key"]);
+
+/** Delivers one `postThenWait` to a fresh caller that returns at once, and answers what the caller saw. */
+const deliver = async (runtime: DaysRuntime, name: string, wait: number) => {
+  await runtime.run(async () => (await Actor.ofNamed(Caller, name).orSpawn(() => ({}))).postThenWait.runDetached(url, 0));
+  await settle(wait);
+  return runtime.run(async () => (await Actor.ofNamed(Caller, name).orThrow()).read());
+};
 
 test("a timer's retry sends its request again with the idempotency key of the first attempt", async () => {
   await using runtime = await start(freshFile());
@@ -73,4 +89,31 @@ test("a delivery the process stopped during replays its request and the values i
     // The rerun read the same clock and random values the server got, and the answer it gave the first run.
     expect(seen).toEqual([{ ...JSON.parse(received[0]!.body), answer: { request: 1 } }]);
   });
+});
+
+test("a run's fetch retries a request that got no response, with the same idempotency key", async () => {
+  await using runtime = await start(freshFile());
+  failures.push("reset", "reset");
+  const seen = await deliver(runtime, "reset", 1_500);
+  expect(received).toHaveLength(3);
+  expect(new Set(keys()).size).toBe(1);
+  expect(seen.map(({ answer }) => answer)).toEqual([{ request: 3 }]);
+});
+
+test("a run's fetch retries the statuses it is told to, after the wait retry-after asks for", async () => {
+  await using runtime = await start(freshFile(), { fetchRetry: { statuses: [503] } });
+  failures.push("busy");
+  const seen = await deliver(runtime, "busy", 1_800);
+  expect(received).toHaveLength(2);
+  expect(new Set(keys()).size).toBe(1);
+  expect(received[1]!.at - received[0]!.at).toBeGreaterThanOrEqual(1_000);
+  expect(seen.map(({ answer }) => answer)).toEqual([{ request: 2 }]);
+});
+
+test("a run's fetch hands a failing status to the action unless it is told to retry it", async () => {
+  await using runtime = await start(freshFile());
+  failures.push("busy");
+  const seen = await deliver(runtime, "not-retried", 1_500);
+  expect(received).toHaveLength(1);
+  expect(seen.map(({ answer }) => answer)).toEqual([{ request: 1 }]);
 });

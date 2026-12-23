@@ -64,7 +64,26 @@ export interface InvokeBody {
    * The action is part of a delivery or timer run that may go again: its outside effects are journaled. `run` names
    * the run, `path` the action's place in it, and `recorded` holds what an earlier run of this action recorded.
    */
-  readonly effects?: { readonly run: string; readonly path: string; readonly recorded: readonly EffectRecord[] };
+  readonly effects?: {
+    readonly run: string;
+    readonly path: string;
+    readonly recorded: readonly EffectRecord[];
+    readonly retry: Required<FetchRetry>;
+  };
+}
+
+/**
+ * How a journaled action's fetch retries a failure that may pass, in place and with the same idempotency key,
+ * before the action sees it. Each retry waits twice as long as the one before, from 250 ms, or as long as the
+ * response's `retry-after` asks, up to 30 s; a response that asks for longer is the action's to handle.
+ */
+export interface FetchRetry {
+  /** Retries after this many failures at most. 3 by default; 0 turns retries off. */
+  readonly retries?: number;
+  /** Retries a request that got no response, such as a refused or reset connection. On by default. */
+  readonly network?: boolean;
+  /** Response statuses to retry, such as 429 and 503. None by default: a server may have acted on the request. */
+  readonly statuses?: readonly number[];
 }
 
 /** A clock or random value an action read: `now` and `perf` in milliseconds, `bytes` in base64. */

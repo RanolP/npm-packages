@@ -2,7 +2,7 @@
 // goes again after a restart replays them from the journal, so it sees what the first run saw and sends nothing
 // twice, until its code asks for something the first run did not.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { EffectRecord, NondetValue, RecordedResponse } from "../protocol.js";
+import type { EffectRecord, FetchRetry, NondetValue, RecordedResponse } from "../protocol.js";
 
 /** The journal of the running action, read by the global wrappers. */
 const current = new AsyncLocalStorage<EffectJournal | undefined>();
@@ -87,7 +87,20 @@ export interface EffectScope {
   /** The action's place in the run, which with a fetch's position makes that fetch's idempotency key. */
   readonly path: string;
   readonly recorded: readonly EffectRecord[];
+  readonly retry: Required<FetchRetry>;
 }
+
+const FIRST_RETRY_MS = 250;
+const LONGEST_RETRY_MS = 30_000;
+
+/** How long `retry-after` asks to wait, in milliseconds, if it holds seconds or a date. */
+const retryAfter = (response: Response, now: number): number | undefined => {
+  const value = response.headers.get("retry-after")?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - now);
+};
 
 /**
  * The effects of one journaled action. It replays what an earlier run recorded while the action asks for the same
@@ -172,13 +185,38 @@ export class EffectJournal {
     this.flush();
     // A server that keeps idempotency keys answers a run that goes again, or a timer's retry, without acting twice.
     if (!request.headers.has("idempotency-key")) request.headers.set("idempotency-key", await this.#idempotencyKey(call));
-    const response = await live!.fetch(request);
+    const response = await this.#send(request);
     const body = new Uint8Array(await response.arrayBuffer());
     const kept: RecordedResponse = {
       url: response.url, status: response.status, statusText: response.statusText, headers: [...response.headers], body: base64(body),
     };
     if (this.#open) this.#record({ kind: "fetch", call, fingerprint, response: kept });
     return responseOf(kept);
+  }
+
+  /** Sends `request`, retrying the failures the policy names, and answers with the response the action sees. */
+  async #send(request: Request): Promise<Response> {
+    const { retries, network, statuses } = this.#scope.retry;
+    for (let attempt = 0; ; attempt++) {
+      const backoff = FIRST_RETRY_MS * 2 ** attempt;
+      let response: Response;
+      try {
+        response = await live!.fetch(request.clone());
+      } catch (error) {
+        if (!network || attempt >= retries || request.signal.aborted) throw error;
+        await this.#sleep(Math.min(backoff, LONGEST_RETRY_MS));
+        continue;
+      }
+      if (attempt >= retries || !statuses.includes(response.status)) return response;
+      const wait = retryAfter(response, live!.now()) ?? Math.min(backoff, LONGEST_RETRY_MS);
+      if (wait > LONGEST_RETRY_MS) return response;
+      await response.body?.cancel();
+      await this.#sleep(wait);
+    }
+  }
+
+  #sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => live!.setTimeout(resolve, ms));
   }
 
   #diverge(): void {

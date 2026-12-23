@@ -1,12 +1,12 @@
 import { Actor, action, actor, state, type Timer } from "@mekakucity/actors";
 
 /** What a call saw: the clock and random values it read before its request, and what the server answered. */
-export interface Seen {
+export type Seen = {
   readonly stamp: number;
   readonly nonce: string;
   readonly random: number;
-  readonly answer: unknown;
-}
+  readonly answer: { readonly request: number };
+};
 
 @actor("days/test/Caller")
 export class Caller extends Actor<Caller, {}> {
@@ -38,6 +38,6 @@ export class Caller extends Actor<Caller, {}> {
     const nonce = crypto.randomUUID();
     const random = Math.random();
     const response = await fetch(url, { method: "POST", body: JSON.stringify({ stamp, nonce, random }) });
-    this.seen = [...this.seen, { stamp, nonce, random, answer: await response.json() }];
+    this.seen = [...this.seen, { stamp, nonce, random, answer: await response.json() as Seen["answer"] }];
   }
 }

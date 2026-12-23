@@ -11,7 +11,7 @@ import {
 } from "@mekakucity/actors";
 import { cloneOrThrow, idempotencyFingerprint, isTimer } from "@mekakucity/actors/runtime";
 import type { HostRequestHandler } from "./link.js";
-import type { ActorView, CallReply, EffectRecord, HostRequest, InvokeBody, StateData, TraceContext } from "./protocol.js";
+import type { ActorView, CallReply, EffectRecord, FetchRetry, HostRequest, InvokeBody, StateData, TraceContext } from "./protocol.js";
 import type { DaysStore, Detached, StoredActor, StoredTimer } from "./store.js";
 
 /** The isolates the actors run in. */
@@ -103,6 +103,7 @@ const namedKey = (type: string, key: string): string => `${type}\0${key}`;
 export class DaysCore {
   readonly #isolates: ActorIsolates;
   readonly #stores: DaysStore[];
+  readonly #retry: Required<FetchRetry>;
   /** Actors whose isolate holds their committed state. */
   readonly #loaded = new Set<string>();
   /** Actors whose isolate ran code during the current fork; `drop()` forgets their isolates. */
@@ -127,8 +128,13 @@ export class DaysCore {
    */
   #closing = false;
 
-  /** `connect` starts the isolates, which send the requests of running actions to the handler it gets. */
-  constructor(connect: (onRequest: HostRequestHandler) => ActorIsolates, store: DaysStore) {
+  /**
+   * `connect` starts the isolates, which send the requests of running actions to the handler it gets. `fetchRetry`
+   * is how the fetch calls of delivery and timer runs retry.
+   */
+  constructor(connect: (onRequest: HostRequestHandler) => ActorIsolates, store: DaysStore, options: { readonly fetchRetry?: FetchRetry } = {}) {
+    const { retries = 3, network = true, statuses = [] } = options.fetchRetry ?? {};
+    this.#retry = { retries, network, statuses };
     this.#stores = [store];
     this.#isolates = connect((actor, request) => this.#answer(actor, request));
     this.#recover();
@@ -304,7 +310,7 @@ export class DaysCore {
         const value = await this.#invoke(target.id, stored, {
           type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),
           ...(journal || idempotent ? { journaled: true as const } : {}),
-          ...(journal && run !== undefined ? { effects: { run, path: journal.key.slice(run.length), recorded } } : {}),
+          ...(journal && run !== undefined ? { effects: { run, path: journal.key.slice(run.length), recorded, retry: this.#retry } } : {}),
         });
         span?.end({});
         const after = this.#stored(target);
