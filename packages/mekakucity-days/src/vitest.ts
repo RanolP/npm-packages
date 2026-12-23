@@ -23,7 +23,8 @@ const moduleRunner = (): { import(url: string): Promise<unknown> } => {
 
 /**
  * Starts a days host for this test file. Writes from `beforeAll` form the file's base state; every test runs on
- * a copy of it that is dropped afterwards, whether the test passed or not.
+ * a copy of it that is dropped afterwards, whether the test passed or not. Its replay check is on: a test fails
+ * when a delivery or timer run it caused would replay differently after a restart.
  *
  * In a test file that the days vitest pool runs, the actors run in the test file's own isolate instead, with the
  * `entry` modules loaded as the test file's imports are, so `vi.mock`, fake timers and stubbed globals reach
@@ -37,11 +38,12 @@ export const useDays = (options: UseDaysOptions): (() => DaysRuntime) => {
     if (inDaysIsolate()) {
       const runner = moduleRunner();
       for (const entry of entries) await runner.import(entry);
-      runtime = DaysRuntime.here(options.context?.provider);
+      runtime = DaysRuntime.here(options.context?.provider, { replayCheck: true });
       return;
     }
     runtime = await DaysRuntime.start({
       entries,
+      replayCheck: true,
       ...(options.binary ? { binary: options.binary } : {}),
       ...(options.context ? { context: { ...options.context, module: resolve(options.context.module) } } : {}),
     });

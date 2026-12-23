@@ -12,6 +12,7 @@ import {
 import { cloneOrThrow, idempotencyFingerprint, isTimer } from "@mekakucity/actors/runtime";
 import type { HostRequestHandler } from "./link.js";
 import type { ActorView, CallReply, EffectRecord, FetchRetry, HostRequest, InvokeBody, StateData, TraceContext } from "./protocol.js";
+import { ReplayCheck, RunCapture } from "./replay-check.js";
 import type { DaysStore, Detached, StoredActor, StoredTimer } from "./store.js";
 
 /** The isolates the actors run in. */
@@ -91,6 +92,8 @@ interface Frame {
   readonly outbox: { readonly target: ActorDescriptor; readonly action: string; readonly args: readonly unknown[]; readonly schedule: ActorDetachedSchedule }[];
   /** The fields the action's commits changed, for the caller's read observers. */
   readonly changed: Set<string>;
+  /** What a run's top-level action asked for and got, for its replay check. */
+  readonly capture: RunCapture | undefined;
 }
 
 const namedKey = (type: string, key: string): string => `${type}\0${key}`;
@@ -104,6 +107,11 @@ export class DaysCore {
   readonly #isolates: ActorIsolates;
   readonly #stores: DaysStore[];
   readonly #retry: Required<FetchRetry>;
+  readonly #replayCheck: boolean;
+  /** Replay checks running, by actor. */
+  readonly #checks = new Map<string, ReplayCheck>();
+  /** Replay checks that failed since `drop()` or `close()` last reported them. */
+  readonly #mismatches: ActorRuntimeError[] = [];
   /** Actors whose isolate holds their committed state. */
   readonly #loaded = new Set<string>();
   /** Actors whose isolate ran code during the current fork; `drop()` forgets their isolates. */
@@ -130,11 +138,16 @@ export class DaysCore {
 
   /**
    * `connect` starts the isolates, which send the requests of running actions to the handler it gets. `fetchRetry`
-   * is how the fetch calls of delivery and timer runs retry.
+   * is how the fetch calls of delivery and timer runs retry. With `replayCheck`, each top-level action of those runs
+   * runs again on what it recorded, and `drop()` and `close()` throw how any of them differed.
    */
-  constructor(connect: (onRequest: HostRequestHandler) => ActorIsolates, store: DaysStore, options: { readonly fetchRetry?: FetchRetry } = {}) {
+  constructor(
+    connect: (onRequest: HostRequestHandler) => ActorIsolates, store: DaysStore,
+    options: { readonly fetchRetry?: FetchRetry; readonly replayCheck?: boolean } = {},
+  ) {
     const { retries = 3, network = true, statuses = [] } = options.fetchRetry ?? {};
     this.#retry = { retries, network, statuses };
+    this.#replayCheck = options.replayCheck === true;
     this.#stores = [store];
     this.#isolates = connect((actor, request) => this.#answer(actor, request));
     this.#recover();
@@ -208,6 +221,7 @@ export class DaysCore {
     this.#stuck.clear();
     await this.#isolates.forget(touched);
     this.#arm();
+    this.#reportMismatches();
   }
 
   /**
@@ -229,6 +243,13 @@ export class DaysCore {
     this.#timer = undefined;
     await this.#isolates.close();
     for (const store of this.#stores.splice(0).reverse()) store.close();
+    this.#reportMismatches();
+  }
+
+  #reportMismatches(): void {
+    const found = this.#mismatches.splice(0);
+    if (found.length === 1) throw found[0];
+    if (found.length > 1) throw new AggregateError(found, `${found.length} replay checks failed`);
   }
 
   get #store(): DaysStore {
@@ -298,23 +319,24 @@ export class DaysCore {
       const journal = key === undefined
         ? undefined
         : { key, run: delivers !== undefined || timer !== undefined, call, calls: 0, effects: recorded.length, begun: false };
-      const { run } = chain;
+      const { run, carried, origin } = chain;
+      const body: InvokeBody = {
+        type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),
+        ...(journal || idempotent ? { journaled: true as const } : {}),
+        ...(journal && run !== undefined ? { effects: { run, path: journal.key.slice(run.length), recorded, retry: this.#retry } } : {}),
+      };
+      const capture = this.#replayCheck && journal?.run ? new RunCapture(recorded, this.#bodies(journal.key, recorded)) : undefined;
       const frame: Frame = {
         root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, journal, idempotent, delivers, outbox: [],
-        changed: new Set(),
+        changed: new Set(), capture,
       };
       this.#frames.set(target.id, frame);
       try {
-        const { carried, origin } = chain;
         // A run that goes again after a restart starts in a fresh isolate, so the first run must start in one too,
         // or module state that earlier actions left would make the two differ.
         if (journal && this.#loaded.delete(target.id)) await this.#isolates.forget([target.id]);
         // The action's last commit stored or dropped the messages it sent.
-        const value = await this.#invoke(target.id, stored, {
-          type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),
-          ...(journal || idempotent ? { journaled: true as const } : {}),
-          ...(journal && run !== undefined ? { effects: { run, path: journal.key.slice(run.length), recorded, retry: this.#retry } } : {}),
-        });
+        const value = await this.#invoke(target.id, stored, body);
         span?.end({});
         const after = this.#stored(target);
         return {
@@ -325,8 +347,45 @@ export class DaysCore {
         throw error;
       } finally {
         this.#frames.delete(target.id);
+        if (capture && !this.#closing) await this.#check(target, stored, body, capture);
       }
     });
+  }
+
+  /**
+   * Runs `body` again in a fresh isolate of `target`, from the state `stored` it first started from, answering it
+   * from `capture`. The isolate is dropped afterwards, so the next action loads the committed state.
+   */
+  async #check(target: ActorDescriptor, stored: StoredActor, body: InvokeBody, capture: RunCapture): Promise<void> {
+    const check = capture.check();
+    this.#checks.set(target.id, check);
+    this.#touch(target.id);
+    this.#loaded.delete(target.id);
+    try {
+      await this.#isolates.forget([target.id]);
+      await this.#isolates.invoke(target.id, { type: target.type, init: { input: stored.input, snapshot: stored.snapshot, version: stored.version } });
+      // How the rerun ends is not the check's question: its last commit, which says, is one of the requests it compares.
+      await this.#isolates.invoke(target.id, { ...body, effects: { ...body.effects!, recorded: capture.effects, check: true } }).catch(() => {});
+    } finally {
+      this.#checks.delete(target.id);
+      await this.#isolates.forget([target.id]);
+    }
+    const mismatch = check.done();
+    if (mismatch === undefined) return;
+    const error = new ActorRuntimeError(`The rerun of ${target.type}.${body.action} on ${target.id} differs from its first run: ${mismatch}`);
+    console.error(`days: replay check failed: ${error.message}`);
+    this.#mismatches.push(error);
+  }
+
+  /** The bodies kept apart from the records at journal key `key`, by position. */
+  #bodies(key: string, recorded: readonly EffectRecord[]): Map<number, string> {
+    const bodies = new Map<number, string>();
+    for (const [position, record] of recorded.entries()) {
+      if (record.kind !== "fetch" || record.response.body !== undefined) continue;
+      const body = this.#store.replied(`${key}/e${position}/body`);
+      if (body) bodies.set(position, body.value as string);
+    }
+    return bodies;
   }
 
   /** The outside effects an earlier run of the action at journal key `key` recorded, in the order it recorded them. */
@@ -374,8 +433,20 @@ export class DaysCore {
 
   /** Answers an actor isolate. Only the running action of that actor may ask. */
   #answer(actor: string, request: HostRequest): unknown {
+    const check = this.#checks.get(actor);
+    if (check) return check.answer(request);
     const frame = this.#frames.get(actor);
     if (!frame) throw new NoActiveTransactionError(`Actor ${actor} ${request.op} outside an action`);
+    const { capture } = frame;
+    if (!capture || request.op === "body") return this.#handle(actor, frame, request);
+    if (request.op === "effect") {
+      capture.effect(request.record, request.apart);
+      return this.#handle(actor, frame, request);
+    }
+    return capture.request(request, () => this.#handle(actor, frame, request));
+  }
+
+  #handle(actor: string, frame: Frame, request: HostRequest): unknown {
     switch (request.op) {
       case "commit": {
         const stored = this.#store.actor(actor);
@@ -445,6 +516,8 @@ export class DaysCore {
         if (!body) throw new ActorRuntimeError(`Actor ${actor} has no journaled body at effect ${request.effect}`);
         return body.value;
       }
+      case "mismatch":
+        throw new ActorRuntimeError(`Actor ${actor} reported a replay mismatch outside a replay check`);
       case "detach":
         frame.outbox.push({ target: request.target, action: request.action, args: request.args, schedule: request.schedule });
         return null;

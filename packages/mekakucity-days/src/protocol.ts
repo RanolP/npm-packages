@@ -69,6 +69,11 @@ export interface InvokeBody {
     readonly path: string;
     readonly recorded: readonly EffectRecord[];
     readonly retry: Required<FetchRetry>;
+    /**
+     * The rerun of a replay check: nothing outside runs for real. A request the first run did not make fails, and
+     * so does any other way the rerun differs, which the isolate reports with `mismatch`.
+     */
+    readonly check?: true;
   };
 }
 
@@ -141,6 +146,8 @@ export type HostRequest =
   | { readonly op: "effect"; readonly record: EffectRecord; readonly apart?: string }
   /** The body kept apart from the `effect`-th record in the running action's `effects.recorded`. */
   | { readonly op: "body"; readonly effect: number }
+  /** How the rerun of a replay check differs from what it replays; only a rerun with `effects.check` sends it. */
+  | { readonly op: "mismatch"; readonly detail: string }
   | {
     readonly op: "detach";
     readonly target: ActorDescriptor;

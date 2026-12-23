@@ -117,6 +117,10 @@ export class IsolateActorRuntime extends ActorRuntime {
           .catch((error) => console.error("days: could not journal an effect", error));
       },
       body: async (effect) => await this.#request({ op: "body", effect }) as string,
+      mismatch: (detail) => {
+        // The check answers by failing, as it means to: the rerun stops, and the check keeps the detail.
+        this.#request({ op: "mismatch", detail }).catch(() => {});
+      },
     });
     this.#effects = journal;
     const work = () => this.#invoke(actionName, args, carried, origin, timer);

@@ -14,7 +14,7 @@ import { Caller } from "./fixtures/effects.js";
 const entries = [fileURLToPath(new URL("./fixtures/effects.ts", import.meta.url))];
 const settle = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const start = (file: string, options: Pick<DaysRuntimeOptions, "fetchRetry"> = {}) =>
-  DaysRuntime.start({ entries, store: SqliteStore.open(file), ...options });
+  DaysRuntime.start({ entries, store: SqliteStore.open(file), replayCheck: true, ...options });
 const freshFile = () => join(mkdtempSync(join(tmpdir(), "days-effects-")), "state.db");
 
 /** Requests the server got, each answered with its own number unless `failures` says how it fails. */
@@ -215,4 +215,19 @@ test("a rerun fires its timers and resolves its requests in the order the first 
   expect(received).toHaveLength(1);
   // Replayed at once, the request would beat the 100 ms timer; the rerun keeps the first run's order.
   expect(await winners(runtime)).toEqual(["timer"]);
+});
+
+test("the replay check fails a run whose rerun would differ, and passes the runs that replay alike", async () => {
+  const runtime = await start(freshFile());
+  await runtime.run(async () => {
+    const caller = await Actor.ofNamed(Caller, "keys").orSpawn(() => ({}));
+    caller.postThenWait.runDetached(url, 0);
+    caller.makeKey.runDetached();
+  });
+  await settle(500);
+  // The rerun of the post replayed its request instead of sending it again.
+  expect(received).toHaveLength(1);
+  await expect(runtime[Symbol.asyncDispose]()).rejects.toThrow(
+    "The rerun of days/test/Caller.makeKey on actor_1 differs from its first run: it sent a commit of key (return) with other values than the first run's",
+  );
 });

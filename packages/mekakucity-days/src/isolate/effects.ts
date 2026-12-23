@@ -2,6 +2,7 @@
 // goes again after a restart replays them from the journal, so it sees what the first run saw and sends nothing
 // twice, until its code asks for something the first run did not.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { ActorRuntimeError } from "@mekakucity/actors";
 import type { EffectRecord, FetchRetry, NondetValue, RecordedResponse } from "../protocol.js";
 
 type Crypto = typeof globalThis.crypto;
@@ -193,6 +194,7 @@ export interface EffectScope {
   readonly path: string;
   readonly recorded: readonly EffectRecord[];
   readonly retry: Required<FetchRetry>;
+  readonly check?: true;
 }
 
 const FIRST_RETRY_MS = 250;
@@ -213,6 +215,8 @@ export interface EffectHost {
   record(record: EffectRecord, apart?: string): void;
   /** The body kept apart from the `position`-th record of the scope. */
   body(position: number): Promise<string>;
+  /** Reports how the rerun of a replay check differs from what it replays. */
+  mismatch(detail: string): void;
 }
 
 /**
@@ -306,7 +310,7 @@ export class EffectJournal {
         this.#values.shift();
         return recorded as Value;
       }
-      this.#diverge();
+      this.#diverge(`it read a ${tag} value where the first run read a ${recordedTag} one`);
     }
     const value = read();
     this.#unrecorded.push([tag, value] as NondetValue);
@@ -328,7 +332,9 @@ export class EffectJournal {
       }, 0);
       return id;
     }
-    if (recorded) this.#diverge();
+    if (recorded) this.#diverge(`its timer ${call} waits ${ms} ms where the first run's waited ${recorded.ms} ms`);
+    // A rerun of a check fires only what the first run saw fire.
+    if (this.#scope.check) return live!.setTimeout(() => {}, 0);
     return live!.setTimeout(() => {
       if (this.#open) {
         this.flush();
@@ -352,7 +358,12 @@ export class EffectJournal {
       await this.#turn(recorded.rank);
       return responseOf(response, body);
     }
-    if (recorded) this.#diverge();
+    if (recorded) this.#diverge(`its fetch ${call} sends another request than the first run's: ${request.method} ${request.url}`);
+    if (this.#scope.check) {
+      const detail = `its fetch ${call} sends ${request.method} ${request.url}, which the first run did not`;
+      this.#host.mismatch(detail);
+      throw new ActorRuntimeError(`The replay check stopped the rerun: ${detail}`);
+    }
     this.flush();
     // A server that keeps idempotency keys answers a run that goes again, or a timer's retry, without acting twice.
     if (!request.headers.has("idempotency-key")) request.headers.set("idempotency-key", await this.#idempotencyKey(call));
@@ -393,7 +404,8 @@ export class EffectJournal {
     return new Promise((resolve) => live!.setTimeout(resolve, ms));
   }
 
-  #diverge(): void {
+  #diverge(detail: string): void {
+    if (this.#scope.check) this.#host.mismatch(detail);
     this.#diverged = true;
     this.#values = [];
     this.#fetches.clear();

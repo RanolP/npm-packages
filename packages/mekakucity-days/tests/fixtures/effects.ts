@@ -77,6 +77,14 @@ export class Caller extends Actor<Caller, {}> {
     if (Date.now() < until) await new Promise((resolve) => setTimeout(resolve, until - Date.now()));
   }
 
+  @state accessor key: string | null = null;
+
+  /** Keeps a key `crypto.subtle` made, which comes from a random source the journal does not capture. */
+  @action async makeKey() {
+    const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt"]);
+    this.key = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey("raw", key))));
+  }
+
   @action async read(): Promise<Seen[]> {
     return this.seen;
   }
