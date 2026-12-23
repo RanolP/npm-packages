@@ -29,7 +29,7 @@ const moduleRunner = (): { import(url: string): Promise<unknown> } => {
  * In a test file that the days vitest pool runs, the actors run in the test file's own isolate instead, with the
  * `entry` modules loaded as the test file's imports are, so `vi.mock`, fake timers and stubbed globals reach
  * them. Each actor keeps its own runtime, and every value between actors goes through the codec as between
- * isolates; module-level variables are shared.
+ * isolates; module-level variables are shared, so there is no replay check.
  */
 export const useDays = (options: UseDaysOptions): (() => DaysRuntime) => {
   let runtime: DaysRuntime | undefined;
@@ -38,7 +38,7 @@ export const useDays = (options: UseDaysOptions): (() => DaysRuntime) => {
     if (inDaysIsolate()) {
       const runner = moduleRunner();
       for (const entry of entries) await runner.import(entry);
-      runtime = DaysRuntime.here(options.context?.provider, { replayCheck: true });
+      runtime = DaysRuntime.here(options.context?.provider);
       return;
     }
     runtime = await DaysRuntime.start({

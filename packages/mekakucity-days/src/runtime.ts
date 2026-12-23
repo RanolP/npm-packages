@@ -21,7 +21,8 @@ export interface DaysRuntimeOptions {
   /**
    * Runs each top-level action of a delivery or timer run again, in a fresh isolate, on what it recorded, and
    * throws from `drop()` and disposal how a rerun differed: what a restart would replay differently. For tests;
-   * `useDays` turns it on.
+   * `useDays` turns it on. `DaysRuntime.here()` has none: its actors share module state with the test file, so a
+   * rerun would not start where the first run did, and the test would see it.
    */
   readonly replayCheck?: boolean;
   /**
@@ -74,9 +75,9 @@ export class DaysRuntime extends CoreRuntime implements AsyncDisposable {
    * and the {@link DaysCore} goes through the codec, as between processes; module-level variables are shared.
    * @internal
    */
-  static here(provider: ActorContextProvider | undefined, options: Pick<DaysRuntimeOptions, "replayCheck"> = {}): DaysRuntime {
+  static here(provider: ActorContextProvider | undefined): DaysRuntime {
     if (!inDaysIsolate()) throw new Error("DaysRuntime.here() runs actors in a days isolate; in Node, use DaysRuntime.start()");
-    return new DaysRuntime(actorsHere(provider), provider, new MemoryStore(), options);
+    return new DaysRuntime(actorsHere(provider), provider, new MemoryStore());
   }
 
   /**

@@ -108,7 +108,7 @@ A detached delivery, a timer's run, and the calls they make journal what their a
 - An action that throws an error named `NonRetryableError` from a timer's run clears the timer instead of having it retried.
 - Each action of such a run starts in a fresh actor isolate. Every isolate evaluates the actor modules with the same clock and random values, fixed when the bundle is built. A `WeakRef` made during a run holds its target until the run ends, and `FinalizationRegistry` callbacks wait until no run is open.
 - A response body over 64 KiB is kept in its own journal row, read when a rerun reaches it. A journaled `fetch` reads its whole response before the action sees it, so its body does not stream.
-- `setInterval`, `crypto.subtle` keys and anything else a run reads outside these are not journaled. `replayCheck: true` on `DaysRuntime.start`, which `useDays` turns on, runs each top-level action of these runs again in a fresh isolate on what it recorded, with nothing going out, and throws from `drop()` and disposal how a rerun differed, so a test fails on what a restart would replay differently.
+- `setInterval`, `crypto.subtle` keys and anything else a run reads outside these are not journaled. `replayCheck: true` on `DaysRuntime.start`, which `useDays` turns on outside the days vitest pool, runs each top-level action of these runs again in a fresh isolate on what it recorded, with nothing going out, and throws from `drop()` and disposal how a rerun differed, so a test fails on what a restart would replay differently.
 
 ## Give actors `this.ctx`
 
