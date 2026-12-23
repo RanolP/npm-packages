@@ -4,6 +4,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { EffectRecord, FetchRetry, NondetValue, RecordedResponse } from "../protocol.js";
 
+type Crypto = typeof globalThis.crypto;
+
 /** The journal of the running action, read by the global wrappers. */
 const current = new AsyncLocalStorage<EffectJournal | undefined>();
 
@@ -23,61 +25,153 @@ const base64 = (bytes: Uint8Array): string => {
 
 const unbase64 = (text: string): Uint8Array => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
 
-interface Live {
-  readonly fetch: typeof fetch;
+/** The isolate's sources of clock and random values. */
+interface Values {
   readonly now: () => number;
   readonly perf: () => number;
   readonly random: () => number;
-  readonly bytes: typeof crypto.getRandomValues;
+  /** Fills `bytes` and answers it. */
+  readonly bytes: (bytes: Uint8Array) => Uint8Array;
   readonly uuid: () => `${string}-${string}-${string}-${string}-${string}`;
+}
+
+interface Live extends Values {
+  readonly fetch: typeof fetch;
   readonly setTimeout: typeof setTimeout;
   readonly digest: (data: ArrayBuffer | Uint8Array) => Promise<ArrayBuffer>;
 }
 
 let live: Live | undefined;
+/** Where clock and random values come from now: fixed ones while the actor modules evaluate, then the live ones. */
+let values: Values | undefined;
+/** Journals open in this isolate: finalizers wait until there are none. */
+let openJournals = 0;
+const finalizers: (() => void)[] = [];
+
+/** What the bundle fixes for the actor modules' evaluation, the same in every isolate that evaluates it. */
+export interface Evaluation {
+  readonly seed: string;
+  /** What `Date.now()` answers, in epoch milliseconds. */
+  readonly now: number;
+}
+
+/** Clock and random values that follow from `seed` alone (sfc32, seeded by cyrb128). */
+const fixedValues = ({ seed, now }: Evaluation): Values => {
+  let h1 = 1779033703, h2 = 3144134277, h3 = 1013904242, h4 = 2773480762;
+  for (let index = 0; index < seed.length; index++) {
+    const code = seed.charCodeAt(index);
+    h1 = h2 ^ Math.imul(h1 ^ code, 597399067);
+    h2 = h3 ^ Math.imul(h2 ^ code, 2869860233);
+    h3 = h4 ^ Math.imul(h3 ^ code, 951274213);
+    h4 = h1 ^ Math.imul(h4 ^ code, 2716044179);
+  }
+  let [a, b, c, d] = [h1 >>> 0, h2 >>> 0, h3 >>> 0, h4 >>> 0];
+  const next = (): number => {
+    const t = (((a + b) | 0) + d) | 0;
+    d = (d + 1) | 0;
+    a = b ^ (b >>> 9);
+    b = (c + (c << 3)) | 0;
+    c = (c << 21) | (c >>> 11);
+    c = (c + t) | 0;
+    return t >>> 0;
+  };
+  const bytes = (target: Uint8Array): Uint8Array => {
+    for (let index = 0; index < target.length; index++) target[index] = next() & 0xff;
+    return target;
+  };
+  return {
+    now: () => now,
+    perf: () => 0,
+    random: () => next() / 2 ** 32,
+    bytes,
+    uuid: () => {
+      const id = bytes(new Uint8Array(16));
+      id[6] = (id[6]! & 0x0f) | 0x40;
+      id[8] = (id[8]! & 0x3f) | 0x80;
+      const text = [...id].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+      return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-${text.slice(16, 20)}-${text.slice(20)}`;
+    },
+  };
+};
 
 /**
- * Wraps the isolate's fetch, clock and random sources once, so that code running under a journal goes through it.
- * Code under no journal gets the originals.
+ * Wraps the isolate's fetch, clock, random and garbage collection hooks once, so that code running under a journal
+ * goes through it; code under none gets the originals. With `evaluation`, clock and random values are fixed by it
+ * until {@link evaluated}, so that every isolate evaluates the actor modules alike, as one snapshot of them would.
  */
-export const installEffects = (): void => {
+export const installEffects = (evaluation?: Evaluation): void => {
   if (live) return;
-  const { crypto, performance } = globalThis;
+  const { performance } = globalThis;
   const RealDate = Date;
+  // The crypto object is wrapped on first use, not here: a V8 snapshot of an isolate that touched it cannot be made.
+  const cryptoProperty = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
+  let real: { readonly crypto: Crypto; readonly bytes: Crypto["getRandomValues"]; readonly uuid: Crypto["randomUUID"] } | undefined;
+  const realCrypto = () => {
+    if (real) return real;
+    const crypto = (cryptoProperty.get ? cryptoProperty.get.call(globalThis) : cryptoProperty.value) as Crypto;
+    real = { crypto, bytes: crypto.getRandomValues.bind(crypto), uuid: crypto.randomUUID.bind(crypto) };
+    wrapCrypto(crypto);
+    return real;
+  };
+  Object.defineProperty(globalThis, "crypto", { get: () => realCrypto().crypto, configurable: true, enumerable: false });
   const source: Live = {
     fetch: globalThis.fetch.bind(globalThis),
     now: RealDate.now.bind(RealDate),
     perf: performance.now.bind(performance),
     random: Math.random.bind(Math),
-    bytes: crypto.getRandomValues.bind(crypto),
-    uuid: crypto.randomUUID.bind(crypto),
+    bytes: (bytes) => realCrypto().bytes(bytes),
+    uuid: () => realCrypto().uuid(),
     setTimeout: globalThis.setTimeout.bind(globalThis),
-    digest: (data) => crypto.subtle.digest("SHA-256", data),
+    digest: (data) => realCrypto().crypto.subtle.digest("SHA-256", data),
   };
   live = source;
+  values = evaluation ? fixedValues(evaluation) : source;
   const journal = (): EffectJournal | undefined => {
     const found = current.getStore();
     return found?.open ? found : undefined;
   };
   globalThis.fetch = (input, init) => journal()?.fetch(new Request(input, init)) ?? source.fetch(input, init);
-  const now = () => journal()?.value("now", source.now) ?? source.now();
-  // A proxy keeps `instanceof Date` true for dates made before the wrap, and Date's static methods.
+  const now = () => journal()?.value("now", values!.now) ?? values!.now();
+  // Proxies keep `instanceof` true for objects made before the wrap, and the static methods.
   globalThis.Date = new Proxy(RealDate, {
     get: (target, key, receiver) => (key === "now" ? now : Reflect.get(target, key, receiver)),
     construct: (target, args, newTarget) => Reflect.construct(target, args.length === 0 ? [now()] : args, newTarget),
     apply: (target, self, args) => (args.length === 0 ? new RealDate(now()).toString() : Reflect.apply(target, self, args)),
   });
-  performance.now = () => journal()?.value("perf", source.perf) ?? source.perf();
-  Math.random = () => journal()?.value("random", source.random) ?? source.random();
-  const getRandomValues: typeof crypto.getRandomValues = (view) => {
-    const found = journal();
-    if (!found) return source.bytes(view);
+  performance.now = () => journal()?.value("perf", values!.perf) ?? values!.perf();
+  Math.random = () => journal()?.value("random", values!.random) ?? values!.random();
+  const getRandomValues: Crypto["getRandomValues"] = (view) => {
     const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-    bytes.set(unbase64(found.value("bytes", () => base64(source.bytes(new Uint8Array(bytes.length))))));
+    const found = journal();
+    if (found) bytes.set(unbase64(found.value("bytes", () => base64(values!.bytes(new Uint8Array(bytes.length))))));
+    else values!.bytes(bytes);
     return view;
   };
-  crypto.getRandomValues = getRandomValues;
-  crypto.randomUUID = () => journal()?.value("uuid", source.uuid) ?? source.uuid();
+  const wrapCrypto = (crypto: Crypto) => {
+    crypto.getRandomValues = getRandomValues;
+    crypto.randomUUID = () => journal()?.value("uuid", values!.uuid) ?? values!.uuid();
+  };
+  // A collection during a run would make a rerun differ: what the run holds weakly stays until it ends, and
+  // finalizers wait until no run is open.
+  globalThis.WeakRef = new Proxy(WeakRef, {
+    construct: (target, args, newTarget) => {
+      journal()?.pin(args[0]);
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  globalThis.FinalizationRegistry = new Proxy(FinalizationRegistry, {
+    construct: (target, [cleanup, ...rest], newTarget) => {
+      const deferring = typeof cleanup === "function"
+        ? (held: unknown) => (openJournals > 0 ? void finalizers.push(() => cleanup(held)) : cleanup(held))
+        : cleanup;
+      return Reflect.construct(target, [deferring, ...rest], newTarget);
+    },
+  });
+};
+
+/** Ends the fixed values of the modules' evaluation: from now on, clock and random values are live. */
+export const evaluated = (): void => {
+  values = live;
 };
 
 /** What the core hands a journaled action: its run, its place in the run, and what an earlier run of it recorded. */
@@ -122,10 +216,13 @@ export class EffectJournal {
   #pumping = false;
   readonly #scope: EffectScope;
   readonly #record: (record: EffectRecord) => void;
+  /** What the action made weak references to, held until it ends. */
+  readonly #pinned = new Set<unknown>();
 
   constructor(scope: EffectScope, record: (record: EffectRecord) => void) {
     this.#scope = scope;
     this.#record = record;
+    openJournals++;
     let rank = 0;
     for (const recorded of scope.recorded) {
       if (recorded.kind === "values") this.#values.push(...recorded.values);
@@ -155,8 +252,22 @@ export class EffectJournal {
    * last commit shaped nothing that lasts, so they are not recorded.
    */
   close(): void {
+    if (!this.#open) return;
     this.#open = false;
     this.#unrecorded = [];
+    this.#pinned.clear();
+    if (--openJournals > 0) return;
+    for (const finalize of finalizers.splice(0)) {
+      try {
+        finalize();
+      } catch (error) {
+        console.error("days: a finalizer threw", error);
+      }
+    }
+  }
+
+  pin(target: unknown): void {
+    this.#pinned.add(target);
   }
 
   value<Value extends NondetValue[1]>(tag: NondetValue[0], read: () => Value): Value {

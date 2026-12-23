@@ -117,3 +117,48 @@ test("a run's fetch hands a failing status to the action unless it is told to re
   expect(received).toHaveLength(1);
   expect(seen.map(({ answer }) => answer)).toEqual([{ request: 1 }]);
 });
+
+test("each delivery starts in a fresh isolate, and a direct call keeps the isolate it finds", async () => {
+  await using runtime = await start(freshFile());
+  await runtime.run(async () => {
+    const caller = await Actor.ofNamed(Caller, "fresh").orSpawn(() => ({}));
+    await caller.countRuns();
+    await caller.countRuns();
+    caller.countRuns.runDetached();
+    caller.countRuns.runDetached();
+  });
+  await settle(500);
+  await runtime.run(async () => {
+    const caller = await Actor.ofNamed(Caller, "fresh").orThrow();
+    await Actor.refreshValues(caller);
+    expect(caller.counted).toEqual([1, 2, 1, 1]);
+  });
+});
+
+test("every isolate evaluates the actor modules with the same clock and random values", async () => {
+  await using runtime = await start(freshFile());
+  const [first, second] = await runtime.run(async () => {
+    const callers = await Promise.all(["a", "b"].map((name) => Actor.ofNamed(Caller, `loaded-${name}`).orSpawn(() => ({}))));
+    return Promise.all(callers.map((caller) => caller.loaded()));
+  });
+  expect(second).toEqual(first);
+  // Values read in an action are live.
+  await runtime.run(async () => {
+    const caller = await Actor.ofNamed(Caller, "loaded-a").orThrow();
+    caller.postThenWait.runDetached(url, 0);
+  });
+  await settle(300);
+  const seen = await runtime.run(async () => (await Actor.ofNamed(Caller, "loaded-a").orThrow()).read());
+  expect(seen[0]!.nonce).not.toBe(first!.nonce);
+});
+
+test("weak references and finalization registries made in a run behave as the built-in ones", async () => {
+  await using runtime = await start(freshFile());
+  await runtime.run(async () => (await Actor.ofNamed(Caller, "weak").orSpawn(() => ({}))).recordHoldWeakly.runDetached());
+  await settle(300);
+  await runtime.run(async () => {
+    const caller = await Actor.ofNamed(Caller, "weak").orThrow();
+    await Actor.refreshValues(caller);
+    expect(caller.weakly).toBe(true);
+  });
+});

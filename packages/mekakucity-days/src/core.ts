@@ -306,6 +306,9 @@ export class DaysCore {
       this.#frames.set(target.id, frame);
       try {
         const { carried, origin } = chain;
+        // A run that goes again after a restart starts in a fresh isolate, so the first run must start in one too,
+        // or module state that earlier actions left would make the two differ.
+        if (journal && this.#loaded.delete(target.id)) await this.#isolates.forget([target.id]);
         // The action's last commit stored or dropped the messages it sent.
         const value = await this.#invoke(target.id, stored, {
           type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),

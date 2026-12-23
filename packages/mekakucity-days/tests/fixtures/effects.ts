@@ -8,6 +8,15 @@ export type Seen = {
   readonly answer: { readonly request: number };
 };
 
+/**
+ * Clock and random values read while the module evaluates, in each isolate that evaluates it. Reading `crypto` here
+ * keeps the bundle from being snapshotted, so every isolate evaluates it and the test sees the values the bundle fixes.
+ */
+const loaded = { at: Date.now(), nonce: crypto.randomUUID(), random: Math.random() };
+
+/** Runs of `countRuns` in this isolate so far: module state, which a fresh isolate starts without. */
+let runs = 0;
+
 @actor("days/test/Caller")
 export class Caller extends Actor<Caller, {}> {
   @state accessor ring: Timer<Caller> | null = null;
@@ -27,6 +36,31 @@ export class Caller extends Actor<Caller, {}> {
   @action async postThenWait(url: string, until: number) {
     await this.#post(url);
     if (Date.now() < until) await new Promise((resolve) => setTimeout(resolve, until - Date.now()));
+  }
+
+  @state accessor counted: number[] = [];
+
+  @action async countRuns() {
+    this.counted = [...this.counted, ++runs];
+  }
+
+  @action async loaded() {
+    return loaded;
+  }
+
+  /** Whether a weak reference and a finalization registry made in this action behave as the built-in ones. */
+  @action async holdWeakly() {
+    const target = {};
+    const ref = new WeakRef(target);
+    const registry = new FinalizationRegistry(() => {});
+    registry.register(target, "held");
+    return ref instanceof WeakRef && ref.deref() === target && registry instanceof FinalizationRegistry;
+  }
+
+  @state accessor weakly: boolean | null = null;
+
+  @action async recordHoldWeakly() {
+    this.weakly = await this.holdWeakly();
   }
 
   @action async read(): Promise<Seen[]> {
