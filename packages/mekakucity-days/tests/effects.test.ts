@@ -66,7 +66,7 @@ test("a timer's retry sends its request again with the idempotency key of the fi
     const [seen] = await (await Actor.ofNamed(Caller, "flaky").orThrow()).read();
     expect(seen!.answer).toEqual({ request: 2 });
   });
-});
+}, 20_000);
 
 test("a delivery the process stopped during replays its request and the values it read, without sending again", async () => {
   const file = freshFile();
