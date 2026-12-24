@@ -485,6 +485,22 @@ test("SIGTERM lets requests in flight and running actions finish, then days exit
   await vi.waitFor(async () => expect(await value(again.request("c", "/order"))).toEqual(["early", "late"]), { timeout: 5000 });
 }, 20000);
 
+test("SIGTERM waits for a response the app already answered to reach a client that reads it slowly", async () => {
+  await using days = await apps();
+  await days.deploy("a", {});
+  const { request, answered } = days.open("a", "/big?mb=8");
+  request.end();
+  const response = await answered;
+  response.pause();
+  const body = read(response);
+  days.terminate();
+  // The app is done with the request, and most of the body still waits in days for the client.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  response.resume();
+  expect((await body).body.length).toBe(8 << 20);
+  expect(await days.closed).toBe(0);
+});
+
 test("--drain-timeout bounds how long SIGTERM waits for requests in flight", async () => {
   await using days = await apps({ drainTimeoutMs: 300 });
   await days.deploy("a", {});

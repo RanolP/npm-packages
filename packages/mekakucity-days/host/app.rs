@@ -35,7 +35,8 @@
 //!     running version, without reloading it, and in the deployments file.
 //!
 //! On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on open ones, lets
-//! the requests in flight finish and the apps' actors finish their running actions, then exits. With
+//! the requests in flight finish and the apps' actors finish their running actions, sends the rest of their
+//! responses to clients still reading them, then exits. With
 //! `drainTimeoutMs`, it exits after that long even if some have not finished; they are cut off as by a
 //! kill.
 //!
@@ -61,6 +62,7 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::graceful::GracefulShutdown;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1231,9 +1233,13 @@ fn bind(path: &str) -> std::io::Result<UnixListener> {
     UnixListener::bind(path)
 }
 
-/// Serves HTTP/1.1 or h2c on an accepted connection with `handler`.
-fn accept<S, A, F>(accepted: std::io::Result<(S, A)>, apps: &Shared, handler: fn(Shared, Request<Incoming>) -> F)
-where
+/// Serves HTTP/1.1 or h2c on an accepted connection with `handler`, until `connections` shuts it down.
+fn accept<S, A, F>(
+    accepted: std::io::Result<(S, A)>,
+    apps: &Shared,
+    connections: &GracefulShutdown,
+    handler: fn(Shared, Request<Incoming>) -> F,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     F: Future<Output = Result<Response<AppBody>, Infallible>> + Send + 'static,
 {
@@ -1245,11 +1251,12 @@ where
         }
     };
     let apps = apps.clone();
+    let watcher = connections.watcher();
     tokio::spawn(async move {
         let service = hyper::service::service_fn(move |request| handler(apps.clone(), request));
         let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
         // A client that hangs up mid-request ends its connection with an error; that is not days's.
-        let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+        let _ = watcher.watch(builder.serve_connection(TokioIo::new(stream), service)).await;
     });
 }
 
@@ -1380,10 +1387,11 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let admin_listener = bind(admin_path)?;
     std::fs::set_permissions(admin_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let connections = GracefulShutdown::new();
     loop {
         tokio::select! {
-            accepted = app_listener.accept() => accept(accepted.inspect(|(stream, _)| { let _ = stream.set_nodelay(true); }), &apps, handle),
-            accepted = admin_listener.accept() => accept(accepted, &apps, admin),
+            accepted = app_listener.accept() => accept(accepted.inspect(|(stream, _)| { let _ = stream.set_nodelay(true); }), &apps, &connections, handle),
+            accepted = admin_listener.accept() => accept(accepted, &apps, &connections, admin),
             Some((app, generation, unstarted)) = stops.recv() => replace_stopped(&apps, app, generation, unstarted),
             _ = terminate.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
@@ -1398,8 +1406,12 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         apps.live.clear();
         apps.loading.clear();
     }
-    // Connections keep running on this runtime meanwhile, so responses still stream to their clients.
-    let drained = async { while finished.recv().await.is_some() {} };
+    // Connections keep running on this runtime meanwhile, and answer 503 to new requests. Once the apps are done,
+    // each connection sends the rest of the responses they gave it, then closes, before days exits.
+    let drained = async {
+        while finished.recv().await.is_some() {}
+        connections.shutdown().await;
+    };
     match drain_timeout {
         None => drained.await,
         Some(limit) => {
