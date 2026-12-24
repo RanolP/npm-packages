@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { DaysRuntime } from "../src/index.js";
 import { SqliteStore } from "../src/sqlite.js";
 import { Ledger, SelfSender } from "./conformance/actors.js";
@@ -63,25 +63,24 @@ test("an idempotency key kept before a restart answers after it, without running
 test("a timer stored before a restart runs after it, once", async () => {
   const file = join(mkdtempSync(join(tmpdir(), "days-sqlite-")), "state.db");
 
+  // The timer is due long after the first runtime stops, however slow the machine.
+  const due = Date.now() + 2_000;
   {
     await using runtime = await start(file);
     // Detached messages go out when the root that sent them returns.
-    await runtime.run(async () => (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).ringLate());
-    await settle(50);
-    await runtime.run(async () => {
-      const sender = await Actor.ofNamed(SelfSender, "s").orThrow();
-      // "early" ran in this runtime; the timer for "late" is still pending when it stops.
-      expect((await sender.read()).order).toEqual(["early"]);
-    });
+    await runtime.run(async () => (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).ringLate(2_000));
+    // "early" ran in this runtime; the timer for "late" is still pending when it stops.
+    await vi.waitFor(() => runtime.run(async () => {
+      expect((await (await Actor.ofNamed(SelfSender, "s").orThrow()).read()).order).toEqual(["early"]);
+    }), { timeout: 1_500, interval: 25 });
   }
+  expect(Date.now()).toBeLessThan(due);
 
   {
     await using runtime = await start(file);
-    await settle(400);
-    await runtime.run(async () => {
-      const sender = await Actor.ofNamed(SelfSender, "s").orThrow();
-      expect((await sender.read()).order).toEqual(["early", "late"]);
-    });
+    await vi.waitFor(() => runtime.run(async () => {
+      expect((await (await Actor.ofNamed(SelfSender, "s").orThrow()).read()).order).toEqual(["early", "late"]);
+    }), { timeout: 10_000, interval: 25 });
   }
 
   await using runtime = await start(file);
@@ -90,7 +89,7 @@ test("a timer stored before a restart runs after it, once", async () => {
     const sender = await Actor.ofNamed(SelfSender, "s").orThrow();
     expect((await sender.read()).order).toEqual(["early", "late"]);
   });
-});
+}, 20_000);
 
 test("messages a committed action sent survive a stop before their root ends", async () => {
   const file = join(mkdtempSync(join(tmpdir(), "days-sqlite-")), "state.db");

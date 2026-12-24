@@ -1,5 +1,5 @@
 import { ActorRuntime, ActorScheduleError } from "@mekakucity/actors";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { test } from "./days.js";
 import { SelfSender } from "./actors.js";
 
@@ -31,11 +31,12 @@ test("runs a timer due in the past promptly, then clears its field", async () =>
 
 test("runs a timer at its time, after messages sent with it", async () => {
   const ref = await rt().spawn(SelfSender, {}, "s4");
-  await ref.ringLate();
-  await settle(80);
-  expect((await ref.read()).order).toEqual(["early"]);
-  await settle(300);
-  expect((await ref.read()).order).toEqual(["early", "late"]);
+  // Due long after "early" runs, however slow the machine.
+  const due = Date.now() + 1_000;
+  await ref.ringLate(1_000);
+  await vi.waitFor(async () => expect((await ref.read()).order).toEqual(["early"]), { timeout: 800, interval: 25 });
+  expect(Date.now()).toBeLessThan(due);
+  await vi.waitFor(async () => expect((await ref.read()).order).toEqual(["early", "late"]), { timeout: 5_000, interval: 25 });
 });
 
 test("retries a timer whose action failed and shows the attempt", async () => {

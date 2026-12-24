@@ -238,9 +238,9 @@ export class SelfSender extends Actor<SelfSender, {}> {
   @action async sendThenFail() { this.asRef.increment.runDetached(1); throw new Error("rollback"); }
   @state accessor ring: Timer<SelfSender> | null = null;
   @action async ringPast() { this.ring = this.asRef.increment.schedule({ at: new Date(0) }, 1); }
-  /** Records "early" now, and "late" from a timer 150 ms later. */
-  @action async ringLate() {
-    this.ring = this.asRef.record.schedule({ after: { ms: 150 } }, "late");
+  /** Records "early" now, and "late" from a timer `ms` later. */
+  @action async ringLate(ms = 150) {
+    this.ring = this.asRef.record.schedule({ after: { ms } }, "late");
     this.asRef.record.runDetached("early");
   }
   @action async sendBoth() {
