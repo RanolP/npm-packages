@@ -408,6 +408,9 @@ async fn run_actor(
                 }
                 match guard.exceeded() {
                     Some(reason) => {
+                        // Closed before the answer goes out: the runtime loads the actor again as soon as it reads
+                        // it, and the dispatcher must send that to a fresh isolate, not to this one.
+                        commands.close();
                         let _ = output.send(lost(&line, &reason, true));
                         break;
                     }
