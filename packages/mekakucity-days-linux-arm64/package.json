@@ -1,6 +1,6 @@
 {
   "name": "@mekakucity/days-linux-arm64",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "description": "days host binary for linux-arm64",
   "license": "MIT",
   "repository": {
