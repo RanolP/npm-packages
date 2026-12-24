@@ -571,6 +571,7 @@ impl Actors {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    Limits::count_external_memory();
     let bundle = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--bundle", path] => path.to_owned(),
         ["--snapshot", bundle, out] => return write_snapshot(bundle, out),

@@ -510,6 +510,16 @@ test("an app isolate that goes over its heap limit is replaced, and the other ap
   expect((await days.request("b", "/hello?id=2")).body).toBe("hello, beta from 2");
 }, 20000);
 
+test("heapMb holds an isolate's ArrayBuffers too, which live outside its V8 heap", async () => {
+  await using days = await apps();
+  await days.deploy("a", { NAME: "alpha" }, fixture, undefined, { heapMb: 64 });
+  expect((await days.request("a", "/buffers?mb=40&count=2&keep=1")).status).toBe(500);
+  expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1");
+  // Buffers nothing holds are collected, and their memory is the isolate's to use again.
+  expect(JSON.parse((await days.request("a", "/buffers?mb=16&count=50")).body)).toEqual({ allocated: 50 });
+  expect(JSON.parse((await days.request("a", "/buffers?mb=40&count=1&keep=1")).body)).toEqual({ allocated: 1 });
+}, 20000);
+
 test("an app isolate whose JavaScript runs too long without awaiting is replaced", async () => {
   await using days = await apps();
   await days.deploy("a", { NAME: "alpha" }, fixture, undefined, { blockMs: 200 });

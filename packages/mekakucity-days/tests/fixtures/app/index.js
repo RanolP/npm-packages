@@ -49,6 +49,18 @@ export default {
         const kept = [];
         for (;;) kept.push(new Array(100000).fill(Math.random()));
       }
+      if (path === "/buffers") {
+        // Allocates `count` ArrayBuffers of `mb` MiB each, keeping them all with `keep=1`.
+        const mb = Number(url.searchParams.get("mb"));
+        const count = Number(url.searchParams.get("count"));
+        const kept = [];
+        for (let i = 0; i < count; i++) {
+          const buffer = new ArrayBuffer(mb << 20);
+          new Uint8Array(buffer).fill(1);
+          if (url.searchParams.get("keep") === "1") kept.push(buffer);
+        }
+        return Response.json({ allocated: count });
+      }
       if (path === "/spin") {
         const end = Date.now() + Number(url.searchParams.get("ms"));
         while (Date.now() < end);
