@@ -84,6 +84,11 @@ export interface StoreWrite {
  * only writer and calls it synchronously, so a write is atomic as long as the store applies it whole.
  */
 export interface DaysStore {
+  /**
+   * A random id the store took when it was made, and keeps for its life. The idempotency keys of its runs' requests
+   * include it, so runs of two stores never send the same key. A fork takes a new one.
+   */
+  readonly identity: string;
   actor(id: string): StoredActor | undefined;
   /** The id bound to `key` among the actors of `type`. */
   named(type: string, key: string): string | undefined;
@@ -141,6 +146,7 @@ export class MemoryStore implements DaysStore {
   #remembered: Map<string, IdempotentRecord>;
   #nextId: number;
   #nextSequence: number;
+  readonly identity = crypto.randomUUID();
 
   constructor() {
     this.#timers = new Map();

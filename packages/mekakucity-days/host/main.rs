@@ -39,7 +39,7 @@ type Output = mpsc::UnboundedSender<String>;
 
 /// How the actor isolates of a bundle are kept: a deploy's `actors`. An app's actors default to 4 isolates loaded
 /// ahead of use, an isolate stopped once its actor sat idle for 5 minutes, and at most 128 actor isolates.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Isolates {
     /// Isolates loaded with the bundle and waiting for an actor.
@@ -51,6 +51,22 @@ pub struct Isolates {
     /// The most actors with an isolate at once; the one used longest ago gives its isolate up. `null` for no limit.
     #[serde(default = "default_max_isolates")]
     pub max_isolates: Option<usize>,
+    /// How the fetch calls of delivery and timer runs retry, as `@mekakucity/days`' `FetchRetry` takes it; the
+    /// app's actor core gets it as `__daysApp.actors.fetchRetry`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_retry: Option<FetchRetry>,
+}
+
+/// A deploy's `actors.fetchRetry`. Unset fields take the defaults of `@mekakucity/days`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FetchRetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statuses: Option<Vec<u16>>,
 }
 
 fn default_pool() -> usize {
@@ -67,17 +83,21 @@ fn default_max_isolates() -> Option<usize> {
 
 impl Default for Isolates {
     fn default() -> Self {
-        Isolates { pool: default_pool(), idle_ms: default_idle_ms(), max_isolates: default_max_isolates() }
+        Isolates { pool: default_pool(), idle_ms: default_idle_ms(), max_isolates: default_max_isolates(), fetch_retry: None }
     }
 }
 
 impl Isolates {
     /// For tests: an actor keeps its isolate until the runtime forgets it.
-    const KEPT: Isolates = Isolates { pool: 4, idle_ms: None, max_isolates: None };
+    const KEPT: Isolates = Isolates { pool: 4, idle_ms: None, max_isolates: None, fetch_retry: None };
 
     pub fn check(&self) -> Result<(), String> {
         if self.idle_ms == Some(0) || self.max_isolates == Some(0) {
             return Err("idleMs and maxIsolates must be above 0".to_owned());
+        }
+        let statuses = self.fetch_retry.as_ref().and_then(|retry| retry.statuses.as_deref()).unwrap_or_default();
+        if let Some(status) = statuses.iter().find(|status| !(400..=599).contains(*status)) {
+            return Err(format!("fetchRetry.statuses must be error statuses, 400 to 599, not {status}"));
         }
         Ok(())
     }
@@ -130,9 +150,11 @@ impl Boot {
         Ok(Boot { vars, assets: None, identity: Identity::new(&[]).expect("no outbound rules"), telemetry: None })
     }
 
-    pub fn script(&self, has_actors: bool) -> String {
+    /// Boots an app isolate, with `actors` when its deploy runs actors, or an actor isolate.
+    pub fn script(&self, actors: Option<&Isolates>) -> String {
         let assets = json!(self.assets.as_ref().map(|assets| assets.to_string_lossy()));
-        format!("globalThis.__daysApp.boot({}, {assets}, {has_actors})", self.vars)
+        let actors = json!(actors.map(|actors| json!({ "fetchRetry": actors.fetch_retry })));
+        format!("globalThis.__daysApp.boot({}, {assets}, {actors})", self.vars)
     }
 }
 
@@ -193,7 +215,7 @@ fn load(start: &Start, link: Link, boot: &Boot, limits: Limits) -> Result<Loaded
     }
     let guard = Guard::new(&mut runtime, limits);
     let evaluated = guard.run(|| -> Result<(), Box<dyn Error>> {
-        runtime.execute_script("<days:boot>", boot.script(false))?;
+        runtime.execute_script("<days:boot>", boot.script(None))?;
         if let Start::Source(bundle) = start {
             runtime.execute_script("<days:bundle>", bundle.to_string())?;
         }
@@ -386,6 +408,9 @@ async fn run_actor(
                 }
                 match guard.exceeded() {
                     Some(reason) => {
+                        // Closed before the answer goes out: the runtime loads the actor again as soon as it reads
+                        // it, and the dispatcher must send that to a fresh isolate, not to this one.
+                        commands.close();
                         let _ = output.send(lost(&line, &reason, true));
                         break;
                     }

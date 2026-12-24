@@ -176,6 +176,34 @@ export const timerSuite = (factory: () => ActorRuntime, hooks?: ActorRuntimeConf
     });
   });
 
+  it("clears a timer whose action fails with a NonRetryableError instead of retrying it", async (runtime) => {
+    let runs = 0;
+    const ran = deferred<void>();
+    @actor("verify/timers/Doomed")
+    class Doomed extends Actor<Doomed, {}> {
+      @state accessor ring: Timer<this> | null = null;
+      @action async arm() { this.ring = this.asRef.receive.schedule({ after: { ms: 0 } }); }
+      @action async receive() {
+        runs += 1;
+        ran.resolve();
+        throw Object.assign(new Error("cannot succeed"), { name: "NonRetryableError" });
+      }
+    }
+
+    const ref = await runtime.run(async () => {
+      const ref = await Actor.ofNamed(Doomed, "doomed").orSpawn(() => ({}));
+      await ref.arm();
+      return ref;
+    });
+    await completesBeforeTimeout(ran.promise);
+    await sleep(20);
+    await runtime.run(async () => {
+      await Actor.refreshValues(ref);
+      expect(ref.ring).toBeNull();
+    });
+    expect(runs).toBe(1);
+  });
+
   it("rejects an action that made a timer without storing it in a top-level state field", async (runtime) => {
     @actor("verify/timers/Forgotten")
     class Forgotten extends Actor<Forgotten, {}> {

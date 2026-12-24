@@ -23,6 +23,12 @@ export class Ledger extends Actor<Ledger, { start: number }> {
     this.reminder = this.asRef.add.schedule({ after: { ms: 60_000 } }, amount);
   }
 
+  /** Adds `amount` in a detached delivery. */
+  @action
+  async addDetached(amount: number): Promise<void> {
+    this.asRef.add.runDetached(amount);
+  }
+
   @action
   async summary(): Promise<{ total: number; tags: string[] }> {
     return { total: this.total, tags: ["ledger"] };

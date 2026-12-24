@@ -48,3 +48,10 @@ test("an actor's result crosses the codec as a copy", () => days().run(async () 
   first.tags.push("changed");
   expect(await (await ledger()).summary()).toEqual({ total: 100, tags: ["ledger"] });
 }));
+
+test("a detached delivery runs its action once, with the test's module state", async () => {
+  vi.mocked(rate).mockClear();
+  await days().run(async () => (await ledger()).addDetached(3));
+  await vi.waitFor(() => days().run(async () => expect((await (await ledger()).summary()).total).toBe(103)));
+  expect(rate).toHaveBeenCalledTimes(1);
+});

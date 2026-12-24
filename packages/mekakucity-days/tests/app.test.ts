@@ -71,8 +71,8 @@ const apps = async (options: { deployments?: string; drainTimeoutMs?: number; te
   return {
     listen,
     admin,
-    deploy: (app: string, env: Record<string, string>, appDir = fixture, state?: string, limits?: object) =>
-      call(admin, "PUT", `/apps/${app}`, JSON.stringify({ dir: appDir, env, state, limits })),
+    deploy: (app: string, env: Record<string, string>, appDir = fixture, state?: string, limits?: object, actors?: object) =>
+      call(admin, "PUT", `/apps/${app}`, JSON.stringify({ dir: appDir, env, state, limits, actors })),
     remove: (app: string) => call(admin, "DELETE", `/apps/${app}`),
     request: (app: string, path: string, { method = "GET", body }: { method?: string; body?: string } = {}) =>
       call(listen, method, `/apps/${app}${path}`, body),
@@ -335,7 +335,7 @@ const actorApp = async () => {
     external: ["node:*", "cloudflare:workers"],
     logLevel: "silent",
   });
-  await bundleActors([source("./fixtures/counter.ts"), source("./conformance/actors.ts")], join(dir, "actors.js"));
+  await bundleActors([source("./fixtures/counter.ts"), source("./conformance/actors.ts"), source("./fixtures/effects.ts")], join(dir, "actors.js"));
   return { dir, state: join(dir, "state.db") };
 };
 
@@ -358,6 +358,30 @@ test("an app's actors keep their state across a redeploy and a restart", async (
   await using days = await apps();
   await days.deploy("a", {}, app.dir, app.state);
   expect(await value(days.request("a", "/add?by=1"))).toBe(6);
+}, 20000);
+
+test("a deploy's actors.fetchRetry sets which statuses its actors' runs retry", async () => {
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    requests += 1;
+    if (requests === 1) response.writeHead(503, { "retry-after": "0" });
+    response.end(JSON.stringify({ request: requests }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const to = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  try {
+    const app = await actorApp();
+    await using days = await apps();
+    expect(await days.deploy("a", {}, app.dir, app.state, undefined, { fetchRetry: { statuses: [200] } })).toMatchObject({
+      status: 400, body: expect.stringContaining("fetchRetry.statuses must be error statuses"),
+    });
+    expect((await days.deploy("a", {}, app.dir, app.state, undefined, { fetchRetry: { statuses: [503] } })).status).toBe(200);
+    await value(days.request("a", `/post?to=${encodeURIComponent(to)}`));
+    await vi.waitFor(async () => expect(await value(days.request("a", "/seen"))).toMatchObject([{ answer: { request: 2 } }]));
+    expect(requests).toBe(2);
+  } finally {
+    server.close();
+  }
 }, 20000);
 
 test("an app's idempotent actor call answers a repeated key, across a restart too", async () => {

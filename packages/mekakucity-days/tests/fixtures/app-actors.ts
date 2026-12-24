@@ -3,6 +3,7 @@ import { Actor } from "@mekakucity/actors";
 import { appActorRuntime } from "../../src/app.js";
 import { Ledger, SelfSender } from "../conformance/actors.js";
 import { Counter } from "./counter.js";
+import { Caller } from "./effects.js";
 
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
 
@@ -50,6 +51,14 @@ export default {
           return json(null);
         case "order":
           return json((await (await Actor.ofNamed(SelfSender, "s").orSpawn(() => ({}))).read()).order);
+        case "post": {
+          // A delivery that posts to `to`, so its fetch is journaled.
+          const caller = await Actor.ofNamed(Caller, "caller").orSpawn(() => ({}));
+          caller.postThenWait.runDetached(url.searchParams.get("to")!, 0);
+          return json(null);
+        }
+        case "seen":
+          return json(await (await Actor.ofNamed(Caller, "caller").orSpawn(() => ({}))).read());
         default:
           return new Response("Not Found", { status: 404 });
       }

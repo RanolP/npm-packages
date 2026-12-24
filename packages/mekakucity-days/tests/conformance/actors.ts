@@ -252,6 +252,11 @@ export class SelfSender extends Actor<SelfSender, {}> {
     if (this.ring!.attempt === 0) throw new Error("first run fails");
     this.order = [...this.order, `attempt ${this.ring!.attempt}`];
   }
+  @action async ringFatal() { this.ring = this.asRef.fatal.schedule({ after: { ms: 0 } }); }
+  @action async fatal() {
+    this.count += 1;
+    throw Object.assign(new Error("cannot succeed"), { name: "NonRetryableError" });
+  }
   @action async forget() { this.asRef.increment.schedule({ after: { ms: 0 } }, 1); }
   @action async makeTimer(options: unknown) {
     try {

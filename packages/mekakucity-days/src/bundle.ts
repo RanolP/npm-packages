@@ -84,9 +84,13 @@ const buildBundle = async (entries: readonly string[], context?: BundledContext)
     ...(context
       ? [`globalThis.__daysContext = { ...${JSON.stringify(context)}, provider: m${modules.length - 1}[${JSON.stringify(context.export)}] };`]
       : []),
+    "m0.evaluated();",
   ].join("\n");
+  // The clock and random values the modules see while they evaluate: fixed per bundle, as a snapshot of it fixes them.
+  const evaluation = { seed: randomUUID(), now: Date.now() };
   const result = await build({
     stdin: { contents, resolveDir: process.cwd(), sourcefile: "<days-actors>", loader: "js" },
+    banner: { js: `globalThis.__daysEvaluation = ${JSON.stringify(evaluation)};` },
     absWorkingDir: process.cwd(),
     bundle: true,
     format: "iife",

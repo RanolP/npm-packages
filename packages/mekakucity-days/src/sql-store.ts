@@ -22,6 +22,8 @@ const unpack = (text: string): unknown => decode(JSON.parse(text) as Encoded, er
 const schema = `
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
   INSERT OR IGNORE INTO meta (key, value) VALUES ('next_id', 1);
+  CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL) STRICT;
+  INSERT INTO identity (id) SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM identity);
   CREATE TABLE IF NOT EXISTS actors (id TEXT PRIMARY KEY, type TEXT NOT NULL, input TEXT NOT NULL, version INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS fields (
     actor TEXT NOT NULL REFERENCES actors (id), key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (actor, key)
@@ -74,10 +76,12 @@ export class SqlStore implements DaysStore {
   #pending: readonly Delivery[] | undefined;
   #timers: readonly StoredTimer[] | undefined;
   #closed = false;
+  readonly identity: string;
 
   constructor(db: SqlDatabase) {
     this.#db = db;
     db.exec(schema);
+    this.identity = (db.prepare("SELECT id FROM identity").get() as { id: string }).id;
   }
 
   actor(id: string): StoredActor | undefined {

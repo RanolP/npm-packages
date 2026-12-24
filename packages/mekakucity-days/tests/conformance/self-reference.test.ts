@@ -47,6 +47,15 @@ test("retries a timer whose action failed and shows the attempt", async () => {
   expect(ring).toBeNull();
 });
 
+test("clears a timer whose action failed with a NonRetryableError instead of retrying it", async () => {
+  const ref = await rt().spawn(SelfSender, {}, "s9");
+  await ref.ringFatal();
+  await settle(300);
+  const { count, ring } = await ref.read();
+  expect(count).toBe(0);
+  expect(ring).toBeNull();
+});
+
 test("rejects an action that made a timer without storing it", async () => {
   const ref = await rt().spawn(SelfSender, {}, "s8");
   await expect(ref.forget()).rejects.toThrow("did not store it");

@@ -3,7 +3,7 @@ import { ActorRuntimeError, type ActorContextProvider, type ActorRuntime } from 
 import { DaysCore } from "./core.js";
 import { CoreRuntime } from "./core-runtime.js";
 import { HostLink } from "./link.js";
-import type { DoneLine, RequestLine } from "./protocol.js";
+import type { DoneLine, FetchRetry, RequestLine } from "./protocol.js";
 import { SqlStore, type SqlDatabase } from "./sql-store.js";
 
 type SqlParam = string | number | null;
@@ -19,6 +19,8 @@ interface HostActors {
   /** The next line from the actor isolates, or `null` once they are closed. */
   receive(): Promise<string | null>;
   closeActors(): void;
+  /** The deploy's `actors.fetchRetry`. */
+  readonly fetchRetry?: FetchRetry;
 }
 
 const host = (): HostActors => {
@@ -56,7 +58,7 @@ const start = (): Promise<DaysCore> => started ??= (async () => {
       forget: (ids) => link.forget(ids),
       close: async () => actors.closeActors(),
     };
-  }, new SqlStore(database(actors)));
+  }, new SqlStore(database(actors)), { ...(actors.fetchRetry ? { fetchRetry: actors.fetchRetry } : {}) });
 })();
 
 /** Lets running actions finish, then closes the actor isolates and the state file. The host calls it last. */

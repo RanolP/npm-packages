@@ -4,6 +4,7 @@ import { DaysCore, type ActorIsolates } from "./core.js";
 import { CoreRuntime } from "./core-runtime.js";
 import { actorsHere } from "./here.js";
 import type { HostRequestHandler } from "./link.js";
+import type { FetchRetry } from "./protocol.js";
 import { MemoryStore, type DaysStore } from "./store.js";
 
 export interface DaysRuntimeOptions {
@@ -15,6 +16,15 @@ export interface DaysRuntimeOptions {
   readonly context?: DaysContextOptions;
   /** The actors' `process.env` and `cloudflare:workers` `env`, as a deploy's `env` gives an app's actors. None by default. */
   readonly env?: Readonly<Record<string, string>>;
+  /** How the fetch calls of delivery and timer runs retry a failure that may pass. */
+  readonly fetchRetry?: FetchRetry;
+  /**
+   * Runs each top-level action of a delivery or timer run again, in a fresh isolate, on what it recorded, and
+   * throws from `drop()` and disposal how a rerun differed: what a restart would replay differently. For tests;
+   * `useDays` turns it on. `DaysRuntime.here()` has none: its actors share module state with the test file, so a
+   * rerun would not start where the first run did, and the test would see it.
+   */
+  readonly replayCheck?: boolean;
   /**
    * Where committed actors and queued detached messages live; defaults to a {@link MemoryStore}. The runtime
    * closes it when disposed. Pass a `SqliteStore` to keep them across restarts.
@@ -40,8 +50,9 @@ export const inDaysIsolate = (): boolean => typeof (globalThis as { __daysApp?: 
 export class DaysRuntime extends CoreRuntime implements AsyncDisposable {
   private constructor(
     connect: (onRequest: HostRequestHandler) => ActorIsolates, provider: ActorContextProvider | undefined, store: DaysStore,
+    options: Pick<DaysRuntimeOptions, "fetchRetry" | "replayCheck"> = {},
   ) {
-    super(new DaysCore(connect, store), provider);
+    super(new DaysCore(connect, store, options), provider);
   }
 
   static async start(options: DaysRuntimeOptions): Promise<DaysRuntime> {
@@ -52,7 +63,10 @@ export class DaysRuntime extends CoreRuntime implements AsyncDisposable {
     ]);
     const binary = options.binary ?? daysBinary();
     const bundle = await cachedBundle(options.entries, binary, context && { module: context.module, export: context.export });
-    return new DaysRuntime((onRequest) => new DaysHost(binary, bundle, onRequest, options.env), context?.provider, options.store ?? new MemoryStore());
+    return new DaysRuntime(
+      (onRequest) => new DaysHost(binary, bundle, onRequest, options.env), context?.provider, options.store ?? new MemoryStore(),
+      { ...(options.fetchRetry ? { fetchRetry: options.fetchRetry } : {}), ...(options.replayCheck ? { replayCheck: true } : {}) },
+    );
   }
 
   /**
