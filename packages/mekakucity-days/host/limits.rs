@@ -1,4 +1,4 @@
-//! Limits on an isolate of an app: the size of its V8 heap, how much CPU time its JavaScript may use without
+//! Limits on an isolate of an app: how much memory it may use, how much CPU time its JavaScript may use without
 //! returning to the event loop, and how long one actor action may take. An isolate that goes over one is terminated; what
 //! replaces it is up to its owner.
 
@@ -13,7 +13,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
-    /// The most V8 heap the isolate may use, in MiB.
+    /// The most memory the isolate may use, in MiB: its V8 heap, and the memory of its ArrayBuffers and
+    /// WebAssembly memories, which lives outside the heap.
     #[serde(default = "workers_heap_mb")]
     pub heap_mb: Option<u64>,
     /// The longest the isolate's JavaScript may run at once without awaiting, in milliseconds of its thread's CPU
@@ -52,6 +53,13 @@ impl Limits {
             return Err("A limit must be above 0".to_owned());
         }
         Ok(())
+    }
+
+    /// Makes `heapMb` hold what an isolate keeps outside its V8 heap too, such as the memory of its ArrayBuffers:
+    /// V8 then collects garbage as their sum nears the limit, and calls the near-heap-limit callback once it reaches
+    /// it. The flags hold every isolate of the process, so this runs before the first one is made.
+    pub fn count_external_memory() {
+        v8::V8::set_flags_from_string("--enforce-global-heap-limit --maximum-global-heap-limit-factor=1");
     }
 
     /// The create params of an isolate under these limits.
@@ -184,7 +192,7 @@ impl Guard {
         if let Some(mb) = limits.heap_mb {
             let near = watch.clone();
             runtime.add_near_heap_limit_callback(move |current, _initial| {
-                near.kill(format!("its heap went over {mb} MiB"));
+                near.kill(format!("its memory went over {mb} MiB"));
                 // Room to unwind the termination; the isolate is dropped right after.
                 current + current / 2
             });

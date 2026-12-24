@@ -258,7 +258,7 @@ fn op_app_actors_close(state: &mut OpState) -> Result<(), JsErrorBox> {
 }
 
 /// The in-memory SQLite databases of `node:sqlite`. The host puts one in the state of an app isolate without a heap
-/// limit, since their memory is outside the V8 heap that the limit counts; build.rs never opens one.
+/// limit, since the limit does not count their memory; build.rs never opens one.
 pub trait MemorySqlite {
     /// Opens an empty database and answers its id.
     fn open(&self, foreign_keys: bool, double_quoted_strings: bool) -> Result<u32, String>;
