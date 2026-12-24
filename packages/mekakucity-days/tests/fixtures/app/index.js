@@ -49,6 +49,7 @@ export default {
         const kept = [];
         for (;;) kept.push(new Array(100000).fill(Math.random()));
       }
+      if (path === "/big") return new Response("x".repeat(Number(url.searchParams.get("mb")) << 20));
       if (path === "/buffers") {
         // Allocates `count` ArrayBuffers of `mb` MiB each, keeping them all with `keep=1`.
         const mb = Number(url.searchParams.get("mb"));
