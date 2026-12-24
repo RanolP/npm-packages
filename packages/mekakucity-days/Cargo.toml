@@ -17,6 +17,7 @@ deno_crypto = "=0.274.0"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "=0.1.22", features = ["server-auto", "tokio"] }
+libc = "=0.2.191"
 reqwest = { version = "=0.13.5", default-features = false, features = ["http2", "rustls"] }
 rusqlite = { version = "=0.44.0", features = ["bundled", "serialize"] }
 serde = { version = "=1.0.230", features = ["derive"] }

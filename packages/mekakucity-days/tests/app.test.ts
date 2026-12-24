@@ -520,6 +520,12 @@ test("an app isolate whose JavaScript runs too long without awaiting is replaced
   expect((await days.request("a", "/hello?id=1")).body).toBe("hello, alpha from 1");
 }, 20000);
 
+test("blockMs counts the CPU time JavaScript uses, not the time it waits without awaiting", async () => {
+  await using days = await apps();
+  await days.deploy("a", { NAME: "alpha" }, fixture, undefined, { blockMs: 200 });
+  expect(await days.request("a", "/wait?ms=600")).toMatchObject({ status: 200, body: "waited" });
+});
+
 test("an actor whose isolate goes over its limits fails that action and starts again from its last commit", async () => {
   const app = await actorApp();
   await using days = await apps();

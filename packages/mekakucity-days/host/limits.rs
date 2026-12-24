@@ -1,12 +1,12 @@
-//! Limits on an isolate of an app: the size of its V8 heap, how long its JavaScript may run without returning to
-//! the event loop, and how long one actor action may take. An isolate that goes over one is terminated; what
+//! Limits on an isolate of an app: the size of its V8 heap, how much CPU time its JavaScript may use without
+//! returning to the event loop, and how long one actor action may take. An isolate that goes over one is terminated; what
 //! replaces it is up to its owner.
 
 use deno_core::{JsRuntime, v8};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A deploy's `limits`. A limit it leaves out is the Workers one: 128 MiB of memory per isolate, and 30 s, the
 /// default CPU time per request, of JavaScript at once. An actor action may take an hour. `null` turns a limit off.
@@ -16,7 +16,8 @@ pub struct Limits {
     /// The most V8 heap the isolate may use, in MiB.
     #[serde(default = "workers_heap_mb")]
     pub heap_mb: Option<u64>,
-    /// The longest the isolate's JavaScript may run at once without awaiting, in milliseconds.
+    /// The longest the isolate's JavaScript may run at once without awaiting, in milliseconds of its thread's CPU
+    /// time: time it waits, such as for the disk in a synchronous call, does not count.
     #[serde(default = "workers_block_ms")]
     pub block_ms: Option<u64>,
     /// The longest one actor action may take, awaiting included, in milliseconds.
@@ -59,7 +60,6 @@ impl Limits {
     }
 }
 
-static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 static WATCHED: LazyLock<Mutex<Vec<Weak<Watch>>>> = LazyLock::new(|| {
     std::thread::Builder::new()
         .name("days-watchdog".to_owned())
@@ -71,14 +71,67 @@ static WATCHED: LazyLock<Mutex<Vec<Weak<Watch>>>> = LazyLock::new(|| {
 /// How often the watchdog looks at the isolates it watches.
 const TICK: Duration = Duration::from_millis(5);
 
-fn now() -> u64 {
-    ORIGIN.elapsed().as_millis() as u64 + 1
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("days reads a thread's CPU time on Linux and macOS only");
+
+/// The CPU time one thread has used, which any thread may read. It counts what the thread computes, and none of
+/// the time it waits, such as for the disk.
+struct ThreadClock(
+    #[cfg(target_os = "linux")] libc::clockid_t,
+    #[cfg(target_os = "macos")] libc::mach_port_t,
+);
+
+impl ThreadClock {
+    /// The clock of the calling thread.
+    fn current() -> ThreadClock {
+        #[cfg(target_os = "linux")]
+        {
+            let mut clock = 0;
+            // SAFETY: `pthread_self` is the calling thread, and `clock` outlives the call.
+            let status = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+            assert_eq!(status, 0, "the CPU clock of the calling thread");
+            ThreadClock(clock)
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: `pthread_self` is the calling thread.
+        ThreadClock(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) })
+    }
+
+    /// The CPU time the thread used so far, in microseconds, or `None` once the thread ended.
+    fn micros(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `time` outlives the call; a clock of an ended thread fails instead of reading.
+            let status = unsafe { libc::clock_gettime(self.0, &mut time) };
+            (status == 0).then(|| time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1_000)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut info = std::mem::MaybeUninit::<libc::thread_basic_info>::zeroed();
+            let mut count = libc::THREAD_BASIC_INFO_COUNT;
+            // SAFETY: `info` holds `count` integers, which the call fills; a port of an ended thread fails.
+            let status = unsafe {
+                libc::thread_info(self.0, libc::THREAD_BASIC_INFO as libc::thread_flavor_t, info.as_mut_ptr().cast(), &mut count)
+            };
+            (status == libc::KERN_SUCCESS).then(|| {
+                // SAFETY: the call succeeded, so it filled `info`.
+                let info = unsafe { info.assume_init() };
+                let micros = |time: libc::time_value_t| time.seconds as u64 * 1_000_000 + time.microseconds as u64;
+                micros(info.user_time) + micros(info.system_time)
+            })
+        }
+    }
 }
 
 struct Watch {
     handle: v8::IsolateHandle,
+    /// The longest the isolate's JavaScript may run at once, in microseconds of its thread's CPU time.
     block: Option<u64>,
-    /// When the isolate's JavaScript started to run, from `now()`, or 0 while it waits.
+    /// The CPU clock of the isolate's thread, which runs all of its JavaScript.
+    clock: ThreadClock,
+    /// The thread's CPU time when the isolate's JavaScript started to run, in microseconds plus 1, or 0 while it
+    /// waits.
     busy_since: AtomicU64,
     exceeded: Mutex<Option<String>>,
 }
@@ -98,14 +151,14 @@ fn watchdog() {
             watched.retain(|watch| watch.strong_count() > 0);
             watched.iter().filter_map(Weak::upgrade).collect()
         };
-        let now = now();
         for watch in watched {
             let since = watch.busy_since.load(Ordering::Relaxed);
             if let Some(block) = watch.block
                 && since != 0
-                && now - since > block
+                && let Some(now) = watch.clock.micros()
+                && now + 1 - since > block
             {
-                watch.kill(format!("its JavaScript ran for over {block} ms without awaiting"));
+                watch.kill(format!("its JavaScript ran for over {} ms without awaiting", block / 1_000));
             }
         }
     }
@@ -122,7 +175,9 @@ impl Guard {
     pub fn new(runtime: &mut JsRuntime, limits: Limits) -> Guard {
         let watch = Arc::new(Watch {
             handle: runtime.v8_isolate().thread_safe_handle(),
-            block: limits.block_ms,
+            block: limits.block_ms.map(|ms| ms * 1_000),
+            // The runtime is not `Send`: the thread that makes it runs all of its JavaScript.
+            clock: ThreadClock::current(),
             busy_since: AtomicU64::new(0),
             exceeded: Mutex::default(),
         });
@@ -152,7 +207,8 @@ impl Guard {
 
     /// Runs `work`, which runs JavaScript, as running.
     pub fn run<R>(&self, work: impl FnOnce() -> R) -> R {
-        let entered = self.watch.busy_since.compare_exchange(0, now(), Ordering::Relaxed, Ordering::Relaxed).is_ok();
+        let now = self.watch.clock.micros().expect("the CPU clock of the running thread") + 1;
+        let entered = self.watch.busy_since.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok();
         let result = work();
         if entered {
             self.watch.busy_since.store(0, Ordering::Relaxed);

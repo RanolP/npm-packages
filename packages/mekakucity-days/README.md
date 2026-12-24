@@ -169,7 +169,7 @@ The admin socket, readable only by its owner, manages apps:
   - A version that stops again within a minute of the last stop starts after a delay: 1 s, doubling with each further stop up to 60 s. Requests meanwhile get 503 with `Retry-After`.
   - An actor isolate that goes over is dropped and its running action fails with `ActorRuntimeError`. The actor starts again in a fresh isolate from its last commit.
   - An actor action that awaits a promise nothing left in its isolate can settle, such as `new Promise(() => {})`, fails at once the same way. One that awaits a timer, a fetch or another actor that never answers fails at `actionMs`.
-  - `blockMs` bounds one run of JavaScript, not a request's total CPU time as on Workers: a handler that awaits between steps can run longer. `heapMb` counts the V8 heap, not WebAssembly memory.
+  - `blockMs` bounds the CPU time of one run of JavaScript, not a request's total CPU time as on Workers: a handler that awaits between steps can run longer, and time a run waits, such as for the disk in a synchronous call, does not count. `heapMb` counts the V8 heap, not WebAssembly memory.
 
 On SIGTERM or Ctrl-C, days stops accepting connections and answers 503 to new requests on connections already open. It lets the requests in flight finish and the apps' actors finish their running actions, then exits. A response that never ends holds the exit until the supervisor kills days, as `docker stop` does after its timeout; `drainTimeoutMs` makes days exit after that long instead, cutting off what is still running. Committed actor state stays, and an action that did not finish runs again after the next start.
 
