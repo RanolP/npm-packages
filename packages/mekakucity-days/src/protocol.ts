@@ -85,9 +85,16 @@ export interface InvokeBody {
 export interface FetchRetry {
   /** Retries after this many failures at most. 3 by default; 0 turns retries off. */
   readonly retries?: number;
-  /** Retries a request that got no response, such as a refused or reset connection. On by default. */
+  /**
+   * Retries a request that got no response, such as a refused or reset connection, when sending it again is safe:
+   * its method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`), or the app set its own
+   * `idempotency-key`, which says its server acts on the request once. On by default.
+   */
   readonly network?: boolean;
-  /** Response statuses to retry, such as 429 and 503. None by default: a server may have acted on the request. */
+  /**
+   * Response statuses to retry, such as 429 and 503, for any method. None by default: a server may have acted on
+   * the request.
+   */
   readonly statuses?: readonly number[];
 }
 
@@ -114,7 +121,12 @@ export type EffectRecord =
   | { readonly kind: "values"; readonly values: readonly NondetValue[] }
   | { readonly kind: "fetch"; readonly call: number; readonly fingerprint: string; readonly response: RecordedResponse }
   /** A `setTimeout` of the action firing, by its position among the action's `setTimeout` calls, and its delay. */
-  | { readonly kind: "timer"; readonly call: number; readonly ms: number };
+  | { readonly kind: "timer"; readonly call: number; readonly ms: number }
+  /**
+   * A rerun asking for something the run before it did not: it had made `fetches` fetch and `timers` `setTimeout`
+   * calls and read back `values` values. The records after it replace what the earlier run recorded past there.
+   */
+  | { readonly kind: "diverge"; readonly fetches: number; readonly timers: number; readonly values: number };
 
 /** A span, as a trace context: what work under it records as its parent. */
 export interface TraceContext {

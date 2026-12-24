@@ -60,8 +60,11 @@ export interface Evaluation {
   readonly now: number;
 }
 
-/** Clock and random values that follow from `seed` alone (sfc32, seeded by cyrb128). */
-const fixedValues = ({ seed, now }: Evaluation): Values => {
+/**
+ * A clock and `Math.random` values that follow from `seed` alone (sfc32, seeded by cyrb128). `crypto` stays live:
+ * code takes its values for secrets, which a seed in the bundle would give away.
+ */
+const fixedValues = ({ seed, now }: Evaluation, live: Values): Values => {
   let h1 = 1779033703, h2 = 3144134277, h3 = 1013904242, h4 = 2773480762;
   for (let index = 0; index < seed.length; index++) {
     const code = seed.charCodeAt(index);
@@ -80,29 +83,16 @@ const fixedValues = ({ seed, now }: Evaluation): Values => {
     c = (c + t) | 0;
     return t >>> 0;
   };
-  const bytes = (target: Uint8Array): Uint8Array => {
-    for (let index = 0; index < target.length; index++) target[index] = next() & 0xff;
-    return target;
-  };
-  return {
-    now: () => now,
-    perf: () => 0,
-    random: () => next() / 2 ** 32,
-    bytes,
-    uuid: () => {
-      const id = bytes(new Uint8Array(16));
-      id[6] = (id[6]! & 0x0f) | 0x40;
-      id[8] = (id[8]! & 0x3f) | 0x80;
-      const text = [...id].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-      return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-${text.slice(16, 20)}-${text.slice(20)}`;
-    },
-  };
+  return { now: () => now, perf: () => 0, random: () => next() / 2 ** 32, bytes: live.bytes, uuid: live.uuid };
 };
+
+/** Methods a server must handle alike however often it gets them (RFC 9110), so a lost response may be sent again. */
+const idempotentMethods = new Set(["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"]);
 
 /**
  * Wraps the isolate's fetch, clock, random and garbage collection hooks once, so that code running under a journal
- * goes through it; code under none gets the originals. With `evaluation`, clock and random values are fixed by it
- * until {@link evaluated}, so that every isolate evaluates the actor modules alike, as one snapshot of them would.
+ * goes through it; code under none gets the originals. With `evaluation`, the clock and `Math.random` are fixed by
+ * it until {@link evaluated}, so that every isolate evaluates the actor modules alike, as one snapshot of them would.
  */
 export const installEffects = (evaluation?: Evaluation): void => {
   if (live) return;
@@ -131,12 +121,16 @@ export const installEffects = (evaluation?: Evaluation): void => {
     digest: (data) => realCrypto().crypto.subtle.digest("SHA-256", data),
   };
   live = source;
-  values = evaluation ? fixedValues(evaluation) : source;
+  values = evaluation ? fixedValues(evaluation, source) : source;
   const journal = (): EffectJournal | undefined => {
     const found = current.getStore();
     return found?.open ? found : undefined;
   };
-  globalThis.fetch = (input, init) => journal()?.fetch(new Request(input, init)) ?? source.fetch(input, init);
+  // Async, as the original is: input that `Request` refuses rejects the returned promise instead of throwing.
+  globalThis.fetch = async (input, init) => {
+    const found = journal();
+    return found ? found.fetch(new Request(input, init)) : source.fetch(input, init);
+  };
   globalThis.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
     journal()?.setTimeout(() => callback(...args), Number(ms) || 0) ?? source.setTimeout(callback, ms, ...args)) as typeof setTimeout;
   globalThis.clearTimeout = (id) => {
@@ -188,7 +182,9 @@ export const evaluated = (): void => {
 
 /** What the core hands a journaled action: its run, its place in the run, and what an earlier run of it recorded. */
 export interface EffectScope {
-  /** The run the action is part of; it stays the same across a timer's retries. */
+  /**
+   * The run the action is part of, unlike any run of another store; it stays the same across a timer's retries.
+   */
   readonly run: string;
   /** The action's place in the run, which with a fetch's position makes that fetch's idempotency key. */
   readonly path: string;
@@ -233,17 +229,22 @@ export class EffectJournal {
   /** Recorded timer firings by call position, and their place in the completion order. */
   readonly #timers = new Map<number, { readonly ms: number; readonly rank: number }>();
   #timerCalls = 0;
-  /** Replayed timers cleared before their turn came. */
-  readonly #cleared = new Set<unknown>();
+  /** Replayed timers that have not fired yet, with their rank. */
+  readonly #replayedTimers = new Map<unknown, number>();
+  /** Replayed timers that fired and wait for their turn; clearing one takes it out, so it does not call back. */
+  readonly #firedTimers = new Set<unknown>();
   /** Recorded clock and random values not read yet. */
   #values: NondetValue[] = [];
+  /** Recorded values the action read back. */
+  #consumed = 0;
   #diverged = false;
   #calls = 0;
   /** Values read since the last record, recorded before the next outside effect or commit. */
   #unrecorded: NondetValue[] = [];
-  /** Replayed fetches waiting for their turn, by the order they completed in. */
+  /** Ranks of the replayed effects the action started, which keep later ones from going first until they go. */
+  readonly #reserved = new Set<number>();
+  /** Replayed effects at their turn, by rank. */
   readonly #waiting = new Map<number, () => void>();
-  #nextRank = 0;
   #pumping = false;
   readonly #scope: EffectScope;
   readonly #host: EffectHost;
@@ -256,10 +257,22 @@ export class EffectJournal {
     openJournals++;
     let rank = 0;
     for (const [position, recorded] of scope.recorded.entries()) {
-      if (recorded.kind === "values") this.#values.push(...recorded.values);
-      else if (recorded.kind === "timer") {
-        if (!this.#timers.has(recorded.call)) this.#timers.set(recorded.call, { ms: recorded.ms, rank: rank++ });
-      } else if (!this.#fetches.has(recorded.call)) this.#fetches.set(recorded.call, { record: recorded, rank: rank++, position });
+      switch (recorded.kind) {
+        case "values":
+          this.#values.push(...recorded.values);
+          break;
+        case "timer":
+          this.#timers.set(recorded.call, { ms: recorded.ms, rank: rank++ });
+          break;
+        case "fetch":
+          this.#fetches.set(recorded.call, { record: recorded, rank: rank++, position });
+          break;
+        case "diverge":
+          // A rerun read back only this much before it went its own way; what follows is what it saw instead.
+          this.#values.length = recorded.values;
+          for (const call of this.#fetches.keys()) if (call >= recorded.fetches) this.#fetches.delete(call);
+          for (const call of this.#timers.keys()) if (call >= recorded.timers) this.#timers.delete(call);
+      }
     }
   }
 
@@ -308,6 +321,7 @@ export class EffectJournal {
       const [recordedTag, recorded] = this.#values[0]!;
       if (recordedTag === tag) {
         this.#values.shift();
+        this.#consumed++;
         return recorded as Value;
       }
       this.#diverge(`it read a ${tag} value where the first run read a ${recordedTag} one`);
@@ -325,16 +339,26 @@ export class EffectJournal {
     const call = this.#timerCalls++;
     const recorded = this.#diverged ? undefined : this.#timers.get(call);
     if (recorded && recorded.ms === ms) {
+      this.#reserved.add(recorded.rank);
       const id: ReturnType<typeof setTimeout> = live!.setTimeout(() => {
+        this.#replayedTimers.delete(id);
+        this.#firedTimers.add(id);
         void this.#turn(recorded.rank).then(() => {
-          if (!this.#cleared.delete(id)) fire();
+          if (this.#firedTimers.delete(id)) fire();
         });
       }, 0);
+      this.#replayedTimers.set(id, recorded.rank);
       return id;
     }
     if (recorded) this.#diverge(`its timer ${call} waits ${ms} ms where the first run's waited ${recorded.ms} ms`);
-    // A rerun of a check fires only what the first run saw fire.
-    if (this.#scope.check) return live!.setTimeout(() => {}, 0);
+    if (this.#scope.check) {
+      // The first run did not see it fire, so it waits as long as it asks, and firing before the action ends is a
+      // difference. Once the rerun differs, it fires at once, so the rerun ends.
+      return live!.setTimeout(() => {
+        if (this.#open && !this.#diverged) this.#diverge(`its timer ${call} fired, which the first run's did not`);
+        fire();
+      }, this.#diverged ? 0 : ms);
+    }
     return live!.setTimeout(() => {
       if (this.#open) {
         this.flush();
@@ -344,31 +368,48 @@ export class EffectJournal {
     }, ms);
   }
 
+  /** Takes a cleared replayed timer out of the completion order, or keeps it from calling back once its turn comes. */
   clearTimeout(id: unknown): void {
-    this.#cleared.add(id);
+    this.#firedTimers.delete(id);
+    const rank = this.#replayedTimers.get(id);
+    if (rank === undefined) return;
+    this.#replayedTimers.delete(id);
+    this.#release(rank);
   }
 
   async fetch(request: Request): Promise<Response> {
     const call = this.#calls++;
-    const fingerprint = await this.#fingerprint(request.clone());
     const recorded = this.#diverged ? undefined : this.#fetches.get(call);
-    if (recorded && recorded.record.fingerprint === fingerprint) {
-      const { response } = recorded.record;
-      const body = unbase64(response.body ?? await this.#host.body(recorded.position));
-      await this.#turn(recorded.rank);
-      return responseOf(response, body);
+    // Held from the call on, so no later effect goes first while this one hashes its request or reads its body.
+    if (recorded) this.#reserved.add(recorded.rank);
+    let fingerprint: string;
+    try {
+      // The journal's own work is not the action's: what fetch reads inside, such as Node's clock, goes unrecorded.
+      fingerprint = await outsideEffects(() => this.#fingerprint(request.clone()));
+      if (recorded && !this.#diverged) {
+        if (recorded.record.fingerprint === fingerprint) {
+          const { response } = recorded.record;
+          const body = unbase64(response.body ?? await this.#host.body(recorded.position));
+          await this.#turn(recorded.rank);
+          return responseOf(response, body);
+        }
+        this.#diverge(`its fetch ${call} sends another request than the first run's: ${request.method} ${request.url}`);
+      }
+    } finally {
+      if (recorded) this.#release(recorded.rank);
     }
-    if (recorded) this.#diverge(`its fetch ${call} sends another request than the first run's: ${request.method} ${request.url}`);
     if (this.#scope.check) {
       const detail = `its fetch ${call} sends ${request.method} ${request.url}, which the first run did not`;
       this.#host.mismatch(detail);
       throw new ActorRuntimeError(`The replay check stopped the rerun: ${detail}`);
     }
     this.flush();
+    // A key the app set says its server acts on the request once, however often it gets it.
+    const keyed = request.headers.has("idempotency-key");
     // A server that keeps idempotency keys answers a run that goes again, or a timer's retry, without acting twice.
-    if (!request.headers.has("idempotency-key")) request.headers.set("idempotency-key", await this.#idempotencyKey(call));
-    const response = await this.#send(request);
-    const body = new Uint8Array(await response.arrayBuffer());
+    if (!keyed) request.headers.set("idempotency-key", await this.#idempotencyKey(call));
+    const response = await outsideEffects(() => this.#send(request, keyed || idempotentMethods.has(request.method)));
+    const body = new Uint8Array(await outsideEffects(() => response.arrayBuffer()));
     const encoded = base64(body);
     const apart = encoded.length > APART_LENGTH;
     const kept: RecordedResponse = {
@@ -379,8 +420,11 @@ export class EffectJournal {
     return responseOf(kept, body);
   }
 
-  /** Sends `request`, retrying the failures the policy names, and answers with the response the action sees. */
-  async #send(request: Request): Promise<Response> {
+  /**
+   * Sends `request`, retrying the failures the policy names, and answers with the response the action sees. A
+   * request that got no response is sent again only if it is `resendable`: the server may have acted on it.
+   */
+  async #send(request: Request, resendable: boolean): Promise<Response> {
     const { retries, network, statuses } = this.#scope.retry;
     for (let attempt = 0; ; attempt++) {
       const backoff = FIRST_RETRY_MS * 2 ** attempt;
@@ -388,7 +432,9 @@ export class EffectJournal {
       try {
         response = await live!.fetch(request.clone());
       } catch (error) {
-        if (!network || attempt >= retries || request.signal.aborted) throw error;
+        // fetch rejects a request that got no response with a TypeError, and an aborted one with an AbortError.
+        const lost = error instanceof TypeError && !request.signal.aborted;
+        if (!network || !resendable || !lost || attempt >= retries) throw error;
         await this.#sleep(Math.min(backoff, LONGEST_RETRY_MS));
         continue;
       }
@@ -406,22 +452,35 @@ export class EffectJournal {
 
   #diverge(detail: string): void {
     if (this.#scope.check) this.#host.mismatch(detail);
+    // A later run replays what this one read back, then what it records from here, not what the earlier run did.
+    else if (this.#open) {
+      this.#host.record({ kind: "diverge", fetches: this.#calls, timers: this.#timerCalls, values: this.#consumed });
+    }
     this.#diverged = true;
     this.#values = [];
     this.#fetches.clear();
     for (const resolve of this.#waiting.values()) resolve();
     this.#waiting.clear();
+    this.#reserved.clear();
   }
 
   /**
-   * Waits until the replayed fetches that completed before this one in the earlier run have resolved, one per
-   * macrotask, so code that raced them sees the same winner. A fetch the replay has not started by then is skipped.
+   * Waits until the replayed effects that completed before this one in the earlier run, and that this run started,
+   * have taken their turn, one per macrotask, so code that raced them sees the same winner. An effect the run has
+   * not started by then is skipped.
    */
   #turn(rank: number): Promise<void> {
+    // The run went its own way, which ended the order.
+    if (!this.#reserved.has(rank)) return Promise.resolve();
     return new Promise((resolve) => {
       this.#waiting.set(rank, resolve);
       this.#pump();
     });
+  }
+
+  /** Gives up the turn of a replayed effect that will not take it, such as a cleared timer. */
+  #release(rank: number): void {
+    if (this.#reserved.delete(rank)) this.#pump();
   }
 
   #pump(): void {
@@ -429,10 +488,13 @@ export class EffectJournal {
     this.#pumping = true;
     live!.setTimeout(() => {
       this.#pumping = false;
-      if (this.#waiting.size === 0) return;
-      if (!this.#waiting.has(this.#nextRank)) this.#nextRank = Math.min(...this.#waiting.keys());
-      const resolve = this.#waiting.get(this.#nextRank)!;
-      this.#waiting.delete(this.#nextRank++);
+      if (this.#reserved.size === 0) return;
+      const next = Math.min(...this.#reserved);
+      const resolve = this.#waiting.get(next);
+      // The effect has not reached its turn yet: it pumps when it does, or when it gives the turn up.
+      if (!resolve) return;
+      this.#waiting.delete(next);
+      this.#reserved.delete(next);
       resolve();
       this.#pump();
     }, 0);

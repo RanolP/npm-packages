@@ -10,7 +10,8 @@ export type Seen = {
 
 /**
  * Clock and random values read while the module evaluates, in each isolate that evaluates it. Reading `crypto` here
- * keeps the bundle from being snapshotted, so every isolate evaluates it and the test sees the values the bundle fixes.
+ * keeps the bundle from being snapshotted, so every isolate evaluates it and the test sees the values the bundle fixes,
+ * and the live `crypto` ones.
  */
 const loaded = { at: Date.now(), nonce: crypto.randomUUID(), random: Math.random() };
 
@@ -25,6 +26,26 @@ export class Caller extends Actor<Caller, {}> {
   /** Has a timer post to `url`; its first attempt fails after the request. */
   @action async ringFlaky(url: string) {
     this.ring = this.asRef.postThenFailOnce.schedule({ after: { ms: 0 } }, url);
+  }
+
+  /** Has a timer post to `url` once, at `at`. */
+  @action async ringAt(url: string, at: number) {
+    this.ring = this.asRef.post.schedule({ at: new Date(at) }, url);
+  }
+
+  @action async post(url: string) {
+    await this.#post(url);
+  }
+
+  @state accessor outcomes: (number | string)[] = [];
+
+  /** Sends one request as `init` says, and keeps the status it got, or the name of the error it failed with. */
+  @action async request(url: string, init: { readonly method: string; readonly headers?: Record<string, string> }) {
+    try {
+      this.outcomes = [...this.outcomes, (await fetch(url, init)).status];
+    } catch (error) {
+      this.outcomes = [...this.outcomes, (error as Error).name];
+    }
   }
 
   @action async postThenFailOnce(url: string) {

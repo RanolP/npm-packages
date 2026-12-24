@@ -106,13 +106,55 @@ test("a delivery the process stopped during replays its request and the values i
   expect(received).toHaveLength(1);
 });
 
-test("a run's fetch retries a request that got no response, with the same idempotency key", async () => {
+test("the requests of two stores' runs carry different idempotency keys, though the runs are alike", async () => {
+  for (const file of [freshFile(), freshFile()]) {
+    await using runtime = await start(file);
+    await deliver(runtime, "twin");
+  }
+  expect(received).toHaveLength(2);
+  expect(new Set(keys()).size).toBe(2);
+});
+
+test("two firings of a timer field due at the same time carry different idempotency keys", async () => {
+  await using runtime = await start(freshFile());
+  const at = Date.now();
+  for (const count of [1, 2]) {
+    await runtime.run(async () => (await Actor.ofNamed(Caller, "twice").orSpawn(() => ({}))).ringAt(url, at));
+    await eventually(() => expect(received).toHaveLength(count));
+  }
+  expect(new Set(keys()).size).toBe(2);
+});
+
+/** Delivers one `request` to a fresh caller, and answers what it got. */
+const request = async (runtime: DaysRuntime, name: string, init: { method: string; headers?: Record<string, string> }) => {
+  await runtime.run(async () => (await Actor.ofNamed(Caller, name).orSpawn(() => ({}))).request.runDetached(url, init));
+  return eventually(() => runtime.run(async () => {
+    const caller = await Actor.ofNamed(Caller, name).orThrow();
+    await Actor.refreshValues(caller);
+    expect(caller.outcomes).not.toEqual([]);
+    return caller.outcomes;
+  }));
+};
+
+test("a run's fetch sends a request that got no response again, with the same key, when that is safe", async () => {
   await using runtime = await start(freshFile());
   failures.push("reset", "reset");
-  const seen = await deliver(runtime, "reset");
+  expect(await request(runtime, "reset-get", { method: "GET" })).toEqual([200]);
   expect(received).toHaveLength(3);
   expect(new Set(keys()).size).toBe(1);
-  expect(seen.map(({ answer }) => answer)).toEqual([{ request: 3 }]);
+
+  // The app's own key says the server acts on the request once.
+  received.length = 0;
+  failures.push("reset");
+  expect(await request(runtime, "reset-keyed", { method: "POST", headers: { "idempotency-key": "app-key" } })).toEqual([200]);
+  expect(keys()).toEqual(["app-key", "app-key"]);
+});
+
+test("a run's fetch hands a POST that got no response to the action, as the server may have acted on it", async () => {
+  await using runtime = await start(freshFile());
+  failures.push("reset");
+  expect(await request(runtime, "reset-post", { method: "POST" })).toEqual(["TypeError"]);
+  expect(received).toHaveLength(1);
 });
 
 test("a run's fetch retries the statuses it is told to, after the wait retry-after asks for", async () => {
@@ -149,13 +191,15 @@ test("each delivery starts in a fresh isolate, and a direct call keeps the isola
   }));
 });
 
-test("every isolate evaluates the actor modules with the same clock and random values", async () => {
+test("every isolate evaluates the actor modules with the same clock and Math.random values, and live crypto", async () => {
   await using runtime = await start(freshFile());
   const [first, second] = await runtime.run(async () => {
     const callers = await Promise.all(["a", "b"].map((name) => Actor.ofNamed(Caller, `loaded-${name}`).orSpawn(() => ({}))));
     return Promise.all(callers.map((caller) => caller.loaded()));
   });
-  expect(second).toEqual(first);
+  expect({ ...second, nonce: undefined }).toEqual({ ...first, nonce: undefined });
+  // A crypto value is a secret's source; no seed in the bundle gives it away.
+  expect(second!.nonce).not.toBe(first!.nonce);
   // Values read in an action are live.
   await runtime.run(async () => {
     const caller = await Actor.ofNamed(Caller, "loaded-a").orThrow();

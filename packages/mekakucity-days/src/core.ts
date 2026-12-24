@@ -94,7 +94,17 @@ interface Frame {
   readonly changed: Set<string>;
   /** What a run's top-level action asked for and got, for its replay check. */
   readonly capture: RunCapture | undefined;
+  /** The field of the timer whose run this action is, if it is one. */
+  readonly timer: string | undefined;
 }
+
+/**
+ * One firing of a timer field, kept from its first attempt through its retries: its run's id, which makes the
+ * idempotency keys of its requests, and when its first attempt was due. Its last commit voids it with `null`.
+ */
+type TimerMarker = { readonly at: number; readonly run: string } | null;
+
+const markerKey = (actor: string, field: string): string => `T${JSON.stringify([actor, field])}`;
 
 const namedKey = (type: string, key: string): string => `${type}\0${key}`;
 
@@ -323,12 +333,14 @@ export class DaysCore {
       const body: InvokeBody = {
         type: target.type, action, args, carried, origin, ...(timer === undefined ? {} : { timer }), ...(trace ? { trace } : {}),
         ...(journal || idempotent ? { journaled: true as const } : {}),
-        ...(journal && run !== undefined ? { effects: { run, path: journal.key.slice(run.length), recorded, retry: this.#retry } } : {}),
+        ...(journal && run !== undefined
+          ? { effects: { run: JSON.stringify([this.#store.identity, run]), path: journal.key.slice(run.length), recorded, retry: this.#retry } }
+          : {}),
       };
       const capture = this.#replayCheck && journal?.run ? new RunCapture(recorded, this.#bodies(journal.key, recorded)) : undefined;
       const frame: Frame = {
         root, chain: { ...chain, actors: new Set([...chain.actors, target.id]), trace }, journal, idempotent, delivers, outbox: [],
-        changed: new Set(), capture,
+        changed: new Set(), capture, timer,
       };
       this.#frames.set(target.id, frame);
       try {
@@ -467,12 +479,17 @@ export class DaysCore {
         // its answer, or ends the run's journal for the action that starts the run.
         const begins = journal && !end && !journal.begun && version !== stored.version;
         if (begins) journal.begun = true;
+        // A timer's firing ends with its run, unless the run leaves a retry of it in its field.
+        const field = journal && end && journal.run ? frame.timer : undefined;
+        const after = field === undefined ? undefined : field in changed ? changed[field] : stored.snapshot[field];
+        const fired = field !== undefined && !(isTimer(after) && after.attempt > 0) ? markerKey(actor, field) : undefined;
         const sequences = this.#store.write({
           ...(version === stored.version ? {} : { commit: { actor, changed, version } }),
           send,
           ...(end && frame.delivers !== undefined ? { settle: frame.delivers } : {}),
           ...(begins ? { begin: { key: journal.key, actor, snapshot: stored.snapshot } } : {}),
           ...(journal && end && journal.run ? { forget: journal.key } : {}),
+          ...(fired === undefined ? {} : { finish: { key: fired, reply: { key: fired, call: "timer", value: null satisfies TimerMarker } } }),
           ...(journal && end && !journal.run
             ? { finish: { key: journal.key, ...(end === "return" ? { reply: { key: journal.key, call: journal.call, value: result } } : {}) } }
             : {}),
@@ -600,12 +617,19 @@ export class DaysCore {
     const target = { type: stored.type, id: actor };
     const root = this.root();
     // A retry goes on with the run its first attempt started, so the outside calls it makes again carry the same
-    // idempotency keys; the marker keeps when that attempt was due. A store from before markers has none for a
-    // retry, which then starts a run of its own.
-    const marker = `T${JSON.stringify([actor, field])}`;
-    if (timer.attempt === 0) this.#store.write({ finish: { key: marker, reply: { key: marker, call: "timer", value: timer.at } } });
-    const first = timer.attempt === 0 ? timer.at : (this.#store.replied(marker)?.value as number | undefined) ?? timer.at;
-    const run = `t${JSON.stringify([actor, field, first])}`;
+    // idempotency keys; the marker keeps that run's id, made at random so no other firing shares it. A first
+    // attempt that runs again after a restart finds the marker of its firing by when it was due; one of a firing that
+    // ended, or of an earlier timer of the field, is replaced. A store from before markers has none for a retry,
+    // which then starts a run of its own.
+    const marker = markerKey(actor, field);
+    const kept = this.#store.replied(marker)?.value as TimerMarker | undefined;
+    let id = kept?.run;
+    if (timer.attempt === 0 ? kept?.at !== timer.at : id === undefined) {
+      id = crypto.randomUUID();
+      const value: TimerMarker = { at: timer.at, run: id };
+      this.#store.write({ finish: { key: marker, reply: { key: marker, call: "timer", value } } });
+    }
+    const run = `t${JSON.stringify([actor, field, id])}`;
     // Like a detached action, a timer's run carries no context and starts a chain that originates at its actor.
     const chain: Chain = { actors: new Set(), carried: undefined, origin: target, run };
     const settle = (error?: unknown) => {
