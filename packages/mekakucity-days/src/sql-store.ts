@@ -80,7 +80,8 @@ export class SqlStore implements DaysStore {
 
   constructor(db: SqlDatabase) {
     this.#db = db;
-    db.exec(schema);
+    // One transaction: the schema is made whole or not at all, and waits for the disk once, not once per statement.
+    this.#transaction(() => db.exec(schema));
     this.identity = (db.prepare("SELECT id FROM identity").get() as { id: string }).id;
   }
 

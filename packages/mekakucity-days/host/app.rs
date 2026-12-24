@@ -18,7 +18,7 @@
 //!   - `GET /apps` lists the deployed apps.
 //!
 //!   - `"limits": {"heapMb": N, "blockMs": N}` lets the app's isolates, its actors' included, use at most N MiB of
-//!     V8 heap and run JavaScript for at most N ms without awaiting. They default to Workers' 128 MiB and 30 s;
+//!     V8 heap and run JavaScript for at most N ms of CPU time without awaiting. They default to Workers' 128 MiB and 30 s;
 //!     `null` turns one off. An app isolate that goes over is dropped,
 //!     its requests in flight fail, and a fresh version of the same deploy replaces it; requests wait for that one.
 //!     A version that stops again within a minute of the last stop starts after a delay that doubles from 1 s up

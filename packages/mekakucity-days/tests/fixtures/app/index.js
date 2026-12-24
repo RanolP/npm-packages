@@ -54,6 +54,11 @@ export default {
         while (Date.now() < end);
         return new Response("spun");
       }
+      if (path === "/wait") {
+        // Blocks for `ms` without awaiting, and without using the CPU.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(url.searchParams.get("ms")));
+        return new Response("waited");
+      }
       return env.ASSETS.fetch(new URL(path, url));
     });
   },
