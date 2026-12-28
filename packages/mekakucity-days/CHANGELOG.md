@@ -1,5 +1,11 @@
 # @mekakucity/days
 
+## 1.13.1
+
+### Patch Changes
+
+- 6c0bbc2: On SIGTERM, days sends the rest of every response to its client before it exits. It exited once the apps had answered, so a client still reading a response, such as a large one, got it cut short.
+
 ## 1.13.0
 
 ### Minor Changes
